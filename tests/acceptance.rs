@@ -60,6 +60,149 @@ fn crap() -> Command {
     cmd
 }
 
+fn mixed_instrumentation_fixture() -> TempDir {
+    let dir = TempDir::new().expect("temp dir");
+    fs::create_dir(dir.path().join("src")).expect("create src directory");
+    write(
+        dir.path(),
+        "src/lib.rs",
+        "pub fn covered(x: u32) -> u32 {
+    if x > 1 {
+        x
+    } else {
+        0
+    }
+}
+
+#[cfg(windows)]
+pub fn windows_only(x: u32) -> u32 {
+    match x {
+        0 => 1,
+        1 => 2,
+        2 => 3,
+        _ => 4,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn covers_the_first_function() {
+        assert_eq!(super::covered(2), 2);
+    }
+}
+",
+    );
+    write(
+        dir.path(),
+        "lcov.info",
+        "SF:src/lib.rs\nDA:1,1\nDA:2,1\nDA:3,1\nDA:5,0\nDA:7,1\nDA:22,1\nDA:23,1\nDA:24,1\nend_of_record\n",
+    );
+    dir
+}
+
+#[test]
+fn an_uninstrumented_function_in_a_matched_file_follows_the_pessimistic_default() {
+    // Given the mixed file from #173, as seen by a non-Windows coverage run
+    let dir = mixed_instrumentation_fixture();
+    // When the user supplies LCOV without overriding the missing-coverage policy
+    let doc = json_run(dir.path(), &["--lcov", "lcov.info"]);
+    let human = crap()
+        .current_dir(dir.path())
+        .args(["--lcov", "lcov.info"])
+        .assert()
+        .success();
+    let stdout = std::str::from_utf8(&human.get_output().stdout).expect("human report");
+    // Then only the instrumented function has measured coverage
+    let windows_only = entry(&doc, "windows_only");
+    assert_eq!(windows_only.get("coverage"), Some(&serde_json::Value::Null));
+    assert_eq!(windows_only["cyclomatic"], 5.0);
+    assert_eq!(windows_only["line"], 10);
+    assert_eq!(windows_only["crap"], 30.0);
+    assert!(windows_only.get("uncovered").is_none());
+    let covered = entry(&doc, "covered");
+    assert_eq!(covered["coverage"], 80.0);
+    assert_eq!(covered["line"], 1);
+    assert_eq!(covered["crap"], 2.032);
+    assert!(
+        stdout.lines().any(|line| {
+            line.contains("30.0") && line.contains(" — ") && line.contains(" windows_only ")
+        }),
+        "{stdout}"
+    );
+    assert!(
+        stdout.lines().any(|line| {
+            line.contains("2.0") && line.contains("80.0%") && line.contains(" covered ")
+        }),
+        "{stdout}"
+    );
+    let diagnostics = &doc["diagnostics"];
+    assert_eq!(diagnostics["analyzed_files"], 1);
+    assert_eq!(diagnostics["matched_files"], 1);
+    assert_eq!(diagnostics["source_only"]["count"], 0);
+}
+
+#[test]
+fn missing_optimistic_scores_an_uninstrumented_function_in_a_matched_file_at_100_percent_while_keeping_coverage_null()
+ {
+    // Given a gated function whose file has LCOV records for its neighbor
+    let dir = mixed_instrumentation_fixture();
+    // When optimistic scoring emits JSON
+    let doc = json_run(
+        dir.path(),
+        &["--lcov", "lcov.info", "--missing", "optimistic"],
+    );
+    // Then the optimistic assumption affects the score and leaves measured coverage null
+    let windows_only = entry(&doc, "windows_only");
+    assert_eq!(windows_only.get("coverage"), Some(&serde_json::Value::Null));
+    assert_eq!(windows_only["crap"], 5.0);
+    assert!(windows_only.get("uncovered").is_none());
+}
+
+#[test]
+fn missing_skip_drops_only_the_uninstrumented_function_from_a_matched_file() {
+    // Given a matched file with both an instrumented and a gated function
+    let dir = mixed_instrumentation_fixture();
+    // When missing coverage is skipped in the JSON report
+    let doc = json_run(dir.path(), &["--lcov", "lcov.info", "--missing", "skip"]);
+    // Then the covered row and the file match both survive
+    let entries = doc["entries"].as_array().expect("entries");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["function"], "covered");
+    assert_eq!(doc["diagnostics"]["matched_files"], 1);
+    assert_eq!(doc["diagnostics"]["source_only"]["count"], 0);
+}
+
+#[test]
+fn coverage_outside_a_functions_span_never_changes_that_functions_row() {
+    // Given a file whose LCOV entry records DA lines only outside windows_only's span,
+    // and a second LCOV report that omits src/lib.rs altogether
+    let dir = mixed_instrumentation_fixture();
+    write(
+        dir.path(),
+        "unmatched.info",
+        "SF:src/other.rs\nDA:1,1\nend_of_record\n",
+    );
+    // When cargo crap scores both under each --missing policy
+    for policy in ["pessimistic", "optimistic", "skip"] {
+        let matched = json_run(dir.path(), &["--lcov", "lcov.info", "--missing", policy]);
+        let unmatched = json_run(
+            dir.path(),
+            &["--lcov", "unmatched.info", "--missing", policy],
+        );
+        let find = |doc: &serde_json::Value| {
+            doc["entries"]
+                .as_array()
+                .expect("entries")
+                .iter()
+                .find(|row| row["function"] == "windows_only")
+                .cloned()
+        };
+        // Then windows_only's presence, coverage, crap, and uncovered match identically
+        assert_eq!(find(&matched), find(&unmatched), "policy={policy}");
+    }
+}
+
 #[test]
 fn two_functions_differing_only_in_names_and_literals_are_exact_structural_duplicates() {
     // Given the spec's worked example in two files

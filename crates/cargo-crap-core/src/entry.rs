@@ -11,9 +11,9 @@ pub struct CrapEntry {
     pub function: String,
     pub line: usize,
     pub cyclomatic: f64,
-    /// Percentage; may be `None` if we could not find coverage data for
-    /// this file at all. That's different from "0% covered" — it means the
-    /// coverage report didn't mention the file.
+    /// Measured coverage percentage, or `None` when no coverage data exists
+    /// for the function (as opposed to `Some(0.0)` when lines were
+    /// instrumented and never hit).
     pub coverage: Option<f64>,
     pub crap: f64,
     /// Cargo workspace member name, set by `--workspace` runs after the
@@ -22,11 +22,9 @@ pub struct CrapEntry {
     /// pre-date this field.
     #[serde(rename = "crate", default, skip_serializing_if = "Option::is_none")]
     pub crate_name: Option<String>,
-    /// Maximal runs of instrumented-but-never-hit lines inside the
-    /// function's span. Empty when the file had no coverage data
-    /// at all — "unknown" must stay distinguishable from "known-uncovered"
-    /// — and for baselines that pre-date this field. Payload only: never
-    /// part of any delta pairing key.
+    /// Maximal runs of instrumented-but-never-hit lines inside the function's
+    /// span. Empty when coverage is missing or a baseline predates this
+    /// field. Delta pairing ignores these ranges.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uncovered: Vec<LineRange>,
     /// Structural maintainability signals (spec 43). `None` unless
@@ -101,15 +99,17 @@ pub fn sort_entries(
     sort_entries_with_ties(entries, order, TieOrder::Stable);
 }
 
+/// How to score a function with no coverage data (its file matched no
+/// coverage entry, or its span held no instrumented lines).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MissingCoveragePolicy {
-    /// Assume 0% coverage. Pessimistic — good for CI gates, where unmapped
-    /// files are a red flag worth surfacing.
+    /// Score as 0% covered. The CI default: missing coverage is a red flag.
     Pessimistic,
-    /// Assume 100% coverage. Optimistic — suitable for interactive use where
-    /// you've scoped coverage to a subset of the tree intentionally.
+    /// Score as 100% covered, for runs that intentionally scope coverage to a
+    /// subset of the tree or a single target.
     Optimistic,
+    /// Drop the function from the report.
     Skip,
 }
 
