@@ -197,8 +197,9 @@ pub fn parse_lcov_with(
             },
             Record::LineData { line, count, .. } => {
                 if let Some(file) = current_file.as_deref_mut() {
-                    // LCOV can repeat a line for different branches. Sum their hits.
-                    *file.lines.entry(line).or_default() += count;
+                    // LCOV can repeat a line across branches or SF blocks, saturating at u64::MAX.
+                    let slot = file.lines.entry(line).or_insert(0);
+                    *slot = slot.saturating_add(count);
                 } else if strictness == Strictness::Strict {
                     anyhow::bail!("{}: DA:{line} outside a source record", path.display());
                 }
@@ -570,6 +571,18 @@ mod tests {
             5,
             "duplicate DA entries must be summed"
         );
+    }
+
+    #[test]
+    fn parse_lcov_saturates_duplicate_line_hits_instead_of_overflowing() {
+        let f = write_lcov(&format!(
+            "TN:\nSF:src/foo.rs\nDA:10,{max}\nDA:10,1\nend_of_record\nSF:src/foo.rs\nDA:10,5\nend_of_record\n",
+            max = u64::MAX
+        ));
+        for mode in [Strictness::Strict, Strictness::Lenient] {
+            let result = parse_lcov_with(f.path(), mode).expect("parse_lcov_with");
+            assert_eq!(result[Path::new("src/foo.rs")].lines[&10], u64::MAX);
+        }
     }
 
     #[test]
