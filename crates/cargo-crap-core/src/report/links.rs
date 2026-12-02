@@ -17,6 +17,11 @@ const PATH_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'~')
     .remove(b'/');
 
+/// Same as [`PATH_ENCODE_SET`], keeping `%` so already-encoded subdirectory
+/// prefixes passed via `--commit-ref` (such as `<sha>/crates/my%20shop`) are
+/// not double-encoded.
+const REF_ENCODE_SET: &AsciiSet = &PATH_ENCODE_SET.remove(b'%');
+
 /// Repo URL + commit ref used by `markdown` / `pr-comment` renderers to wrap
 /// Function and Location cells in clickable source links.
 ///
@@ -91,7 +96,7 @@ impl SourceLinks {
         file: &Path,
         line: usize,
     ) -> String {
-        let commit_ref = utf8_percent_encode(&self.commit_ref, PATH_ENCODE_SET);
+        let commit_ref = utf8_percent_encode(&self.commit_ref, REF_ENCODE_SET);
         let path = file.to_string_lossy().replace('\\', "/");
         let path = utf8_percent_encode(&path, PATH_ENCODE_SET);
         format!("{}/blob/{commit_ref}/{path}#L{line}", self.repo_url)
@@ -268,6 +273,14 @@ mod tests {
         assert_eq!(
             l.url_for(Path::new("src/a.rs"), 4),
             "https://github.com/o/r/blob/topic%7Crel%231/src/a.rs#L4"
+        );
+        let pre_encoded = SourceLinks::new(
+            "https://github.com/o/r".into(),
+            "sha/crates/my%20shop".into(),
+        );
+        assert_eq!(
+            pre_encoded.url_for(Path::new("src/lib.rs"), 2),
+            "https://github.com/o/r/blob/sha/crates/my%20shop/src/lib.rs#L2"
         );
     }
 
