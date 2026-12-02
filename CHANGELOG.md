@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+
+## [0.11.0] - 2026-12-02
+
+Functions whose spans contain no LCOV `DA` records, such as `#[cfg]`-disabled
+code or `#[coverage(off)]` functions, now follow `--missing` instead of
+reporting `100.0%` coverage. `FileCoverage::coverage_in_span` returns
+`Option<f64>` in `cargo-crap-core` 0.3.0, and LCOV parsing saturates repeated
+hit counts at `u64::MAX`. CLI and effective config validation now reject
+non-finite numeric settings, the Markdown and PR-comment renderers escape pipes,
+backticks, and newlines, and `SourceLinks` percent-encodes reserved commit-ref
+characters.
+
 ### Changed
 
 - **Breaking library API.** `FileCoverage::coverage_in_span` now returns
@@ -31,10 +43,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `parse_lcov` and `parse_lcov_with` now saturate repeated `DA` hit counts at
   `u64::MAX` instead of panicking in debug builds or wrapping a covered line to
   zero in release builds, matching `FileCoverage::merge_from`.
-- Reject non-finite (`NaN`, `inf`, `-inf`) `threshold`, `min`, and `epsilon`
-  values from CLI flags and `.cargo-crap.toml` instead of letting `NaN` or
-  `inf` disable `--fail-above` and `--fail-regression` gates, and skip
-  `--format github` annotations when `threshold` is `NaN`.
+- Reject non-finite (`NaN`, `inf`, `-inf`) CLI flags (`--threshold`, `--min`,
+  `--epsilon`, `--dup-threshold`) and effective config values (`threshold`,
+  `min`, `epsilon`) instead of letting `NaN` or `inf` disable `--fail-above`
+  and `--fail-regression` gates. Direct callers of the `github` renderer also
+  skip annotations when given a `NaN` threshold.
 - Escape pipes, backticks, and newlines in Markdown and PR-comment table cells,
   percent-encode reserved characters in `SourceLinks` commit refs, and avoid
   panicking on caller-built `DeltaEntry` rows with `delta: None`.
@@ -1164,7 +1177,8 @@ output points at v2.
 
 <!-- Version links -->
 
-[Unreleased]: https://github.com/minikin/cargo-crap/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/minikin/cargo-crap/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/minikin/cargo-crap/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/minikin/cargo-crap/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/minikin/cargo-crap/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/minikin/cargo-crap/compare/v0.7.0...v0.8.0
