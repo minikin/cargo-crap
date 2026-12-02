@@ -83,7 +83,7 @@
         "uncovered": {
           "type": "array",
           "items": { "$ref": "#/definitions/LineRange" },
-          "description": "Maximal runs of instrumented-but-never-hit lines inside the function's span, from the current run. Omitted when empty or when the file had no coverage data at all."
+          "description": "Maximal runs of instrumented-but-never-hit lines inside the function's span, from the current run. Omitted when empty or when no coverage data was found for the function."
         },
         "signals": {
           "$ref": "#/definitions/Signals",

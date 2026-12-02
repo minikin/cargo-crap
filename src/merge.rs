@@ -77,7 +77,7 @@ pub fn merge(
         .into_iter()
         .filter_map(|fc| {
             let hit = source_groups.get(&fc.file).map(|key| &groups[key]);
-            let cov = hit.map(|data| data.coverage_in_span(fc.start_line, fc.end_line));
+            let cov = hit.and_then(|data| data.coverage_in_span(fc.start_line, fc.end_line));
             let uncovered = hit
                 .map(|data| data.uncovered_ranges_in_span(fc.start_line, fc.end_line))
                 .unwrap_or_default();
@@ -152,12 +152,114 @@ fn merge_coverage<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
     fn cov_with(lines: &[(u32, u64)]) -> FileCoverage {
         FileCoverage {
             lines: lines.iter().copied().collect::<BTreeMap<_, _>>(),
+        }
+    }
+
+    fn function_in_lib(
+        name: &str,
+        start_line: usize,
+        end_line: usize,
+        cyclomatic: f64,
+    ) -> FunctionComplexity {
+        FunctionComplexity {
+            file: PathBuf::from("src/lib.rs"),
+            name: name.into(),
+            start_line,
+            end_line,
+            cyclomatic,
+            signals: crate::signals::Signals::default(),
+            spans: crate::signals::Spans::default(),
+        }
+    }
+
+    fn merge_mixed_file(policy: MissingCoveragePolicy) -> MergeResult {
+        merge(
+            vec![
+                function_in_lib("covered", 1, 7, 2.0),
+                function_in_lib("windows_only", 10, 17, 5.0),
+            ],
+            HashMap::from([(PathBuf::from("src/lib.rs"), cov_with(&[(1, 1), (7, 1)]))]),
+            policy,
+        )
+    }
+
+    #[test]
+    fn pessimistic_scores_an_uninstrumented_span_as_missing() {
+        let result = merge_mixed_file(MissingCoveragePolicy::Pessimistic);
+        let row = result
+            .entries
+            .iter()
+            .find(|row| row.function == "windows_only")
+            .expect("pessimistic retains the uninstrumented function");
+        assert_eq!(row.coverage, None);
+        assert_eq!(row.crap, 30.0);
+        assert_eq!(row.uncovered, []);
+    }
+
+    #[test]
+    fn optimistic_scores_an_uninstrumented_span_as_missing() {
+        let result = merge_mixed_file(MissingCoveragePolicy::Optimistic);
+        let row = result
+            .entries
+            .iter()
+            .find(|row| row.function == "windows_only")
+            .expect("optimistic retains the uninstrumented function");
+        assert_eq!(row.coverage, None);
+        assert_eq!(row.crap, 5.0);
+        assert_eq!(row.uncovered, []);
+    }
+
+    #[test]
+    fn skip_omits_only_the_uninstrumented_span_in_a_matched_file() {
+        let result = merge_mixed_file(MissingCoveragePolicy::Skip);
+        assert_eq!(result.entries.len(), 1);
+        assert_eq!(result.entries[0].function, "covered");
+        assert_eq!(result.entries[0].coverage, Some(100.0));
+        let diagnostics = result.diagnostics.expect("scope diagnostics");
+        assert_eq!(diagnostics.matched_files, 1);
+        assert_eq!(diagnostics.source_only.count, 0);
+    }
+
+    proptest! {
+        #[test]
+        fn coverage_outside_a_functions_span_never_changes_that_functions_row(
+            (start, end) in (1..=200_usize).prop_flat_map(|start| (Just(start), start..=200)),
+            cyclomatic in 1..=20_u32,
+            policy in prop_oneof![
+                Just(MissingCoveragePolicy::Pessimistic),
+                Just(MissingCoveragePolicy::Optimistic),
+                Just(MissingCoveragePolicy::Skip),
+            ],
+            lines in prop::collection::btree_map(
+                prop_oneof![1..=220_u32, 1..=u32::MAX],
+                any::<u64>(),
+                0..=32,
+            ),
+        ) {
+            let function = function_in_lib("f", start, end, f64::from(cyclomatic));
+            let lines = lines
+                .into_iter()
+                .filter(|(line, _)| !(start as u32..=end as u32).contains(line))
+                .collect();
+            let coverage = HashMap::from([(function.file.clone(), FileCoverage { lines })]);
+            let matched = merge(vec![function.clone()], coverage, policy);
+            let diagnostics = matched.diagnostics.as_ref().expect("scope diagnostics");
+            prop_assert_eq!(diagnostics.matched_files, 1);
+            let unmatched = merge(vec![function], HashMap::new(), policy);
+            let rows = |result: MergeResult| {
+                result.entries
+                    .into_iter()
+                    .map(|entry| (entry.coverage, entry.crap, entry.uncovered))
+                    .collect::<Vec<_>>()
+            };
+            prop_assert_eq!(rows(matched), rows(unmatched));
         }
     }
 

@@ -1,17 +1,18 @@
 # Troubleshooting
 
-**Every function shows `—` or 0% coverage.** A `—` means the function's
-file matched no LCOV file. A percentage means it matched one, and a
-function with no instrumented line in its span shows `100.0%`. One cause
-of `—` is a missing `--lcov`. Every function is then scored as if it
-had 0% coverage, CRAP collapses to `CC² + CC` and every complex function
-reads red, which is a look at the complexity distribution rather than a
-CRAP run. The other cause is an LCOV file and an analyzed tree that
-describe different scopes, usually a coverage run scoped to one crate
-against an analysis scoped to the workspace, or the reverse. `cargo-crap`
-detects that case and prints analyzed / LCOV / matched file counts to
-stderr before the report, with examples of files present on only one side.
-A measured 0% is real: no test ran those lines.
+**The report shows missing coverage or 0%.** A dash in the coverage column
+means the function's file matched no LCOV `SF` record or its span contained
+no `DA` records. For example, a `#[cfg(windows)]` function has no line data
+in a Linux coverage run. Use `--missing skip` to omit functions with missing
+coverage, or merge LCOV reports across targets to include their line data.
+Measured 0% means the span contains `DA` records and none of those lines ran.
+
+If every function has missing coverage, check that you passed `--lcov` and
+that coverage and analysis use the same scope. By default, missing coverage
+is scored as 0%, giving `CC² + CC`. When the file sets diverge, such as a
+single-crate coverage run analyzed as a workspace, `cargo-crap` prints
+analyzed, LCOV and matched file counts to stderr with examples of files
+present on only one side.
 
 See [The path-matching problem](explanation/path-matching.md) for how coverage paths are matched to source files.
 

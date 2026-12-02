@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking library API.** `FileCoverage::coverage_in_span` now returns
+  `Option<f64>` (`None` when no `DA` records fall inside the span, or when the
+  span is reversed or above `u32::MAX`). Bumped `cargo-crap-core` to `0.3.0`.
+
+### Fixed
+
+- Functions with no LCOV `DA` records in their span (`#[cfg]`-disabled targets
+  or features, `#[coverage(off)]`, or spans skipped by the coverage tool) now
+  have missing coverage and follow `--missing`, even when their file matches an
+  LCOV `SF` record. Previously they reported `100.0%` coverage (spec 62,
+  [#173](https://github.com/minikin/cargo-crap/issues/173)). Under the default
+  `--missing pessimistic` policy, complex uninstrumented functions now score
+  `CC² + CC` and can trip `--fail-above` unless omitted with `--missing skip`
+  or covered by a merged multi-target LCOV report. Against a baseline recorded
+  before this fix, such functions report `Regressed` when the rise exceeds
+  `--epsilon`, or appear in `removed` under `--missing skip`, until the
+  baseline is refreshed.
+
 
 ## [0.10.0] - 2026-11-25
 

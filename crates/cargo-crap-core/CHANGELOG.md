@@ -4,6 +4,16 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-02
+
+### Changed
+
+- **Breaking library API.** `FileCoverage::coverage_in_span` now returns
+  `Option<f64>`. It returns `None` when no LCOV `DA` records fall in the span,
+  or when `start > end` or `start > u32::MAX`. Both `coverage_in_span` and
+  `uncovered_ranges_in_span` clamp oversized `end` bounds to `u32::MAX` instead
+  of wrapping or panicking.
+
 ## [0.2.1] - 2026-11-25
 
 ### Fixed
@@ -49,6 +59,7 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 - `Excerpts.locations` accepts explicit source locations for both sides.
   Set `locations: None` in existing literals to use the members' line ranges.
 
-[Unreleased]: https://github.com/minikin/cargo-crap/compare/cargo-crap-core-v0.2.1...HEAD
+[Unreleased]: https://github.com/minikin/cargo-crap/compare/cargo-crap-core-v0.3.0...HEAD
+[0.3.0]: https://github.com/minikin/cargo-crap/compare/cargo-crap-core-v0.2.1...cargo-crap-core-v0.3.0
 [0.2.1]: https://github.com/minikin/cargo-crap/compare/cargo-crap-core-v0.2.0...cargo-crap-core-v0.2.1
 [0.2.0]: https://github.com/minikin/cargo-crap/releases/tag/cargo-crap-core-v0.2.0
