@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before this fix, such functions report `Regressed` when the rise exceeds
   `--epsilon`, or appear in `removed` under `--missing skip`, until the
   baseline is refreshed.
+- `parse_lcov` and `parse_lcov_with` now saturate repeated `DA` hit counts at
+  `u64::MAX` instead of panicking in debug builds or wrapping a covered line to
+  zero in release builds, matching `FileCoverage::merge_from`.
 
 
 ## [0.10.0] - 2026-11-25

@@ -14,6 +14,12 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   `uncovered_ranges_in_span` clamp oversized `end` bounds to `u32::MAX` instead
   of wrapping or panicking.
 
+### Fixed
+
+- `parse_lcov` and `parse_lcov_with` now saturate repeated `DA` hit counts at
+  `u64::MAX` instead of panicking in debug builds or wrapping a covered line to
+  zero in release builds, matching `FileCoverage::merge_from`.
+
 ## [0.2.1] - 2026-11-25
 
 ### Fixed
