@@ -1825,7 +1825,6 @@ struct AnalysisKnobs {
 fn parse_and_validate() -> Result<LoadedArgs> {
     let (cli, config, dirs) = parse_and_load_config()?;
     let settings = resolve_settings(&cli, &config);
-    validate_settings(&settings)?;
     let epsilon = cli
         .epsilon
         .or(config.epsilon)
@@ -1839,7 +1838,8 @@ fn parse_and_validate() -> Result<LoadedArgs> {
     // config half of it is invisible to `validate_args`. Resolving the
     // provider is validating it, so it shares the one `?` with the other
     // merged values.
-    let (dup, signals) = resolve_triage_provider(config.duplicates.triage.provider.as_deref())
+    let (dup, signals) = validate_settings(&settings)
+        .and_then(|()| resolve_triage_provider(config.duplicates.triage.provider.as_deref()))
         .map(|provider| DupSettings::resolve(&cli, &config, provider))
         .and_then(|dup| validate_merged_values(epsilon, jobs, &dup, try_weight).map(|()| dup))
         .and_then(|dup| {
