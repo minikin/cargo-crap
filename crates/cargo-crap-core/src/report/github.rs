@@ -23,11 +23,7 @@ pub(crate) fn render_github(
     repo_prefix: Option<&Path>,
     out: &mut dyn Write,
 ) -> Result<()> {
-    for entry in entries {
-        if entry.crap <= threshold {
-            continue;
-        }
-
+    for entry in entries.iter().filter(|e| e.crap > threshold) {
         let file = super::types::cwd_relative(&entry.file, cwd);
 
         let cov_str = match entry.coverage {
@@ -428,6 +424,17 @@ mod tests {
         render_github(&[entry], 30.0, Path::new("/work"), None, &mut buf).unwrap();
         let s = String::from_utf8(buf).unwrap();
         assert!(s.starts_with("::warning file=src/a.rs,line=3,"), "{s}");
+    }
+
+    #[test]
+    fn nan_and_equal_threshold_emit_no_github_warnings() {
+        let mut buf = Vec::new();
+        render(&sample(), &opts(f64::NAN, Format::GitHub), &mut buf).unwrap();
+        assert_eq!(String::from_utf8(buf).unwrap(), "");
+
+        let mut at_boundary = Vec::new();
+        render(&sample(), &opts(110.0, Format::GitHub), &mut at_boundary).unwrap();
+        assert_eq!(String::from_utf8(at_boundary).unwrap(), "");
     }
 }
 

@@ -19,6 +19,15 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 - `parse_lcov` and `parse_lcov_with` now saturate repeated `DA` hit counts at
   `u64::MAX` instead of panicking in debug builds or wrapping a covered line to
   zero in release builds, matching `FileCoverage::merge_from`.
+- `git::Repo` now passes `-l0` on rename diffs so a user `diff.renameLimit`
+  setting cannot split renames into separate add and delete records, and passes
+  `-c core.fsmonitor=false` so scanning a repository never runs a configured
+  `fsmonitor` hook.
+- Markdown, PR-comment, and signal-reason tables now escape pipes, backticks,
+  and newlines in function names and file paths, and `SourceLinks`
+  percent-encodes reserved characters in `commit_ref`. Delta renderers no
+  longer panic when a caller-built `DeltaEntry` omits `delta`, and `--format
+  github` no longer warns on every row when given a `NaN` threshold.
 
 ## [0.2.1] - 2026-11-25
 

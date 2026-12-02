@@ -10,8 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Breaking library API.** `FileCoverage::coverage_in_span` now returns
-  `Option<f64>` (`None` when no `DA` records fall inside the span, or when the
-  span is reversed or above `u32::MAX`). Bumped `cargo-crap-core` to `0.3.0`.
+  `Option<f64>` (`None` when no `DA` records fall inside the span, or when
+  `start > end` or `start > u32::MAX`). Both `coverage_in_span` and
+  `uncovered_ranges_in_span` clamp oversized `end` bounds to `u32::MAX`. Bumped
+  `cargo-crap-core` to `0.3.0`.
 
 ### Fixed
 
@@ -29,6 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `parse_lcov` and `parse_lcov_with` now saturate repeated `DA` hit counts at
   `u64::MAX` instead of panicking in debug builds or wrapping a covered line to
   zero in release builds, matching `FileCoverage::merge_from`.
+- Reject non-finite (`NaN`, `inf`, `-inf`) `threshold`, `min`, and `epsilon`
+  values from CLI flags and `.cargo-crap.toml` instead of letting `NaN` or
+  `inf` disable `--fail-above` and `--fail-regression` gates, and skip
+  `--format github` annotations when `threshold` is `NaN`.
+- Escape pipes, backticks, and newlines in Markdown and PR-comment table cells,
+  percent-encode reserved characters in `SourceLinks` commit refs, and avoid
+  panicking on caller-built `DeltaEntry` rows with `delta: None`.
 
 
 ## [0.10.0] - 2026-11-25

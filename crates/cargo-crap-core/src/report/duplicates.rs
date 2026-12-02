@@ -9,7 +9,7 @@ use anyhow::Result;
 use owo_colors::Style;
 
 use super::links::linkify;
-use super::types::{bar, below_root, cwd_relative, styled, workspace_relative};
+use super::types::{bar, below_root, code_span, cwd_relative, fenced, styled, workspace_relative};
 use super::{RenderOptions, TriagedBy};
 use crate::duplicates::compare::DuplicatePair;
 use crate::duplicates::group::DuplicateGroup;
@@ -661,24 +661,6 @@ fn location(
         at.start_line,
         at.end_line
     ))
-}
-
-/// `text` as a GFM code span that is safe inside a table cell: its `|`
-/// escaped, then [`fenced`].
-fn code_span(text: &str) -> String {
-    fenced(&text.replace('|', "\\|"))
-}
-
-/// `text` as a GFM code span, fenced with more backticks than its longest
-/// run of them, so a backtick in the text cannot close the span. Outside a
-/// table no other escaping is needed.
-fn fenced(text: &str) -> String {
-    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-    if longest == 0 {
-        return format!("`{text}`");
-    }
-    let fence = "`".repeat(longest + 1);
-    format!("{fence} {text} {fence}")
 }
 
 /// One pair: its score, both sides, and its triage line when it has one.

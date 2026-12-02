@@ -11,8 +11,9 @@ files contain whatever the coverage tool decided to write:
 4. Paths with `./` or `../` components
 
 A naïve `HashMap<PathBuf, _>` lookup silently returns `None` for 100% of
-files when the two don't agree, and every function reports as 0% covered.
-`cargo-crap` handles this with a two-level index:
+files when the two don't agree, leaving every function with missing coverage
+(rendered as `—`, and scored as 0% covered under the default pessimistic
+policy). `cargo-crap` handles this with a two-level index:
 
 - Absolute coverage paths → direct canonical-path hash lookup.
 - Relative coverage paths → suffix match on path components, not bytes:

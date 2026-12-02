@@ -13,9 +13,9 @@ All feature specs live in `specs/`. They are written in Gherkin style (Given/Whe
 ## Before committing
 
 1. Run `just dev`: fmt, clippy, tests, and `just crap` (score the tool against its own source).
-2. If it passes, run `just dev-mutants-diff`. It mutation-tests the changed lines of every workspace member (`src/` and `crates/*/src/`) and re-runs `just dev` first. Skip this step only when the diff touches no files other than `.md` and `.yml`.
+2. On Linux, if `just dev` passes, run `just dev-mutants-diff`. It mutation-tests the changed lines of every workspace member (`src/` and `crates/*/src/`) and re-runs `just dev` first. Skip `just dev-mutants-diff` on macOS (Linux CI runs `mutants-diff`), or when the diff touches no files other than `.md` and `.yml`.
 
-Both must be clean before any commit. Never commit with a failing CRAP gate or surviving mutants.
+Required gates must be clean before any commit. Never commit with a failing CRAP gate or surviving mutants.
 
 Exception: a diff that touches only `.md` files (docs, specs) needs no pre-commit check: `just dev` and `just dev-mutants-diff` can be skipped.
 The exception does not cover a Markdown file that a test reads, and an edit there needs `just dev`. `tests/docs.rs` and `crates/crapts/tests/docs.rs` read `README.md` and everything under `docs/`, `tests/golden.rs` checks the Cases table of `specs/44-golden-outputs.md`, and `scripts/release/test.sh` reads the changelogs.

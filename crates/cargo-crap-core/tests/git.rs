@@ -1461,3 +1461,41 @@ fn an_untracked_mode_follows_the_owner_execute_bit_as_git_does() {
         );
     }
 }
+
+#[test]
+fn rename_limit_and_fsmonitor_in_git_config_do_not_split_renames_or_run_hooks() {
+    isolate!();
+    let fixture = Fixture::new();
+    fixture.git(&["init", "-q", "-b", "main"]);
+    fixture.write("src/old.ts", "l1\nl2\nl3\nl4\nl5\nl6\n");
+    fixture.write("src/u1.ts", "u1\n");
+    fixture.write("src/u2.ts", "u2\n");
+    fixture.commit("base");
+    let repo = Repo::open(&fixture.root()).expect("open");
+    let base = repo.head().expect("head");
+
+    let marker = fixture.root().join("fsmonitor-ran");
+    let monitor_cmd = format!("echo ran > '{}'", marker.display());
+    fixture.git(&["config", "diff.renameLimit", "1"]);
+    fixture.git(&["config", "core.fsmonitor", &monitor_cmd]);
+
+    fs::remove_file(fixture.root().join("src/old.ts")).expect("rm old");
+    fs::remove_file(fixture.root().join("src/u1.ts")).expect("rm u1");
+    fs::remove_file(fixture.root().join("src/u2.ts")).expect("rm u2");
+    fixture.write("src/new.ts", "l1\nl2\nl3\nl4\nl5\nchanged\n");
+    fixture.write("src/a1.ts", "a1\n");
+    fixture.write("src/a2.ts", "a2\n");
+    fixture.git(&["-c", "core.fsmonitor=false", "add", "-A"]);
+
+    assert!(repo.is_dirty().expect("is_dirty"));
+    let changes = repo.changes(&base).expect("changes");
+    let renamed = changes
+        .iter()
+        .find(|c| c.status == ChangeStatus::Renamed)
+        .expect("~80% rename must stay Renamed under diff.renameLimit=1");
+    side(renamed.old.as_ref(), "src/old.ts");
+    side(renamed.new.as_ref(), "src/new.ts");
+    let hunks = repo.hunks(&base, renamed).expect("hunks");
+    assert_eq!(hunks.len(), 1, "{hunks:?}");
+    assert!(!marker.exists(), "core.fsmonitor must not execute");
+}

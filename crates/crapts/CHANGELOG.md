@@ -4,6 +4,16 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ## [Unreleased]
 
+### Fixed
+
+- `--base` now passes `-l0` on Git rename diffs so a user `diff.renameLimit`
+  setting cannot split renames into separate add and delete records, and passes
+  `-c core.fsmonitor=false` so scanning a repository never executes a
+  configured `fsmonitor` hook.
+- Markdown, PR-comment, and signal-reason tables now escape pipes, backticks,
+  and newlines in function names and file paths, and `SourceLinks`
+  percent-encodes reserved characters in `--commit-ref`.
+
 ## [0.1.0] - 2026-11-26
 
 ### Added

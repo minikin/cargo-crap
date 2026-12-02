@@ -259,7 +259,13 @@ fn command(
     // `GIT_DIFF_OPTS=--unified=<n>` would override `-U0`.
     command.env_remove("GIT_DIFF_OPTS");
     command
-        .args(["--literal-pathspecs", "-c", "core.quotePath=false"])
+        .args([
+            "--literal-pathspecs",
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "core.fsmonitor=false",
+        ])
         .current_dir(dir);
     command
 }
@@ -680,7 +686,9 @@ const PATCH_FLAGS: [&str; 5] = [
     "--inter-hunk-context=0",
 ];
 
-const RENAMES: &str = "--find-renames=50%";
+/// `-l0` overrides `diff.renameLimit` so Git's pairwise rename check stays on
+/// regardless of repository size or user configuration.
+const RENAME_FLAGS: [&str; 2] = ["--find-renames=50%", "-l0"];
 
 #[derive(Clone, Debug)]
 pub struct Repo {
@@ -861,7 +869,8 @@ impl Repo {
     ) -> Result<Vec<Change>, GitError> {
         let mut args = vec!["diff"];
         args.extend(OUTPUT_FLAGS);
-        args.extend([RENAMES, "--raw", "-z", base.as_str(), "--"]);
+        args.extend(RENAME_FLAGS);
+        args.extend(["--raw", "-z", base.as_str(), "--"]);
         let ran = self.run(args)?;
         let command = ran.command.clone();
         let mut changes = Vec::new();
@@ -1003,7 +1012,8 @@ impl Repo {
         paths.dedup();
         let mut args: Vec<&OsStr> = vec![OsStr::new("diff")];
         args.extend(OUTPUT_FLAGS.iter().chain(&PATCH_FLAGS).map(OsStr::new));
-        args.extend([RENAMES, base.as_str(), "--"].map(OsStr::new));
+        args.extend(RENAME_FLAGS.map(OsStr::new));
+        args.extend([base.as_str(), "--"].map(OsStr::new));
         args.extend(paths);
         let ran = self.run(args)?;
         let command = ran.command.clone();
