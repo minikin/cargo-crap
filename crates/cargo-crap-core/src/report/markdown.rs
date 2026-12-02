@@ -6,8 +6,9 @@
 use super::links::linkify;
 use super::per_crate::write_per_crate_markdown;
 use super::types::{
-    Grade, cc_display, delta_display, format_location_with_prev, no_change_message,
-    uncovered_cell_suffix, visible_delta_entries, write_abs_gfm_header, write_delta_gfm_header,
+    Grade, cc_display, code_span, delta_display, fenced, format_location_with_prev,
+    no_change_message, uncovered_cell_suffix, visible_delta_entries, write_abs_gfm_header,
+    write_delta_gfm_header,
 };
 use super::{RenderOptions, write_pr_comment_marker};
 use crate::delta::{DeltaCounts, DeltaEntry, DeltaReport};
@@ -67,14 +68,9 @@ fn write_markdown_entries_table(
             Some(p) => format!("{p:.1}"),
             None => "—".to_string(),
         };
-        let func = linkify(
-            format!("`{}`", entry.function),
-            opts,
-            &entry.file,
-            entry.line,
-        );
+        let func = linkify(code_span(&entry.function), opts, &entry.file, entry.line);
         let loc = linkify(
-            format!("`{}:{}`", entry.file.display(), entry.line),
+            code_span(&format!("{}:{}", entry.file.display(), entry.line)),
             opts,
             &entry.file,
             entry.line,
@@ -134,7 +130,12 @@ fn write_markdown_removed(
     writeln!(out)?;
     writeln!(out, "**Removed since baseline:**")?;
     for r in removed {
-        writeln!(out, "- `{}` (was {:.1})", r.function, r.baseline_crap)?;
+        writeln!(
+            out,
+            "- {} (was {:.1})",
+            fenced(&r.function),
+            r.baseline_crap
+        )?;
     }
     Ok(())
 }
@@ -151,7 +152,7 @@ fn write_delta_entries_table(
         let e = &de.current;
         let grade = Grade::of(e.crap, threshold);
         let cov = e.coverage.map_or("—".to_string(), |p| format!("{p:.1}"));
-        let func = linkify(format!("`{}`", e.function), opts, &e.file, e.line);
+        let func = linkify(code_span(&e.function), opts, &e.file, e.line);
         let loc_text = format_location_with_prev(&e.file, e.line, de.previous_file.as_deref());
         let loc = linkify(loc_text, opts, &e.file, e.line);
         writeln!(
@@ -710,5 +711,57 @@ mod tests {
         assert!(result.is_err(), "the write failure must surface");
         let written = String::from_utf8(sink.written).unwrap();
         assert!(!written.contains("regressed ·"), "{written}");
+    }
+
+    #[test]
+    fn delta_row_without_delta_value_renders_and_cells_escape_pipes_and_backticks() {
+        let report = DeltaReport {
+            entries: vec![DeltaEntry {
+                current: CrapEntry {
+                    file: PathBuf::from("src/a|b`c.rs"),
+                    function: "fn|1`2\n3".into(),
+                    line: 7,
+                    cyclomatic: 2.0,
+                    coverage: Some(50.0),
+                    crap: 4.5,
+                    ..CrapEntry::default()
+                },
+                baseline_crap: None,
+                delta: None,
+                status: DeltaStatus::Regressed,
+                baseline_signals: None,
+                reasons: Vec::new(),
+                previous_file: Some(PathBuf::from("old/x|y`z.rs")),
+            }],
+            removed: vec![crate::delta::RemovedEntry {
+                file: PathBuf::from("src/old|rm.rs"),
+                function: "gone`fn".into(),
+                baseline_crap: 9.0,
+            }],
+        };
+        let links = super::super::SourceLinks::new(
+            "https://github.com/o/r".into(),
+            "topic|release#1".into(),
+        );
+        for format in [Format::Human, Format::Markdown, Format::PrComment] {
+            let mut out = Vec::new();
+            let mut render_opts = super::super::test_support::opts(30.0, format);
+            render_opts.links = Some(&links);
+            super::super::render_delta(&report, &render_opts, &mut out).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(!text.is_empty(), "{format:?}");
+            if matches!(format, Format::Markdown | Format::PrComment) {
+                assert!(text.contains(r"`` fn\|1`2 3 ``"), "{format:?}:\n{text}");
+                assert!(
+                    text.contains(r"`` src/a\|b`c.rs:7 ``"),
+                    "{format:?}:\n{text}"
+                );
+                assert!(text.contains("`` gone`fn ``"), "{format:?}:\n{text}");
+                assert!(
+                    text.contains("/blob/topic%7Crelease%231/src/a%7Cb%60c.rs#L7"),
+                    "{format:?}:\n{text}"
+                );
+            }
+        }
     }
 }

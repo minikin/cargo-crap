@@ -433,10 +433,35 @@ pub(crate) fn no_change_message(counts: &DeltaCounts) -> &'static str {
 /// (Moved = "no meaningful score change").
 pub(crate) fn delta_display(de: &DeltaEntry) -> String {
     match de.status {
-        DeltaStatus::Regressed | DeltaStatus::Improved => signed_delta(de.delta.unwrap()),
+        DeltaStatus::Regressed | DeltaStatus::Improved => {
+            de.delta.map_or_else(String::new, signed_delta)
+        },
         DeltaStatus::New => "NEW".to_string(),
         DeltaStatus::Unchanged | DeltaStatus::Moved => String::new(),
     }
+}
+
+/// `text` as a GFM code span safe inside a table cell: line breaks collapsed,
+/// `|` escaped, then [`fenced`].
+pub(crate) fn code_span(text: &str) -> String {
+    fenced(&text.replace('|', "\\|"))
+}
+
+/// `text` as a single-line GFM code span fenced with more backticks than its
+/// longest run of them, so an embedded backtick or line break cannot close or
+/// split the span.
+pub(crate) fn fenced(text: &str) -> String {
+    let single_line = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+    let longest = single_line
+        .split(|c| c != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
+    if longest == 0 {
+        return format!("`{single_line}`");
+    }
+    let fence = "`".repeat(longest + 1);
+    format!("{fence} {single_line} {fence}")
 }
 
 /// Format a signed Δ value, widening the precision until it stops rounding
@@ -464,9 +489,10 @@ pub(crate) fn format_location_with_prev(
     line: usize,
     previous_file: Option<&std::path::Path>,
 ) -> String {
+    let cur = code_span(&format!("{}:{line}", file.display()));
     match previous_file {
-        Some(prev) => format!("`{}:{}` ← `{}`", file.display(), line, prev.display()),
-        None => format!("`{}:{}`", file.display(), line),
+        Some(prev) => format!("{cur} ← {}", code_span(&prev.display().to_string())),
+        None => cur,
     }
 }
 

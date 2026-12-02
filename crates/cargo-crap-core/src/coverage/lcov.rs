@@ -91,8 +91,9 @@ impl FileCoverage {
 
     /// Percentage of instrumented lines in `[start..=end]` hit at least once.
     ///
-    /// Returns `None` if `start > end`, `start > u32::MAX`, or no LCOV `DA`
-    /// records fall inside the span.
+    /// An `end` above `u32::MAX` is clamped to `u32::MAX`. Returns `None` if
+    /// `start > end`, `start > u32::MAX`, or no LCOV `DA` records fall inside
+    /// the span.
     #[must_use]
     pub fn coverage_in_span(
         &self,
@@ -110,11 +111,12 @@ impl FileCoverage {
 
     /// Maximal runs of uncovered instrumented lines in `[start..=end]`.
     ///
-    /// Only a *covered* instrumented line (hits > 0) closes a run;
+    /// Only a *covered* instrumented line (hits > 0) closes a run, so
     /// non-instrumented gaps are coalesced over. A range's `end` is the
     /// last unhit line seen, so ranges never extend onto non-instrumented
-    /// padding. Reversed spans, out-of-range spans, and spans with no LCOV
-    /// `DA` records yield no ranges.
+    /// padding. An `end` above `u32::MAX` is clamped to `u32::MAX`, while
+    /// `start > end`, `start > u32::MAX`, and spans with no LCOV `DA` records
+    /// yield an empty vector.
     #[must_use]
     pub fn uncovered_ranges_in_span(
         &self,

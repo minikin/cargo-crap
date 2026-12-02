@@ -91,12 +91,10 @@ impl SourceLinks {
         file: &Path,
         line: usize,
     ) -> String {
+        let commit_ref = utf8_percent_encode(&self.commit_ref, PATH_ENCODE_SET);
         let path = file.to_string_lossy().replace('\\', "/");
         let path = utf8_percent_encode(&path, PATH_ENCODE_SET);
-        format!(
-            "{}/blob/{}/{}#L{}",
-            self.repo_url, self.commit_ref, path, line
-        )
+        format!("{}/blob/{commit_ref}/{path}#L{line}", self.repo_url)
     }
 }
 
@@ -261,6 +259,15 @@ mod tests {
         assert_eq!(
             url,
             "https://github.com/o/r/blob/sha/src/a%20file%2350%25%3F%28draft%29.rs#L7"
+        );
+    }
+
+    #[test]
+    fn source_links_percent_encodes_reserved_commit_ref_bytes() {
+        let l = SourceLinks::new("https://github.com/o/r".into(), "topic|rel#1".into());
+        assert_eq!(
+            l.url_for(Path::new("src/a.rs"), 4),
+            "https://github.com/o/r/blob/topic%7Crel%231/src/a.rs#L4"
         );
     }
 

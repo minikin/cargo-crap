@@ -193,8 +193,11 @@ fn format_message(entry: &CrapEntry) -> String {
     )
 }
 
-/// Convert a path to a forward-slash URI string. SARIF's `artifactLocation.uri`
-/// must use `/` regardless of host platform — Windows backslashes become `/`.
+/// Convert a path to a forward-slash string for SARIF `artifactLocation.uri`.
+///
+/// Windows backslashes become `/`. Characters such as spaces or `#` stay
+/// unencoded so GitHub Code Scanning resolves the path directly against the
+/// repository tree.
 fn normalize_path(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }

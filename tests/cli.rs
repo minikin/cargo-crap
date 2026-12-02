@@ -3071,6 +3071,64 @@ fn epsilon_negative_is_rejected() {
 }
 
 #[test]
+fn non_finite_threshold_min_and_epsilon_are_rejected_from_flags_and_config() {
+    for flag in ["--threshold", "--min", "--epsilon"] {
+        for bad in ["NaN", "inf", "-inf"] {
+            cmd()
+                .arg("--path")
+                .arg(fixture_src())
+                .arg(format!("{flag}={bad}"))
+                .assert()
+                .code(2)
+                .stderr(predicate::str::contains(flag).and(predicate::str::contains("finite")));
+        }
+    }
+    let abs_src = std::fs::canonicalize(fixture_src()).expect("canonicalize fixture");
+    let abs_lcov = std::fs::canonicalize(fixture_lcov()).expect("canonicalize lcov");
+    for (key, bad) in [
+        ("threshold", "nan"),
+        ("threshold", "inf"),
+        ("min", "nan"),
+        ("min", "-inf"),
+        ("epsilon", "nan"),
+        ("epsilon", "inf"),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join(".cargo-crap.toml"),
+            format!("{key} = {bad}\n"),
+        )
+        .expect("write config");
+        cmd()
+            .current_dir(dir.path())
+            .arg("--path")
+            .arg(&abs_src)
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains(key).and(predicate::str::contains("finite")));
+    }
+
+    // CLI flags and `--all-rows` still override non-finite config values.
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join(".cargo-crap.toml"),
+        "threshold = inf\nmin = nan\n",
+    )
+    .expect("write config");
+    cmd()
+        .current_dir(dir.path())
+        .arg("--path")
+        .arg(&abs_src)
+        .arg("--lcov")
+        .arg(&abs_lcov)
+        .arg("--threshold")
+        .arg("1000")
+        .arg("--all-rows")
+        .assert()
+        .success();
+}
+
+#[test]
 fn epsilon_zero_is_accepted() {
     // Pins the strict-`<` boundary in validate_args. With `<=` the validator
     // would reject `--epsilon 0.0` (a documented setting) before the run

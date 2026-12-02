@@ -10,8 +10,8 @@
 
 use super::links::linkify;
 use super::types::{
-    Grade, cc_display, delta_display, uncovered_cell_suffix, write_abs_gfm_header,
-    write_delta_gfm_header,
+    Grade, cc_display, code_span, delta_display, fenced, uncovered_cell_suffix,
+    write_abs_gfm_header, write_delta_gfm_header,
 };
 use super::{RenderOptions, write_pr_comment_marker};
 use crate::delta::{DeltaCounts, DeltaEntry, DeltaReport, DeltaStatus, RemovedEntry};
@@ -105,13 +105,16 @@ fn write_pr_comment_row(
     let grade = Grade::of(e.crap, threshold);
     let cov = e.coverage.map_or("—".to_string(), |p| format!("{p:.1}"));
     let loc_text = strip_to_display(&e.file, prefix);
-    let func = linkify(format!("`{}`", e.function), opts, &e.file, e.line);
+    let func = linkify(code_span(&e.function), opts, &e.file, e.line);
     let prev_suffix = de
         .previous_file
         .as_ref()
-        .map(|p| format!(" ← `{}`", strip_to_display(p, prefix)))
+        .map(|p| format!(" ← {}", code_span(&strip_to_display(p, prefix))))
         .unwrap_or_default();
-    let loc_inner = format!("`{loc_text}:{}`{prev_suffix}", e.line);
+    let loc_inner = format!(
+        "{}{prev_suffix}",
+        code_span(&format!("{loc_text}:{}", e.line))
+    );
     let loc = linkify(loc_inner, opts, &e.file, e.line);
     writeln!(
         out,
@@ -140,8 +143,13 @@ fn write_pr_comment_abs_row(
     let grade = Grade::of(e.crap, threshold);
     let cov = e.coverage.map_or("—".to_string(), |p| format!("{p:.1}"));
     let loc_text = strip_to_display(&e.file, prefix);
-    let func = linkify(format!("`{}`", e.function), opts, &e.file, e.line);
-    let loc = linkify(format!("`{loc_text}:{}`", e.line), opts, &e.file, e.line);
+    let func = linkify(code_span(&e.function), opts, &e.file, e.line);
+    let loc = linkify(
+        code_span(&format!("{loc_text}:{}", e.line)),
+        opts,
+        &e.file,
+        e.line,
+    );
     writeln!(
         out,
         "| {} | {:.1} | {} | {} | {} | {} |{}",
@@ -408,8 +416,10 @@ fn write_pr_comment_removed_section(
         let loc = strip_to_display(&r.file, prefix);
         writeln!(
             out,
-            "- `{}` (was {:.1}) — `{}`",
-            r.function, r.baseline_crap, loc
+            "- {} (was {:.1}) — {}",
+            fenced(&r.function),
+            r.baseline_crap,
+            fenced(&loc)
         )?;
     }
     write_truncation_if_capped(out, b.removed.len())?;

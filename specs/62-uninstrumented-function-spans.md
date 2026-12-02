@@ -1,6 +1,6 @@
 # Spec 62: Functions with no instrumented lines have missing coverage
 
-**Status:** Approved
+**Status:** Implemented
 **Effort:** Small
 **Module:** `crates/cargo-crap-core/src/coverage/lcov.rs`, `src/merge.rs`
 
