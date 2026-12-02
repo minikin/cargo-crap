@@ -240,7 +240,11 @@ keeler-branch:
     else
         echo "no crap-baseline.json committed — threshold only, no delta gate"
     fi
-    just mutants-diff
+    if [ "$(uname -s)" = "Linux" ]; then
+        just mutants-diff
+    else
+        echo "non-Linux host: skipping mutants-diff (runs in Linux CI)"
+    fi
 
 # The fork after approval, as a recipe. /keeler:spec asks which road once
 # it has set `Status: Approved`, and the "graph" answer runs this — so the
