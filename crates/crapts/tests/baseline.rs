@@ -1847,6 +1847,40 @@ fn crapts_json_rows_carry_the_row_fingerprint() {
 }
 
 #[test]
+fn a_delta_written_at_a_zero_or_negative_threshold_loads_back_as_a_baseline() {
+    let d = f_tree(&lcov(&[("src/f.ts", &[(1, 0)])]));
+    let args = ["src/f.ts", "--coverage", "cov.info", "--format", "json"];
+    let absolute = invoke(d.path(), &args);
+    check(&absolute, 0);
+    fs::write(d.path().join("base.json"), &absolute.stdout).unwrap();
+    for (threshold, name) in [("-1", "negative.json"), ("0", "zero.json")] {
+        let delta = invoke(
+            d.path(),
+            &[
+                &args[..],
+                &["--baseline", "base.json", "--threshold", threshold],
+            ]
+            .concat(),
+        );
+        check(&delta, 0);
+        let doc = validated_delta(&delta.stdout);
+        assert_eq!(
+            doc["threshold"].as_f64(),
+            Some(threshold.parse().unwrap()),
+            "{threshold}"
+        );
+        fs::write(d.path().join(name), &delta.stdout).unwrap();
+        let reloaded = invoke(d.path(), &[&args[..], &["--baseline", name]].concat());
+        check(&reloaded, 0);
+        assert_eq!(
+            validated_delta(&reloaded.stdout)["entries"][0]["status"],
+            "unchanged",
+            "{threshold}"
+        );
+    }
+}
+
+#[test]
 fn a_baseline_without_fingerprints_is_admitted_and_pairs_by_name() {
     let d = f_tree(&lcov(&[("src/f.ts", &[(1, 0)])]));
     let args = ["src/f.ts", "--coverage", "cov.info", "--format", "json"];
