@@ -959,7 +959,8 @@ fn prepare_output(path: Option<&PathBuf>) -> Result<Box<dyn Write>> {
                 format!("creating output file {}", p.display())
             })?))
         },
-        None => Box::new(io::stdout()),
+        // Bare stdout is line-buffered, so pretty JSON costs a write per line.
+        None => Box::new(BufWriter::new(io::stdout().lock())),
     })
 }
 
@@ -2009,9 +2010,20 @@ fn run() -> Result<ExitCode> {
         out.as_mut(),
     )?;
     if cli.print_signal_regressions {
-        serde_json::to_writer(io::stdout().lock(), &outcome.signal_regressions)?;
+        print_signal_regressions(outcome.signal_regressions, &mut io::stdout().lock())?;
     }
     Ok(outcome.exit_code())
+}
+
+/// The gated signal count for the GitHub Action, as one JSON line.
+fn print_signal_regressions(
+    count: Option<usize>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    serde_json::to_writer(&mut *out, &count)?;
+    writeln!(out)
+        .and_then(|()| out.flush())
+        .context("writing the signal regression count")
 }
 
 #[cfg(test)]

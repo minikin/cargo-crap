@@ -6,6 +6,7 @@
 
 use assert_cmd::Command;
 use predicates::prelude::*;
+use std::fmt::Write as _;
 
 fn fixture_src() -> &'static str {
     "tests/fixtures/sample_project/src"
@@ -80,7 +81,7 @@ fn signal_count_uses_the_filtered_baseline_before_display_limits() {
             .args(["--output", "out.json", "--format", "json", extra])
             .assert()
             .success()
-            .stdout(expected);
+            .stdout(format!("{expected}\n"));
     }
     std::fs::write(dir.path().join("lib.rs"), "").unwrap();
     cmd()
@@ -90,7 +91,23 @@ fn signal_count_uses_the_filtered_baseline_before_display_limits() {
         .args(["--output", "out.json"])
         .assert()
         .success()
-        .stdout("0");
+        .stdout("0\n");
+    let closed = run_with_closed_stdout(
+        dir.path(),
+        &[
+            "--print-signal-regressions",
+            "--baseline",
+            "base.json",
+            "--output",
+            "out.json",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&closed.stderr);
+    assert_eq!(closed.status.code(), Some(2), "closed stdout: {stderr}");
+    assert!(
+        stderr.contains("writing the signal regression count"),
+        "closed stdout: {stderr}"
+    );
 }
 
 #[test]
@@ -1405,6 +1422,170 @@ fn output_writes_to_file() {
         !entries.is_empty(),
         "output file must contain at least one entry"
     );
+}
+
+const SIMPLE_HOT: &str = "pub fn hot(x: i32) -> i32 { x }";
+const COMPLEX_HOT: &str = "pub fn hot(x: i32) -> i32 { match x { 0 => 1, 1 => 2, 2 => 3, 3 => 4, 4 => 5, 5 => 6, 6 => 7, _ => 0 } }";
+
+/// Source whose JSON report is far larger than one 8 KiB write buffer.
+fn large_report_source(hot: &str) -> String {
+    let mut source = String::new();
+    for i in 0..300 {
+        writeln!(
+            source,
+            "pub fn f{i}(x: i32) -> i32 {{ if x > {i} {{ x }} else {{ -x }} }}"
+        )
+        .unwrap();
+    }
+    writeln!(source, "{hot}").unwrap();
+    source
+}
+
+fn large_report_tree() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("lib.rs"), large_report_source(SIMPLE_HOT)).unwrap();
+    dir
+}
+
+/// `baseline.json` records `hot` as trivial, and the source then makes it
+/// complex enough to regress and to cross the default threshold.
+fn regressed_report_tree() -> tempfile::TempDir {
+    let dir = large_report_tree();
+    cmd()
+        .current_dir(&dir)
+        .args(["--format", "json", "--output", "baseline.json"])
+        .assert()
+        .success();
+    std::fs::write(dir.path().join("lib.rs"), large_report_source(COMPLEX_HOT)).unwrap();
+    dir
+}
+
+fn report_run(
+    dir: &std::path::Path,
+    args: &[&str],
+    output: Option<&std::path::Path>,
+) -> std::process::Output {
+    let mut command = cmd();
+    command.current_dir(dir).args(args);
+    if let Some(path) = output {
+        command.arg("--output").arg(path);
+    }
+    command.output().unwrap()
+}
+
+#[test]
+fn stdout_carries_the_same_bytes_as_the_output_file() {
+    let dir = regressed_report_tree();
+    let file = dir.path().join("report.out");
+    let modes: [&[&str]; 3] = [&[], &["--summary"], &["--baseline", "baseline.json"]];
+    for format in [
+        "human",
+        "json",
+        "github",
+        "markdown",
+        "pr-comment",
+        "sarif",
+        "shields",
+    ] {
+        for mode in modes {
+            if format == "sarif" && mode.contains(&"--baseline") {
+                continue;
+            }
+            let args = [&["--format", format], mode].concat();
+            let context = format!("{args:?}");
+            let _ = std::fs::remove_file(&file);
+            let to_stdout = report_run(dir.path(), &args, None);
+            assert!(
+                to_stdout.status.success(),
+                "{context}: stdout run failed: {}",
+                String::from_utf8_lossy(&to_stdout.stderr)
+            );
+            let to_file = report_run(dir.path(), &args, Some(&file));
+            assert!(
+                to_file.status.success(),
+                "{context}: --output run failed: {}",
+                String::from_utf8_lossy(&to_file.stderr)
+            );
+            assert!(
+                to_file.stdout.is_empty(),
+                "{context}: --output left bytes on stdout"
+            );
+            assert!(!to_stdout.stdout.is_empty(), "{context}: empty report");
+            assert_eq!(
+                to_stdout.stdout,
+                std::fs::read(&file).unwrap(),
+                "{context}: stdout and --output bytes differ"
+            );
+            let text = String::from_utf8_lossy(&to_stdout.stdout);
+            match (format, mode) {
+                ("json", []) => assert!(
+                    to_stdout.stdout.len() > 32 * 1024,
+                    "{context}: report must span several write buffers"
+                ),
+                ("json", [_, _]) => assert!(
+                    text.contains("\"status\": \"regressed\""),
+                    "{context}: no regression in {text}"
+                ),
+                ("github", _) => assert!(
+                    text.contains("::warning file="),
+                    "{context}: no annotation in {text}"
+                ),
+                _ => {},
+            }
+        }
+    }
+}
+
+#[test]
+fn sarif_with_a_baseline_is_rejected_on_both_destinations() {
+    let dir = regressed_report_tree();
+    let file = dir.path().join("report.sarif");
+    let args = ["--format", "sarif", "--baseline", "baseline.json"];
+    for output in [None, Some(file.as_path())] {
+        let run = report_run(dir.path(), &args, output);
+        let context = format!("{args:?} --output {output:?}");
+        assert_eq!(run.status.code(), Some(2), "{context}: exit code");
+        assert!(run.stdout.is_empty(), "{context}: stdout");
+        assert!(
+            String::from_utf8_lossy(&run.stderr).contains("incompatible with --baseline"),
+            "{context}: stderr"
+        );
+    }
+}
+
+/// Runs the binary with stdout on a pipe whose read end is already closed.
+fn run_with_closed_stdout(
+    dir: &std::path::Path,
+    args: &[&str],
+) -> std::process::Output {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    std::process::Command::new(env!("CARGO_BIN_EXE_cargo-crap"))
+        .current_dir(dir)
+        .env("CARGO_TARGET_DIR", own_cache_dir())
+        .args(args)
+        .stdout(writer)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_closed_stdout_fails_with_exit_code_two() {
+    let small = tempfile::tempdir().expect("tempdir");
+    std::fs::write(small.path().join("lib.rs"), "pub fn f() {}").unwrap();
+    let output = run_with_closed_stdout(small.path(), &["--format", "json"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "small report: {stderr}");
+    assert!(
+        stderr.starts_with("Error: flushing output"),
+        "small report fails at the final flush: {stderr}"
+    );
+
+    let large = large_report_tree();
+    let output = run_with_closed_stdout(large.path(), &["--format", "json"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "large report: {stderr}");
+    assert!(stderr.starts_with("Error: "), "large report: {stderr}");
 }
 
 // --- --baseline / delta mode ---
