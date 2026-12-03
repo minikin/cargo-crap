@@ -7,7 +7,7 @@
 
 use super::RenderOptions;
 use super::links::linkify;
-use super::types::uncovered_display;
+use super::types::{code_span, uncovered_display};
 use crate::delta::{DeltaEntry, DeltaReport, Reason, gating_signal_count};
 use anyhow::Result;
 use std::io::Write;
@@ -155,13 +155,13 @@ fn write_gfm_table(
     writeln!(out, "|---|---|---|---|---|---|")?;
     for (entry, reason) in rows {
         let e = &entry.current;
-        let func = linkify(format!("`{}`", e.function), opts, &e.file, e.line);
+        let func = linkify(code_span(&e.function), opts, &e.file, e.line);
         writeln!(
             out,
-            "| {} | {} `{}` | {} | {} | {} | {} |",
+            "| {} | {} {} | {} | {} | {} | {} |",
             if reason.gating { "✗" } else { "·" },
             func,
-            location(entry, prefix),
+            code_span(&location(entry, prefix)),
             reason.signal.name(),
             change(reason),
             lines_cell(reason),
@@ -387,5 +387,16 @@ mod tests {
             ],
         )]);
         assert_eq!(gating_signal_count(&r), 1);
+    }
+
+    #[test]
+    fn reason_table_escapes_pipes_and_backticks_in_names_and_paths() {
+        let mut de = entry("fn|a`b", vec![reason(Signal::Nesting, Some(1), 2, true)]);
+        de.current.file = PathBuf::from("src/p|q`r.rs");
+        let md = markdown(&report(vec![de]), None);
+        assert!(
+            md.contains(r"| ✗ | `` fn\|a`b `` `` p\|q`r.rs:142 `` | nesting |"),
+            "{md}"
+        );
     }
 }

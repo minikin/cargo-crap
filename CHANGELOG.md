@@ -8,6 +8,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 
+## [0.11.0] - 2026-12-02
+
+Functions whose spans contain no LCOV `DA` records, such as `#[cfg]`-disabled
+code or `#[coverage(off)]` functions, now follow `--missing` instead of
+reporting `100.0%` coverage. `FileCoverage::coverage_in_span` returns
+`Option<f64>` in `cargo-crap-core` 0.3.0, and LCOV parsing saturates repeated
+hit counts at `u64::MAX`. CLI and effective config validation now reject
+non-finite numeric settings, the Markdown and PR-comment renderers escape pipes,
+backticks, and newlines, and `SourceLinks` percent-encodes reserved commit-ref
+characters.
+
+### Changed
+
+- **Breaking library API.** `FileCoverage::coverage_in_span` now returns
+  `Option<f64>` (`None` when no `DA` records fall inside the span, or when
+  `start > end` or `start > u32::MAX`). Both `coverage_in_span` and
+  `uncovered_ranges_in_span` clamp oversized `end` bounds to `u32::MAX`. Bumped
+  `cargo-crap-core` to `0.3.0`.
+
+### Fixed
+
+- Functions with no LCOV `DA` records in their span (`#[cfg]`-disabled targets
+  or features, `#[coverage(off)]`, or spans skipped by the coverage tool) now
+  have missing coverage and follow `--missing`, even when their file matches an
+  LCOV `SF` record. Previously they reported `100.0%` coverage (spec 62,
+  [#173](https://github.com/minikin/cargo-crap/issues/173)). Under the default
+  `--missing pessimistic` policy, complex uninstrumented functions now score
+  `CC² + CC` and can trip `--fail-above` unless omitted with `--missing skip`
+  or covered by a merged multi-target LCOV report. Against a baseline recorded
+  before this fix, such functions report `Regressed` when the rise exceeds
+  `--epsilon`, or appear in `removed` under `--missing skip`, until the
+  baseline is refreshed.
+- `parse_lcov` and `parse_lcov_with` now saturate repeated `DA` hit counts at
+  `u64::MAX` instead of panicking in debug builds or wrapping a covered line to
+  zero in release builds, matching `FileCoverage::merge_from`.
+- Reject non-finite (`NaN`, `inf`, `-inf`) CLI flags (`--threshold`, `--min`,
+  `--epsilon`, `--dup-threshold`) and effective config values (`threshold`,
+  `min`, `epsilon`) instead of letting `NaN` or `inf` disable `--fail-above`
+  and `--fail-regression` gates. Direct callers of the `github` renderer also
+  skip annotations when given a `NaN` threshold.
+- Escape pipes, backticks, and newlines in Markdown and PR-comment table cells,
+  percent-encode reserved characters in `SourceLinks` commit refs, and avoid
+  panicking on caller-built `DeltaEntry` rows with `delta: None`.
+
+
 ## [0.10.0] - 2026-11-25
 
 With structural signals enabled, `cargo crap --baseline` reports where
@@ -1132,7 +1177,8 @@ output points at v2.
 
 <!-- Version links -->
 
-[Unreleased]: https://github.com/minikin/cargo-crap/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/minikin/cargo-crap/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/minikin/cargo-crap/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/minikin/cargo-crap/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/minikin/cargo-crap/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/minikin/cargo-crap/compare/v0.7.0...v0.8.0

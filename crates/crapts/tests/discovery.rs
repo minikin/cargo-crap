@@ -1,3 +1,6 @@
+mod common;
+
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -9,7 +12,7 @@ fn git(
     cwd: &Path,
     args: &[&str],
 ) {
-    let output = Command::new("git")
+    let output = common::git()
         .current_dir(cwd)
         .args(["-c", "core.fsmonitor=false"])
         .args(args)
@@ -1268,5 +1271,131 @@ printf '%s/\377\n' "$CRAPTS_TEST_INVALID_GIT_PATH"
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Every route by which a caller's environment reaches Git, each aimed at
+/// something a fixture must not see: a marker key in every config source,
+/// a failing signer, a `*.rs` ignore, a `hostile` attribute, repository
+/// and attribute-source overrides that do not exist, and sha256 and
+/// reftable defaults for new repositories.
+fn hostile_git_env(dir: &Path) -> Vec<(&'static str, OsString)> {
+    fs::create_dir_all(dir.join("xdg/git")).expect("xdg dir");
+    fs::create_dir_all(dir.join("template")).expect("template dir");
+    for source in ["global", "system", "config", "template/config"] {
+        let config = format!(
+            "[fixture]\n\thostile = {source}\n[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = false\n"
+        );
+        fs::write(dir.join(source), config).expect("config");
+    }
+    fs::write(dir.join("xdg/git/ignore"), "*.rs\n").expect("ignore");
+    fs::write(dir.join("xdg/git/attributes"), "* hostile\n").expect("attributes");
+    let path = |name: &str| dir.join(name).into_os_string();
+    vec![
+        ("GIT_CONFIG_GLOBAL", path("global")),
+        ("GIT_CONFIG_SYSTEM", path("system")),
+        ("GIT_CONFIG", path("config")),
+        ("XDG_CONFIG_HOME", path("xdg")),
+        ("GIT_TEMPLATE_DIR", path("template")),
+        ("GIT_DIR", path("elsewhere.git")),
+        ("GIT_WORK_TREE", dir.into()),
+        ("GIT_INDEX_FILE", path("index")),
+        ("GIT_COMMON_DIR", path("common")),
+        ("GIT_OBJECT_DIRECTORY", path("objects")),
+        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", path("alternates")),
+        ("GIT_REFERENCE_BACKEND", "no-such-backend".into()),
+        ("GIT_ATTR_SOURCE", "no-such-tree".into()),
+        ("GIT_DEFAULT_HASH", "sha256".into()),
+        ("GIT_DEFAULT_REF_FORMAT", "reftable".into()),
+        (
+            "GIT_CONFIG_PARAMETERS",
+            "'fixture.hostile'='parameters' 'commit.gpgsign'='true' 'gpg.program'='false'".into(),
+        ),
+    ]
+}
+
+#[test]
+fn fixture_git_sees_nothing_the_callers_environment_sets() {
+    let dir = tempdir().unwrap();
+    let hostile = hostile_git_env(&dir.path().join("hostile"));
+    let probe = dir.path().join("probe");
+    fs::create_dir(&probe).expect("probe dir");
+    let git = |args: &[&str]| {
+        let mut command = Command::new("git");
+        command.envs(hostile.iter().cloned());
+        let out = common::isolate_git(&mut command)
+            .current_dir(&probe)
+            .args(args)
+            .output()
+            .expect("git");
+        let mut seen = String::from_utf8_lossy(&out.stdout).into_owned();
+        seen.push_str(&String::from_utf8_lossy(&out.stderr));
+        seen.trim().to_owned()
+    };
+    let init = git(&["init", "-q"]);
+    fs::write(probe.join("x.rs"), "").expect("x.rs");
+    let seen = [
+        ("init", init),
+        ("config", git(&["config", "--get-all", "fixture.hostile"])),
+        ("hash", git(&["rev-parse", "--show-object-format"])),
+        ("reftable", probe.join(".git/reftable").exists().to_string()),
+        (
+            "repository here",
+            (probe.join(".git").is_dir() && !dir.path().join("hostile/elsewhere.git").exists())
+                .to_string(),
+        ),
+        ("system attributes", git(&["var", "GIT_ATTR_SYSTEM"])),
+        ("ignored", git(&["check-ignore", "x.rs"])),
+        ("attribute", git(&["check-attr", "hostile", "--", "x.rs"])),
+        (
+            "commit",
+            git(&[
+                "-c",
+                "user.name=f",
+                "-c",
+                "user.email=f@e",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "probe",
+            ]),
+        ),
+    ];
+    let expected = [
+        ("init", ""),
+        ("config", ""),
+        ("hash", "sha1"),
+        ("reftable", "false"),
+        ("repository here", "true"),
+        ("system attributes", ""),
+        ("ignored", ""),
+        ("attribute", "x.rs: hostile: unspecified"),
+        ("commit", ""),
+    ]
+    .map(|(name, value)| (name, value.to_owned()));
+    assert_eq!(seen, expected);
+}
+
+/// The ordinary file-set case writes a SHA-1 gitlink, which a repository its
+/// fixture initialized under an inherited sha256 default would reject.
+#[test]
+fn fixture_repositories_ignore_inherited_defaults_for_new_repositories() {
+    let test = "discover_the_ordinary_git_file_set";
+    let output = Command::new(std::env::current_exe().expect("test binary"))
+        .args([test, "--exact", "--test-threads=1"])
+        .env("GIT_DEFAULT_HASH", "sha256")
+        .env(
+            "GIT_CONFIG_PARAMETERS",
+            "'init.defaultObjectFormat'='sha256'",
+        )
+        .output()
+        .expect("re-running the test binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("running 1 test"), "{stdout}");
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }

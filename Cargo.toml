@@ -1,6 +1,6 @@
 [package]
 name = "cargo-crap"
-version = "0.10.0"
+version = "0.11.0"
 edition.workspace = true
 rust-version = "1.88"
 authors.workspace = true
@@ -24,6 +24,7 @@ exclude = [
     "npm/",
     "reviews/",
     "scripts/action/crapts/",
+    "scripts/action/isolated-git.sh",
     "scripts/gates/",
     "scripts/release/",
     "specs/",
@@ -56,7 +57,7 @@ repository = "https://github.com/minikin/cargo-crap"
 homepage = "https://github.com/minikin/cargo-crap"
 
 [workspace.dependencies]
-cargo-crap-core = { path = "crates/cargo-crap-core", version = "=0.2.1" }
+cargo-crap-core = { path = "crates/cargo-crap-core", version = "=0.3.0" }
 anyhow = "1"
 clap = "4.4"
 comfy-table = "7"

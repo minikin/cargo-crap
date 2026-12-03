@@ -318,6 +318,38 @@ fn a_change_to_any_golden_proptest_seed_runs_the_rust_jobs() {
     );
 }
 
+#[test]
+fn adding_or_deleting_any_proptest_seed_runs_the_rust_jobs() {
+    let rust = globs(CI, "            rust:");
+    for seed in [
+        "tests/acceptance.proptest-regressions",
+        "tests/golden/encode.proptest-regressions",
+        "crates/crapts/tests/names.proptest-regressions",
+        "crates/crapts/tests/signal_reports/generated.proptest-regressions",
+        "proptest-regressions/complexity.txt",
+        "crates/crapts/proptest-regressions/names.txt",
+    ] {
+        assert!(
+            any_glob_matches(&rust, seed),
+            "the rust filter misses {seed}"
+        );
+    }
+}
+
+#[test]
+fn a_directory_integration_target_s_seed_runs_the_rust_jobs() {
+    let rust = globs(CI, "            rust:");
+    for seed in [
+        "tests/proptest-regressions/main.txt",
+        "tests/proptest-regressions/props/laws.txt",
+    ] {
+        assert!(
+            any_glob_matches(&rust, seed),
+            "the rust filter misses {seed}"
+        );
+    }
+}
+
 struct Step {
     name: String,
     condition: String,

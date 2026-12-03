@@ -977,7 +977,7 @@ fn a_report_refreshed_in_place_is_read_before_the_output_is_truncated() {
 fn scoped_repo() -> tempfile::TempDir {
     let repo = tempfile::tempdir().unwrap();
     assert!(
-        std::process::Command::new("git")
+        common::git()
             .args(["init", "-q"])
             .current_dir(repo.path())
             .status()
@@ -1844,6 +1844,40 @@ fn crapts_json_rows_carry_the_row_fingerprint() {
         first_row_members(&bare_delta.stdout)[5..8],
         ["crap", "fingerprint", "baseline_crap"]
     );
+}
+
+#[test]
+fn a_delta_written_at_a_zero_or_negative_threshold_loads_back_as_a_baseline() {
+    let d = f_tree(&lcov(&[("src/f.ts", &[(1, 0)])]));
+    let args = ["src/f.ts", "--coverage", "cov.info", "--format", "json"];
+    let absolute = invoke(d.path(), &args);
+    check(&absolute, 0);
+    fs::write(d.path().join("base.json"), &absolute.stdout).unwrap();
+    for (threshold, name) in [("-1", "negative.json"), ("0", "zero.json")] {
+        let delta = invoke(
+            d.path(),
+            &[
+                &args[..],
+                &["--baseline", "base.json", "--threshold", threshold],
+            ]
+            .concat(),
+        );
+        check(&delta, 0);
+        let doc = validated_delta(&delta.stdout);
+        assert_eq!(
+            doc["threshold"].as_f64(),
+            Some(threshold.parse().unwrap()),
+            "{threshold}"
+        );
+        fs::write(d.path().join(name), &delta.stdout).unwrap();
+        let reloaded = invoke(d.path(), &[&args[..], &["--baseline", name]].concat());
+        check(&reloaded, 0);
+        assert_eq!(
+            validated_delta(&reloaded.stdout)["entries"][0]["status"],
+            "unchanged",
+            "{threshold}"
+        );
+    }
 }
 
 #[test]

@@ -11,6 +11,8 @@ import unittest
 from urllib.parse import unquote
 from urllib.request import urlopen
 
+from isolated_git import isolated_git_env
+
 ROOT = Path(__file__).resolve().parents[3]
 RELEASE = ROOT / "scripts/release"
 WRAPPER = Path("npm/crapts/package.json")
@@ -70,15 +72,19 @@ class Promotions(unittest.TestCase):
         repo.mkdir()
         config = directory / "fixture.npmrc"
         config.write_text(f"registry={url}/\n@minikin_:registry={url}/\n//127.0.0.1:{server.server_port}/:_authToken=fixture\n")
-        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
-                   npm_config_registry=url, npm_config_userconfig=str(config),
+        env = dict(os.environ, npm_config_registry=url, npm_config_userconfig=str(config),
                    npm_config_cache=str(directory / "cache"), npm_config_fetch_retries="0",
                    npm_config_update_notifier="false")
         for key in ["GITHUB_OUTPUT", "NPM_TOKEN", "NODE_AUTH_TOKEN"]:
             env.pop(key, None)
+        git_env = isolated_git_env(directory)
+        # The release scripts under test keep the caller's Git config.
+        for scope, isolated in [(env, False), (git_env, True)]:
+            seen = subprocess.check_output(["git", "var", "GIT_CONFIG_GLOBAL"], env=scope, text=True)
+            self.assertEqual("git-isolation-absent" in seen, isolated, seen)
 
         def git(*args):
-            return subprocess.check_output(["git", *args], cwd=repo, env=env, text=True).strip()
+            return subprocess.check_output(["git", *args], cwd=repo, env=git_env, text=True).strip()
 
         git("init", "--bare", "-q", str(remote))
         git("init", "-q")
@@ -97,7 +103,7 @@ class Promotions(unittest.TestCase):
         ]
         stream = "\n".join(f"commit refs/heads/releases\ncommitter Fixture <fixture@example.invalid> {1000000000+i} +0000\ndata 1\nx\n"
                            for i in range(len(cases) + 1))
-        subprocess.run(["git", "fast-import", "--quiet"], input=stream.encode(), cwd=repo, env=env, check=True)
+        subprocess.run(["git", "fast-import", "--quiet"], input=stream.encode(), cwd=repo, env=git_env, check=True)
         first, *commits = git("rev-list", "--reverse", "releases").splitlines()
         git("push", "-q", "origin", first + ":refs/tags/v1", first + ":refs/tags/crapts-v1")
         for path in [WRAPPER, ACTION, Path("crates/crapts/Cargo.toml"), Path("scripts/release/move-tag.sh")]:

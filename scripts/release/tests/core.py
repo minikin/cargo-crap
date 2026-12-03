@@ -6,8 +6,11 @@ import tarfile
 import tempfile
 import threading
 import unittest
+import unittest.mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from isolated_git import isolated_git_env
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 ROOT = SCRIPTS.parents[1]
@@ -61,6 +64,7 @@ class CoreRelease(unittest.TestCase):
         self.addCleanup(server.shutdown)
         self.api = f"http://127.0.0.1:{server.server_port}"
         self.env = os.environ.copy()
+        self.git_env = isolated_git_env(self.base)
         self.env["CARGO_NET_OFFLINE"] = "true"
         self.env["TEST_API"] = self.api
         self.env["REAL_CARGO"] = subprocess.check_output(
@@ -108,12 +112,12 @@ class CoreRelease(unittest.TestCase):
             "--git-dir=" + str(self.remote), "symbolic-ref", "HEAD", "refs/heads/main"
         )
 
-    def cmd(self, args, check=True):
+    def cmd(self, args, check=True, env=None):
         result = subprocess.run(
             args,
             check=False,
             cwd=self.repo,
-            env=self.env,
+            env=self.env if env is None else env,
             capture_output=True,
             text=True,
         )
@@ -122,7 +126,7 @@ class CoreRelease(unittest.TestCase):
         return result
 
     def git(self, *args):
-        return self.cmd(["git", *args]).stdout
+        return self.cmd(["git", *args], env=self.git_env).stdout
 
     def write(self, path, data):
         dest = self.repo / path
@@ -151,6 +155,12 @@ class CoreRelease(unittest.TestCase):
     def tag(self):
         self.git("tag", TAG)
         self.git("push", "-q", "origin", TAG)
+
+    def test_release_scripts_keep_the_callers_git_config_and_fixture_git_does_not(self):
+        script = self.cmd(["git", "var", "GIT_CONFIG_GLOBAL"]).stdout
+        fixture = self.git("var", "GIT_CONFIG_GLOBAL")
+        self.assertNotIn("git-isolation-absent", script)
+        self.assertIn("git-isolation-absent", fixture)
 
     def test_core_release_check_detects_unpublished_versions_tag_conflicts_and_fails_closed_on_errors(
         self,
@@ -419,6 +429,80 @@ class CoreRelease(unittest.TestCase):
             "crapts-v" + version,
             code=1,
             message="npm/crapts/package.json",
+        )
+
+
+def hostile_git_env(h):
+    """Every route by which a caller's environment reaches git, each aimed at
+    something a fixture must not see: a marker key in every config source, a
+    failing signer, a `*.rs` ignore, a `hostile` attribute, repository and
+    attribute-source overrides that do not exist, and sha256 and reftable
+    defaults for new repositories."""
+    (h / "xdg/git").mkdir(parents=True)
+    (h / "template").mkdir()
+    for source in ["global", "system", "config", "template/config"]:
+        (h / source).write_text(
+            f"[fixture]\n\thostile = {source}\n[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = false\n"
+        )
+    (h / "xdg/git/ignore").write_text("*.rs\n")
+    (h / "xdg/git/attributes").write_text("* hostile\n")
+    return {
+        "GIT_CONFIG_GLOBAL": str(h / "global"),
+        "GIT_CONFIG_SYSTEM": str(h / "system"),
+        "GIT_CONFIG": str(h / "config"),
+        "XDG_CONFIG_HOME": str(h / "xdg"),
+        "GIT_TEMPLATE_DIR": str(h / "template"),
+        "GIT_DIR": str(h / "elsewhere.git"),
+        "GIT_WORK_TREE": str(h),
+        "GIT_INDEX_FILE": str(h / "index"),
+        "GIT_COMMON_DIR": str(h / "common"),
+        "GIT_OBJECT_DIRECTORY": str(h / "objects"),
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(h / "alternates"),
+        "GIT_REFERENCE_BACKEND": "no-such-backend",
+        "GIT_ATTR_SOURCE": "no-such-tree",
+        "GIT_DEFAULT_HASH": "sha256",
+        "GIT_DEFAULT_REF_FORMAT": "reftable",
+        "GIT_CONFIG_PARAMETERS": "'fixture.hostile'='parameters' 'commit.gpgsign'='true' 'gpg.program'='false'",
+    }
+
+
+class IsolatedGit(unittest.TestCase):
+    def test_fixture_git_sees_nothing_the_callers_environment_sets(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        probe = base / "probe"
+        with unittest.mock.patch.dict(os.environ, hostile_git_env(base / "hostile")):
+            env = isolated_git_env(base)
+
+        def git(*args, cwd=probe):
+            result = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True)
+            return (result.stdout + result.stderr).strip()
+
+        self.assertEqual(git("init", "-q", str(probe), cwd=base), "")
+        (probe / "x.rs").write_text("")
+        seen = {
+            "config": git("config", "--get-all", "fixture.hostile"),
+            "hash": git("rev-parse", "--show-object-format"),
+            "reftable": (probe / ".git/reftable").exists(),
+            "gitdir": git("rev-parse", "--absolute-git-dir"),
+            "system-attributes": git("var", "GIT_ATTR_SYSTEM"),
+            "ignored": git("check-ignore", "x.rs"),
+            "attribute": git("check-attr", "hostile", "--", "x.rs"),
+            "commit": git("-c", "user.name=f", "-c", "user.email=f@e", "commit", "-q", "--allow-empty", "-m", "probe"),
+        }
+        self.assertEqual(
+            seen,
+            {
+                "config": "",
+                "hash": "sha1",
+                "reftable": False,
+                "gitdir": str(probe / ".git"),
+                "system-attributes": "",
+                "ignored": "",
+                "attribute": "x.rs: hostile: unspecified",
+                "commit": "",
+            },
         )
 
 

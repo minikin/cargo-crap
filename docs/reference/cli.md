@@ -98,9 +98,11 @@ for `| less -R`). `NO_COLOR` wins when both are set.
 
 ## The `--missing` policy
 
-Some functions have complexity data but no coverage data: the coverage
-tool didn't instrument them, or they were excluded via `#[cfg(test)]`, or
-the coverage run was scoped to a subset of the workspace. Three policies:
+Functions have missing coverage when their file has no matching LCOV `SF`
+record or their span contains no `DA` records. This happens when `#[cfg]`
+compiles a function out on the coverage target, when a function is marked
+`#[coverage(off)]`, or when the coverage run measures only part of the
+workspace. Choose one of three policies:
 
 - **pessimistic** (default): treat as 0% covered. Surfaces unmapped code as
   a red flag. Correct for CI gates.

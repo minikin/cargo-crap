@@ -77,7 +77,7 @@
           "type": ["number", "null"],
           "minimum": 0,
           "maximum": 100,
-          "description": "Coverage percentage in [0, 100], or null when no coverage data was found for this file."
+          "description": "Coverage percentage in [0, 100], or null when no coverage data was found for this function (its file matched no LCOV record, or its span held no DA records)."
         },
         "crap": {
           "type": "number",
@@ -91,7 +91,7 @@
         "uncovered": {
           "type": "array",
           "items": { "$ref": "#/definitions/LineRange" },
-          "description": "Maximal runs of instrumented-but-never-hit lines inside the function's span. Omitted when empty or when the file had no coverage data at all."
+          "description": "Maximal runs of instrumented-but-never-hit lines inside the function's span. Omitted when empty or when no coverage data was found for the function."
         },
         "signals": {
           "$ref": "#/definitions/Signals",

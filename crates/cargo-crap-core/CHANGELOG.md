@@ -4,6 +4,31 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-02
+
+### Changed
+
+- **Breaking library API.** `FileCoverage::coverage_in_span` now returns
+  `Option<f64>`. It returns `None` when no LCOV `DA` records fall in the span,
+  or when `start > end` or `start > u32::MAX`. Both `coverage_in_span` and
+  `uncovered_ranges_in_span` clamp oversized `end` bounds to `u32::MAX` instead
+  of wrapping or panicking.
+
+### Fixed
+
+- `parse_lcov` and `parse_lcov_with` now saturate repeated `DA` hit counts at
+  `u64::MAX` instead of panicking in debug builds or wrapping a covered line to
+  zero in release builds, matching `FileCoverage::merge_from`.
+- `git::Repo` now passes `-l0` on rename diffs so a user `diff.renameLimit`
+  setting cannot split renames into separate add and delete records, and passes
+  `-c core.fsmonitor=false` so scanning a repository never runs a configured
+  `fsmonitor` hook.
+- Markdown, PR-comment, and signal-reason tables now escape pipes, backticks,
+  and newlines in function names and file paths, and `SourceLinks`
+  percent-encodes reserved characters in `commit_ref`. Delta renderers no
+  longer panic when a caller-built `DeltaEntry` omits `delta`, and `--format
+  github` no longer warns on every row when given a `NaN` threshold.
+
 ## [0.2.1] - 2026-11-25
 
 ### Fixed
@@ -49,6 +74,7 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 - `Excerpts.locations` accepts explicit source locations for both sides.
   Set `locations: None` in existing literals to use the members' line ranges.
 
-[Unreleased]: https://github.com/minikin/cargo-crap/compare/cargo-crap-core-v0.2.1...HEAD
+[Unreleased]: https://github.com/minikin/cargo-crap/compare/cargo-crap-core-v0.3.0...HEAD
+[0.3.0]: https://github.com/minikin/cargo-crap/compare/cargo-crap-core-v0.2.1...cargo-crap-core-v0.3.0
 [0.2.1]: https://github.com/minikin/cargo-crap/compare/cargo-crap-core-v0.2.0...cargo-crap-core-v0.2.1
 [0.2.0]: https://github.com/minikin/cargo-crap/releases/tag/cargo-crap-core-v0.2.0

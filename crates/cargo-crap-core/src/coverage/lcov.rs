@@ -77,47 +77,55 @@ impl FileCoverage {
         }
     }
 
-    /// Percentage of executable lines in `[start..=end]` that were hit at
-    /// least once.
+    fn span_lines(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> impl Iterator<Item = (&u32, &u64)> {
+        let range = u32::try_from(start)
+            .ok()
+            .filter(|_| start <= end)
+            .map(|s| s..=u32::try_from(end).unwrap_or(u32::MAX));
+        range.into_iter().flat_map(|r| self.lines.range(r))
+    }
+
+    /// Percentage of instrumented lines in `[start..=end]` hit at least once.
     ///
-    /// Returns 100.0 if no executable lines fall inside the span. A function
-    /// composed entirely of declarative code (`fn sig() -> Type;`, unreachable
-    /// macro expansions, etc.) genuinely has nothing to cover and should not
-    /// be penalized.
+    /// An `end` above `u32::MAX` is clamped to `u32::MAX`. Returns `None` if
+    /// `start > end`, `start > u32::MAX`, or no LCOV `DA` records fall inside
+    /// the span.
     #[must_use]
     pub fn coverage_in_span(
         &self,
         start: usize,
         end: usize,
-    ) -> f64 {
-        let start = start as u32;
-        let end = end as u32;
-        let executable: Vec<_> = self.lines.range(start..=end).collect();
-        if executable.is_empty() {
-            return 100.0;
+    ) -> Option<f64> {
+        let mut total = 0_usize;
+        let mut covered = 0;
+        for (_, &hits) in self.span_lines(start, end) {
+            total += 1;
+            covered += usize::from(hits > 0);
         }
-        let covered = executable.iter().filter(|(_, hits)| **hits > 0).count();
-        (covered as f64 / executable.len() as f64) * 100.0
+        (total > 0).then(|| (covered as f64 / total as f64) * 100.0)
     }
 
     /// Maximal runs of uncovered instrumented lines in `[start..=end]`.
     ///
-    /// Only a *covered* instrumented line (hits > 0) closes a run;
+    /// Only a *covered* instrumented line (hits > 0) closes a run, so
     /// non-instrumented gaps are coalesced over. A range's `end` is the
     /// last unhit line seen, so ranges never extend onto non-instrumented
-    /// padding. A span with no instrumented lines yields no ranges,
-    /// mirroring `coverage_in_span`'s "nothing to cover" stance.
+    /// padding. An `end` above `u32::MAX` is clamped to `u32::MAX`, while
+    /// `start > end`, `start > u32::MAX`, and spans with no LCOV `DA` records
+    /// yield an empty vector.
     #[must_use]
     pub fn uncovered_ranges_in_span(
         &self,
         start: usize,
         end: usize,
     ) -> Vec<LineRange> {
-        let start = start as u32;
-        let end = end as u32;
         let mut ranges = Vec::new();
         let mut open: Option<LineRange> = None;
-        for (&line, &hits) in self.lines.range(start..=end) {
+        for (&line, &hits) in self.span_lines(start, end) {
             if hits == 0 {
                 match open.as_mut() {
                     Some(range) => range.end = line,
@@ -191,8 +199,9 @@ pub fn parse_lcov_with(
             },
             Record::LineData { line, count, .. } => {
                 if let Some(file) = current_file.as_deref_mut() {
-                    // LCOV can repeat a line for different branches. Sum their hits.
-                    *file.lines.entry(line).or_default() += count;
+                    // LCOV can repeat a line across branches or SF blocks, saturating at u64::MAX.
+                    let slot = file.lines.entry(line).or_insert(0);
+                    *slot = slot.saturating_add(count);
                 } else if strictness == Strictness::Strict {
                     anyhow::bail!("{}: DA:{line} outside a source record", path.display());
                 }
@@ -567,6 +576,18 @@ mod tests {
     }
 
     #[test]
+    fn parse_lcov_saturates_duplicate_line_hits_instead_of_overflowing() {
+        let f = write_lcov(&format!(
+            "TN:\nSF:src/foo.rs\nDA:10,{max}\nDA:10,1\nend_of_record\nSF:src/foo.rs\nDA:10,5\nend_of_record\n",
+            max = u64::MAX
+        ));
+        for mode in [Strictness::Strict, Strictness::Lenient] {
+            let result = parse_lcov_with(f.path(), mode).expect("parse_lcov_with");
+            assert_eq!(result[Path::new("src/foo.rs")].lines[&10], u64::MAX);
+        }
+    }
+
+    #[test]
     fn parse_lcov_isolates_multiple_source_files() {
         // Kills: delete EndOfRecord arm (if current_file leaks, lines can bleed).
         // Lines from src/a.rs must never appear under src/b.rs.
@@ -641,30 +662,55 @@ mod tests {
     }
 
     #[test]
-    fn empty_span_yields_full_coverage() {
-        // If the AST says "function is at lines 10..=20" but LCOV has no
-        // executable lines in that range, it's a declarative function —
-        // not 0% covered, it's "nothing to cover".
-        let fc = fc_from(&[(5, 1), (25, 1)]);
-        assert_eq!(fc.coverage_in_span(10, 20), 100.0);
+    fn empty_span_yields_no_coverage() {
+        let fc = fc_from(&[(9, 1), (21, 0)]);
+        assert_eq!(fc.coverage_in_span(10, 20), None);
     }
 
     #[test]
     fn all_executable_lines_hit_is_100_percent() {
         let fc = fc_from(&[(10, 3), (11, 3), (12, 1)]);
-        assert_eq!(fc.coverage_in_span(10, 12), 100.0);
+        assert_eq!(fc.coverage_in_span(10, 12), Some(100.0));
     }
 
     #[test]
     fn half_hit_is_50_percent() {
         let fc = fc_from(&[(10, 5), (11, 0), (12, 1), (13, 0)]);
-        assert_eq!(fc.coverage_in_span(10, 13), 50.0);
+        assert_eq!(fc.coverage_in_span(10, 13), Some(50.0));
+    }
+
+    #[test]
+    fn no_executable_lines_hit_is_zero_percent() {
+        let fc = fc_from(&[(10, 0), (12, 0)]);
+        assert_eq!(fc.coverage_in_span(10, 12), Some(0.0));
     }
 
     #[test]
     fn span_is_inclusive_on_both_ends() {
-        let fc = fc_from(&[(5, 1), (10, 1), (15, 1)]);
-        assert_eq!(fc.coverage_in_span(10, 10), 100.0);
+        let fc = fc_from(&[(9, 0), (10, 1), (20, 0), (21, 0)]);
+        assert_eq!(fc.coverage_in_span(10, 20), Some(50.0));
+        assert_eq!(fc.coverage_in_span(10, 10), Some(100.0));
+    }
+
+    #[test]
+    fn reversed_span_is_empty() {
+        let fc = fc_from(&[(15, 0)]);
+        assert_eq!(fc.coverage_in_span(20, 10), None);
+        assert_eq!(fc.uncovered_ranges_in_span(20, 10), []);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn oversized_span_bounds_clamp_instead_of_wrapping() {
+        let fc = fc_from(&[(1, 0), (u32::MAX, 0)]);
+        let past_max = u32::MAX as usize + 2;
+        assert_eq!(fc.coverage_in_span(past_max, past_max + 3), None);
+        assert_eq!(fc.uncovered_ranges_in_span(past_max, past_max + 3), []);
+        assert_eq!(fc.coverage_in_span(u32::MAX as usize, past_max), Some(0.0));
+        assert_eq!(
+            fc.uncovered_ranges_in_span(u32::MAX as usize, past_max),
+            LineRange::list(&[(u32::MAX, u32::MAX)])
+        );
     }
 
     #[test]

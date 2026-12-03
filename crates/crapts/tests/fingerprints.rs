@@ -449,6 +449,19 @@ fn long_postfix_type_chains_fit_on_a_test_thread_stack() {
 }
 
 #[test]
+fn literals_nested_in_a_binary_chain_keep_their_decoded_value() {
+    let chain = |a: &str, b: &str| {
+        print(
+            "chain.ts",
+            &format!("function f(x) {{ return {a} + {b} + x }}"),
+            "f",
+        )
+    };
+    assert_eq!(chain("\"a\"", "\"b\""), chain("\"\\u0061\"", "\"\\u0062\""));
+    assert_ne!(chain("\"a\"", "\"b\""), chain("\"a\"", "\"c\""));
+}
+
+#[test]
 fn a_library_caller_can_build_a_row_from_a_known_digest() {
     let template = rows("f.ts", "function f() { return 7; }").remove(0);
     let digest: [u8; 32] = Sha256::digest(PINNED[0].2.join("\0").as_bytes()).into();

@@ -1,3 +1,5 @@
+mod common;
+
 use cargo_crap_core::duplicates::model::{Fingerprint, FunctionPrint};
 use crapts::{
     DiscoveryOptions, FileStatus, Mode, Side, analyze, discover, duplicates::analyze_with_prints,
@@ -31,7 +33,7 @@ fn s01_prints_use_the_discovered_files_and_scoring_locations() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path();
     assert!(
-        Command::new("git")
+        common::git()
             .args(["init", "-q"])
             .current_dir(cwd)
             .status()
@@ -346,6 +348,27 @@ fn long_logical_and_type_chains_keep_the_scoring_analyzers_stack_bound() {
     let rows = prints("chain.ts", &source);
     assert_eq!(rows.len(), 1);
     assert!(rows[0].node_count >= 40_001);
+}
+
+#[test]
+fn long_binary_and_wrapped_chains_keep_the_duplicate_normalizer_stack_bound() {
+    // Wrappers are erased from the shape, so every chain normalizes to the
+    // same node count.
+    for operand in [" + x", " as number + x", " satisfies number + x"] {
+        let source = format!("function f(x) {{ return x{} }}", operand.repeat(20_000));
+        let rows = prints("chain.ts", &source);
+        assert_eq!(rows.len(), 1, "{operand}");
+        assert_eq!(rows[0].node_count, 40_007, "{operand}");
+    }
+}
+
+#[test]
+fn binary_chains_keep_their_operator_nesting_and_operand_order() {
+    assert_ne!(body("return a + b"), body("return a - b"));
+    assert_ne!(body("return a + f()"), body("return f() + a"));
+    assert_ne!(body("return a + b + c"), body("return a + (b + c)"));
+    assert_eq!(body("return a + b + c"), body("return (a + b) + c"));
+    assert_eq!(body("return a + (b as number)"), body("return a + b"));
 }
 
 #[test]

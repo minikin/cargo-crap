@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
@@ -25,6 +28,9 @@ jobs:
   changes:
     name: Detect changes
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       src: ${{ steps.filter.outputs.src }}
@@ -42,6 +48,9 @@ jobs:
               - 'actions/crapts/action.yml'
               - 'npm/crapts/package.json'
               - '**/*.rs'
+              # The workspace seed check lists these: adding or deleting one runs it.
+              - '**/*.proptest-regressions'
+              - '**/proptest-regressions/**'
               - 'crates/crapts/**'
               - 'crates/cargo-crap-core/**'
               # Both: the root manifest does not depend on how picomatch reads
@@ -375,6 +384,7 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       # Needed to list previous main runs and download their artifacts via
       # `gh run list` and `actions/download-artifact@v4 run-id:`.
       actions: read

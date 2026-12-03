@@ -1196,9 +1196,7 @@ fn validate_merged_values(
     dup: &DupSettings,
     try_weight: f64,
 ) -> Result<()> {
-    if epsilon < 0.0 {
-        bail!("invalid epsilon value (--epsilon or config): must be non-negative");
-    }
+    validate_epsilon(epsilon, "epsilon value (--epsilon or config)")?;
     if matches!(jobs, Some(0)) {
         bail!("invalid jobs value (--jobs or config): must be a positive integer");
     }
@@ -1243,6 +1241,51 @@ fn validate_try_weight(try_weight: f64) -> Result<()> {
     Ok(())
 }
 
+fn require_finite(
+    value: Option<f64>,
+    label: &str,
+) -> Result<()> {
+    if value.is_some_and(|v| !v.is_finite()) {
+        bail!("invalid {label}: must be a finite number");
+    }
+    Ok(())
+}
+
+fn validate_epsilon(
+    eps: f64,
+    label: &str,
+) -> Result<()> {
+    if !eps.is_finite() || eps < 0.0 {
+        bail!("invalid {label}: must be non-negative and finite");
+    }
+    Ok(())
+}
+
+fn validate_cli_numbers(cli: &Cli) -> Result<()> {
+    if matches!(cli.jobs, Some(0)) {
+        bail!("invalid --jobs value: must be a positive integer");
+    }
+    require_finite(cli.threshold, "--threshold value")?;
+    require_finite(cli.min, "--min value")?;
+    if let Some(eps) = cli.epsilon {
+        validate_epsilon(eps, "--epsilon value")?;
+    }
+    if let Some(t) = cli.dup_threshold
+        && !(0.0..=1.0).contains(&t)
+    {
+        bail!("invalid --dup-threshold value: must be between 0.0 and 1.0");
+    }
+    Ok(())
+}
+
+fn validate_settings(settings: &Settings) -> Result<()> {
+    require_finite(
+        Some(settings.threshold),
+        "threshold value (--threshold or config)",
+    )?;
+    require_finite(settings.min, "min value (--min or config)")
+}
+
 /// Validate argument combinations that clap cannot express as declarative rules.
 fn validate_args(cli: &Cli) -> Result<()> {
     if !path_is_ignored(cli) && !cli.path.exists() {
@@ -1251,20 +1294,7 @@ fn validate_args(cli: &Cli) -> Result<()> {
     let has_baseline = cli.baseline.is_some();
     require_baseline(cli.fail_regression, has_baseline, "--fail-regression")?;
     require_baseline(cli.show_unchanged, has_baseline, "--show-unchanged")?;
-    if matches!(cli.jobs, Some(0)) {
-        bail!("invalid --jobs value: must be a positive integer");
-    }
-    if let Some(eps) = cli.epsilon
-        && eps < 0.0
-    {
-        bail!("invalid --epsilon value: must be non-negative");
-    }
-    if let Some(t) = cli.dup_threshold
-        && !(0.0..=1.0).contains(&t)
-    {
-        bail!("invalid --dup-threshold value: must be between 0.0 and 1.0");
-    }
-    Ok(())
+    validate_cli_numbers(cli)
 }
 
 fn load_report_baseline(
@@ -1762,6 +1792,7 @@ fn main() -> ExitCode {
 struct LoadedArgs {
     cli: Cli,
     config: cargo_crap::config::Config,
+    settings: Settings,
     /// Resolved and range-checked duplicate settings.
     dup: DupSettings,
     epsilon: f64,
@@ -1793,6 +1824,7 @@ struct AnalysisKnobs {
 /// consume a different (unchecked) merge of the same knobs.
 fn parse_and_validate() -> Result<LoadedArgs> {
     let (cli, config, dirs) = parse_and_load_config()?;
+    let settings = resolve_settings(&cli, &config);
     let epsilon = cli
         .epsilon
         .or(config.epsilon)
@@ -1806,7 +1838,8 @@ fn parse_and_validate() -> Result<LoadedArgs> {
     // config half of it is invisible to `validate_args`. Resolving the
     // provider is validating it, so it shares the one `?` with the other
     // merged values.
-    let (dup, signals) = resolve_triage_provider(config.duplicates.triage.provider.as_deref())
+    let (dup, signals) = validate_settings(&settings)
+        .and_then(|()| resolve_triage_provider(config.duplicates.triage.provider.as_deref()))
         .map(|provider| DupSettings::resolve(&cli, &config, provider))
         .and_then(|dup| validate_merged_values(epsilon, jobs, &dup, try_weight).map(|()| dup))
         .and_then(|dup| {
@@ -1816,6 +1849,7 @@ fn parse_and_validate() -> Result<LoadedArgs> {
     Ok(LoadedArgs {
         cli,
         config,
+        settings,
         dup,
         epsilon,
         knobs: AnalysisKnobs {
@@ -1874,12 +1908,12 @@ fn run() -> Result<ExitCode> {
     let LoadedArgs {
         cli,
         config,
+        settings,
         dup,
         epsilon,
         knobs,
         signals,
     } = parse_and_validate()?;
-    let settings = resolve_settings(&cli, &config);
 
     let effective_exclude = effective_excludes(
         cli.no_default_excludes,
@@ -2380,6 +2414,12 @@ mod tests {
             validate_merged_values(-0.001, None, &dup_settings(0.82, 0.5), 1.0).is_err(),
             "negative epsilon"
         );
+        for bad_eps in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                validate_merged_values(bad_eps, None, &dup_settings(0.82, 0.5), 1.0).is_err(),
+                "non-finite epsilon {bad_eps} must be rejected"
+            );
+        }
         assert!(
             validate_merged_values(0.01, Some(0), &dup_settings(0.82, 0.5), 1.0).is_err(),
             "zero jobs"
@@ -2388,6 +2428,35 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("epsilon"), "epsilon is checked first: {err}");
+    }
+
+    #[test]
+    fn require_finite_accepts_none_and_finite_and_rejects_nan_and_inf() {
+        for finite in [None, Some(-5.0), Some(0.0), Some(30.0)] {
+            assert!(require_finite(finite, "--threshold value").is_ok());
+        }
+        for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(require_finite(Some(non_finite), "--threshold value").is_err());
+        }
+    }
+
+    #[test]
+    fn validate_cli_numbers_rejects_invalid_flags_directly() {
+        for bad_args in [
+            &["cargo-crap", "--threshold=NaN"][..],
+            &["cargo-crap", "--min=NaN", "--all-rows"],
+            &["cargo-crap", "--epsilon=inf"],
+            &["cargo-crap", "--jobs=0"],
+            &["cargo-crap", "--dup-threshold=1.5"],
+        ] {
+            let cli = Cli::parse_from(bad_args);
+            assert!(
+                validate_cli_numbers(&cli).is_err(),
+                "{bad_args:?} must be rejected by validate_cli_numbers"
+            );
+        }
+        let ok = Cli::parse_from(["cargo-crap", "--threshold=30", "--min=0", "--epsilon=0"]);
+        assert!(validate_cli_numbers(&ok).is_ok());
     }
 
     #[test]

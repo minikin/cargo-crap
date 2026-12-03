@@ -166,7 +166,7 @@ fn the_nearest_config_wins_within_the_git_worktree() {
     let cwd = packages.join("app");
     fs::create_dir_all(&cwd).unwrap();
     assert!(
-        Command::new("git")
+        common::git()
             .current_dir(&repo)
             .args(["init", "-q"])
             .status()
@@ -816,6 +816,43 @@ fn config_gates_apply_according_to_the_selected_mode() {
     );
 }
 
+#[test]
+fn deep_binary_and_wrapped_chains_are_scored_and_scanned_without_overflowing() {
+    // Each wrapper that can sit between two binary nodes without parentheses
+    // gets its own chain, since one unhandled arm overflows on its kind alone.
+    for (name, operand) in [
+        ("chain.js", " + x"),
+        ("casts.ts", " as number + x"),
+        ("satisfies.ts", " satisfies number + x"),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = d.path();
+        source(
+            cwd,
+            name,
+            &format!("function f(x) {{ return x{} }}\n", operand.repeat(49_999)),
+        );
+        source(
+            cwd,
+            "lcov.info",
+            &format!("SF:{name}\nDA:1,1\nend_of_record\n"),
+        );
+        let base = ["--coverage", "lcov.info", "--format", "json"];
+        for extra in [&[][..], &["--duplicates"][..]] {
+            let args: Vec<&str> = base.iter().copied().chain(extra.iter().copied()).collect();
+            let out = invoke(cwd, &args);
+            check(&out, 0);
+            assert_eq!(out.stderr.as_slice(), b"", "{name} {args:?}");
+            let v = validated_report(&out.stdout);
+            assert_eq!(v["entries"].as_array().unwrap().len(), 1, "{name} {args:?}");
+            assert_eq!(v["entries"][0]["function"], "f", "{name}");
+            assert_eq!(v["entries"][0]["cyclomatic"], 1, "{name}");
+            assert_eq!(v["entries"][0]["crap"].as_f64(), Some(1.0), "{name}");
+            assert_eq!(v["diagnostics"]["analyzed_files"], 1, "{name}");
+        }
+    }
+}
+
 fn source(
     cwd: &Path,
     name: &str,
@@ -829,7 +866,7 @@ fn source(
 fn git_repo() -> tempfile::TempDir {
     let repo = tempfile::tempdir().unwrap();
     assert!(
-        Command::new("git")
+        common::git()
             .args(["init", "-q"])
             .current_dir(repo.path())
             .status()
@@ -1138,7 +1175,7 @@ fn config_and_scoring_share_one_worktree_probe() {
     let dir = fixture();
     let cwd = dir.path();
     assert!(
-        Command::new("git")
+        common::git()
             .args(["init", "-q"])
             .current_dir(cwd)
             .status()
@@ -1394,7 +1431,7 @@ fn link_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
     )
     .unwrap();
     assert!(
-        Command::new("git")
+        common::git()
             .args(["init", "-q"])
             .current_dir(d.path())
             .status()
@@ -1549,7 +1586,7 @@ fn workflow_commands_escape_properties_and_already_encoded_names() {
     )
     .unwrap();
     assert!(
-        Command::new("git")
+        common::git()
             .args(["init", "-q"])
             .current_dir(d.path())
             .status()
@@ -1936,7 +1973,7 @@ fn invalid_input_is_diagnosed_before_a_report_is_opened() {
 fn discovery_and_source_decoding_errors_exit_two_at_the_native_binary() {
     let d = fixture();
     assert!(
-        Command::new("git")
+        common::git()
             .args(["init", "-q"])
             .current_dir(d.path())
             .status()
