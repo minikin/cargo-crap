@@ -549,6 +549,13 @@ mod tests {
     }
 
     #[test]
+    fn each_verdict_renders_its_own_word() {
+        assert_eq!(verdict_word(Verdict::Fail), "fail");
+        assert_eq!(verdict_word(Verdict::Over), "over");
+        assert_eq!(verdict_word(Verdict::Pass), "pass");
+    }
+
+    #[test]
     fn counts_of_one_take_the_singular() {
         let one = Counts {
             touched: 1,
