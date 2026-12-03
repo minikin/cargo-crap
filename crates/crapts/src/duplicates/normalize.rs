@@ -7,13 +7,14 @@ use oxc_ast::{
     AstKind,
     ast::{
         AccessorProperty, AccessorPropertyType, ArrayAssignmentTarget, ArrayPattern,
-        ArrowFunctionExpression, AssignmentTargetPropertyProperty, BindingProperty, Declaration,
-        Expression, FormalParameter, FormalParameterRest, FormalParameters, Function,
-        JSXExpression, JSXExpressionContainer, JSXText, LogicalExpression, MethodDefinition,
-        ObjectProperty, Program, PropertyDefinition, PropertyDefinitionType, PropertyKey,
-        PropertyKind, SimpleAssignmentTarget, StaticBlock, TSClassImplements, TSIndexSignature,
-        TSInterfaceDeclaration, TSType, TSTypeAliasDeclaration, TSTypeAnnotation,
-        TSTypeParameterDeclaration, TSTypeParameterInstantiation,
+        ArrowFunctionExpression, AssignmentTargetPropertyProperty, BinaryExpression,
+        BindingProperty, Declaration, Expression, FormalParameter, FormalParameterRest,
+        FormalParameters, Function, JSXExpression, JSXExpressionContainer, JSXText,
+        LogicalExpression, MethodDefinition, ObjectProperty, Program, PropertyDefinition,
+        PropertyDefinitionType, PropertyKey, PropertyKind, SimpleAssignmentTarget, StaticBlock,
+        TSClassImplements, TSIndexSignature, TSInterfaceDeclaration, TSType,
+        TSTypeAliasDeclaration, TSTypeAnnotation, TSTypeParameterDeclaration,
+        TSTypeParameterInstantiation,
     },
 };
 use oxc_ast_visit::{Visit, walk};
@@ -260,7 +261,6 @@ impl<'a> Visit<'a> for Shapes<'_> {
         visit_spread_element, walk_spread_element, SpreadElement<'a>;
         visit_update_expression, walk_update_expression, UpdateExpression<'a>;
         visit_unary_expression, walk_unary_expression, UnaryExpression<'a>;
-        visit_binary_expression, walk_binary_expression, BinaryExpression<'a>;
         visit_private_in_expression, walk_private_in_expression, PrivateInExpression<'a>;
         visit_conditional_expression, walk_conditional_expression, ConditionalExpression<'a>;
         visit_assignment_expression, walk_assignment_expression, AssignmentExpression<'a>;
@@ -750,6 +750,35 @@ impl<'a> Visit<'a> for Shapes<'_> {
             self.open("JSXExpressionContainer");
             walk::walk_jsx_expression_container(self, node);
             self.close();
+        }
+    }
+
+    fn visit_binary_expression(
+        &mut self,
+        expr: &BinaryExpression<'a>,
+    ) {
+        // Parser loop output can have hundreds of thousands of left-nested operands.
+        enum Step<'a, 'b> {
+            Binary(&'b BinaryExpression<'a>),
+            Operand(&'b Expression<'a>),
+            Close,
+        }
+        let mut work = vec![Step::Binary(expr)];
+        while let Some(step) = work.pop() {
+            match step {
+                Step::Binary(n) => {
+                    self.open(tags::node(
+                        AstKind::BinaryExpression(self.alloc(n)),
+                        "BinaryExpression",
+                    ));
+                    work.extend([Step::Close, Step::Operand(&n.right), Step::Operand(&n.left)]);
+                },
+                Step::Operand(expr) => match expr.get_inner_expression() {
+                    Expression::BinaryExpression(n) => work.push(Step::Binary(n)),
+                    expr => self.visit_expression(expr),
+                },
+                Step::Close => self.close(),
+            }
         }
     }
 

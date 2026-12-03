@@ -85,6 +85,70 @@ fn a_long_logical_chain_fits_on_a_test_thread_stack() {
 }
 
 #[test]
+fn long_binary_and_wrapped_chains_fit_on_a_test_thread_stack() {
+    // The callback sits at the innermost operand, so its row only appears
+    // when the whole chain was descended. Each wrapper that can sit between
+    // two binary nodes without parentheses gets its own chain, since one
+    // unhandled arm overflows on its kind alone.
+    for operand in [" + x", " as number + x", " satisfies number + x"] {
+        let mut source = String::from("function f(x) { return g(() => 1)");
+        for _ in 1..200_000 {
+            source.push_str(operand);
+        }
+        source.push_str(" }");
+        let file = analyze(Path::new("chain.ts"), source.as_bytes(), Mode::Ordinary).unwrap();
+        assert_eq!(file.status, FileStatus::Clean, "{operand}");
+        let rows: Vec<_> = file
+            .rows
+            .iter()
+            .map(|row| (row.name.as_str(), row.cyclomatic))
+            .collect();
+        assert_eq!(rows, [("f", 1), ("f::g()", 1)], "{operand}");
+    }
+}
+
+#[test]
+fn a_deeply_wrapped_chain_operand_fits_on_a_test_thread_stack() {
+    // A postfix `!` nests on one operand instead of linking two binary
+    // nodes, and the parser handles it in a loop. The same nesting outside a
+    // chain still recurses, which is a limit of its own.
+    let source = format!("function f(x) {{ return a + x{} }}", "!".repeat(200_000));
+    let file = analyze(Path::new("bangs.ts"), source.as_bytes(), Mode::Ordinary).unwrap();
+    assert_eq!(file.status, FileStatus::Clean);
+    let rows: Vec<_> = file
+        .rows
+        .iter()
+        .map(|row| (row.name.as_str(), row.cyclomatic))
+        .collect();
+    assert_eq!(rows, [("f", 1)]);
+}
+
+/// That no rule keys on a chain node is pinned by
+/// `analyze::tests::no_scoring_rule_keys_on_a_binary_expression`; this checks
+/// that the walk itself neither double-counts nor drops an operand.
+#[test]
+fn a_binary_chain_scores_like_its_bare_operand() {
+    let measure = |body: &str| {
+        let source = format!("function f(x) {{ return {body} }}");
+        analyze(Path::new("chain.ts"), source.as_bytes(), Mode::Ordinary)
+            .unwrap()
+            .rows
+            .remove(0)
+    };
+    let plain = measure("x");
+    for body in [
+        "x + x",
+        "x + x + x + x",
+        "x as number + x as number + x",
+        "x satisfies number + x satisfies number + x",
+    ] {
+        let chained = measure(body);
+        assert_eq!(chained.cyclomatic, plain.cyclomatic, "{body}");
+        assert_eq!(chained.measured.signals, plain.measured.signals, "{body}");
+    }
+}
+
+#[test]
 fn logical_operands_keep_their_source_order_and_owner() {
     let source = b"function f() { return (function left(){ return a || b }) && c && (function right(){ return d ?? e }) }";
     let file = analyze(Path::new("operands.ts"), source, Mode::Ordinary).unwrap();

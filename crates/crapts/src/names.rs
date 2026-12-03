@@ -3,8 +3,8 @@ use std::fmt::Write as _;
 
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, AssignmentTarget, BindingPattern, ChainElement, Expression, JSXAttributeItem,
-    JSXAttributeValue, JSXChild, JSXElement, LogicalExpression, MemberExpression,
+    Argument, AssignmentTarget, BinaryExpression, BindingPattern, ChainElement, Expression,
+    JSXAttributeItem, JSXAttributeValue, JSXChild, JSXElement, LogicalExpression, MemberExpression,
     MethodDefinitionKind, PropertyKey, PropertyKind, SimpleAssignmentTarget,
 };
 use oxc_ast_visit::{Visit, walk};
@@ -236,6 +236,13 @@ impl<'a> Visit<'a> for EmbeddedExpressions {
         };
         let span = expr.span();
         self.by_start.insert(span.start, (span.end, label));
+    }
+
+    fn visit_binary_expression(
+        &mut self,
+        expr: &BinaryExpression<'a>,
+    ) {
+        crate::analyze::visit_binary_chain(self, expr);
     }
 
     fn visit_logical_expression(
@@ -919,6 +926,18 @@ mod tests {
             computed(&format!("{prefix}f(()=>1)")),
             format!("{prefix}f(<function>)")
         );
+    }
+
+    #[test]
+    fn computed_text_visits_long_binary_chains_without_recursing() {
+        for operand in ["x+", "x as number+", "x satisfies number+"] {
+            let prefix = operand.repeat(30_000);
+            assert_eq!(
+                computed(&format!("{prefix}f(()=>1)")),
+                format!("{prefix}f(<function>)"),
+                "{operand}"
+            );
+        }
     }
 
     proptest::proptest! {
