@@ -33,6 +33,8 @@ pub trait Scope {
         file.to_owned()
     }
 
+    /// The answer must depend on the path's spelling alone. Callers may reuse
+    /// it for the same spelling within one baseline preparation.
     fn keeps(
         &self,
         file: &Path,
@@ -66,10 +68,11 @@ impl<'a> BaselineFilter<'a> {
         &self,
         mut baseline: Baseline,
     ) -> PreparedBaseline {
-        self.filter_entries(&mut baseline.entries);
+        let mut scope = Verdicts::new(self.scope);
+        self.filter_entries(&mut scope, &mut baseline.entries);
         if let Some(groups) = &mut baseline.duplicate_groups {
             for group in groups {
-                group.retain(|member| self.scope.keeps(&member.file));
+                group.retain(|member| scope.keeps(&member.file));
             }
         }
         PreparedBaseline {
@@ -83,8 +86,9 @@ impl<'a> BaselineFilter<'a> {
         &self,
         mut baseline: CraptsBaseline,
     ) -> PreparedBaseline {
-        self.filter_entries(&mut baseline.entries);
-        let (groups, families) = self.scoped_duplicates(baseline.duplicate_history);
+        let mut scope = Verdicts::new(self.scope);
+        self.filter_entries(&mut scope, &mut baseline.entries);
+        let (groups, families) = Self::scoped_duplicates(&mut scope, baseline.duplicate_history);
         PreparedBaseline {
             baseline: Baseline {
                 entries: baseline.entries,
@@ -101,14 +105,16 @@ impl<'a> BaselineFilter<'a> {
     }
 
     fn scoped_duplicates(
-        &self,
+        scope: &mut Verdicts<'_>,
         history: Option<crate::delta::DuplicateHistory>,
     ) -> (Option<Vec<Vec<Location>>>, Option<Vec<Family>>) {
-        history.map(|record| self.scope_history(record)).unzip()
+        history
+            .map(|record| Self::scope_history(scope, record))
+            .unzip()
     }
 
     fn scope_history(
-        &self,
+        scope: &mut Verdicts<'_>,
         history: crate::delta::DuplicateHistory,
     ) -> (Vec<Vec<Location>>, Vec<Family>) {
         let mut context = history.context;
@@ -116,9 +122,9 @@ impl<'a> BaselineFilter<'a> {
         let mut groups = history.groups;
         for group in &mut groups {
             for member in &mut *group {
-                member.file = self.scope.historical_path(prefix, &member.file);
+                member.file = scope.historical_path(prefix, &member.file);
             }
-            group.retain(|m| self.scope.keeps(&m.file));
+            group.retain(|m| scope.keeps(&m.file));
         }
         groups.retain(|g| g.len() >= 2);
         let used: std::collections::BTreeSet<_> = groups
@@ -127,7 +133,7 @@ impl<'a> BaselineFilter<'a> {
             .map(|m| (m.file.as_path(), crate::delta::stem(&m.name)))
             .collect();
         context.families.retain_mut(|f| {
-            let file = self.scope.historical_path(prefix, Path::new(&f.file));
+            let file = scope.historical_path(prefix, Path::new(&f.file));
             if used.contains(&(file.as_path(), f.stem.as_str())) {
                 f.file = report::normalize_crapts_path(&file);
                 true
@@ -140,10 +146,51 @@ impl<'a> BaselineFilter<'a> {
 
     fn filter_entries(
         &self,
+        scope: &mut Verdicts<'_>,
         entries: &mut Vec<CrapEntry>,
     ) {
-        entries.retain(|row| self.scope.keeps(&row.file));
+        entries.retain(|row| scope.keeps(&row.file));
         filter::allow(entries, self.allow);
+    }
+}
+
+/// Remembers each file's verdict for one baseline preparation. A scope check
+/// can launch a process per call, and a baseline repeats a file once per
+/// function. A front end whose check fails answers `false` and then fails the
+/// whole preparation, so that remembered answer is discarded with it.
+///
+/// Keys are raw bytes, not `Path`: `Path` equality ignores `//`, interior `.`
+/// and trailing separators, but a scope may match the bytes, so two spellings
+/// of one file can get different answers.
+struct Verdicts<'a> {
+    inner: &'a dyn Scope,
+    seen: std::collections::HashMap<std::ffi::OsString, bool>,
+}
+
+impl<'a> Verdicts<'a> {
+    fn new(inner: &'a dyn Scope) -> Self {
+        Self {
+            inner,
+            seen: std::collections::HashMap::new(),
+        }
+    }
+
+    fn historical_path(
+        &self,
+        repo_prefix: Option<&str>,
+        file: &Path,
+    ) -> PathBuf {
+        self.inner.historical_path(repo_prefix, file)
+    }
+
+    fn keeps(
+        &mut self,
+        file: &Path,
+    ) -> bool {
+        *self
+            .seen
+            .entry(file.as_os_str().to_owned())
+            .or_insert_with(|| self.inner.keeps(file))
     }
 }
 
@@ -1145,6 +1192,193 @@ mod tests {
             Some("0.2.3-rc.1+build.7")
         );
         assert!(!prepared_same_minor.regression_gate_skipped());
+    }
+
+    /// Counts `keeps` calls per spelling. History paths are mapped under
+    /// `hist/` so a check of an unmapped history path shows up as its own key.
+    #[derive(Default)]
+    struct Counting {
+        calls: std::cell::RefCell<std::collections::BTreeMap<String, usize>>,
+    }
+
+    impl Counting {
+        fn take(&self) -> Vec<(String, usize)> {
+            std::mem::take(&mut *self.calls.borrow_mut())
+                .into_iter()
+                .collect()
+        }
+    }
+
+    impl Scope for Counting {
+        fn historical_path(
+            &self,
+            _: Option<&str>,
+            file: &Path,
+        ) -> PathBuf {
+            PathBuf::from(format!("hist/{}", file.display()))
+        }
+
+        fn keeps(
+            &self,
+            file: &Path,
+        ) -> bool {
+            *self
+                .calls
+                .borrow_mut()
+                .entry(file.to_str().unwrap().to_owned())
+                .or_default() += 1;
+            !file.iter().any(|part| part == "gone")
+        }
+    }
+
+    fn counted(calls: &[(&str, usize)]) -> Vec<(String, usize)> {
+        calls.iter().map(|&(f, n)| (f.to_owned(), n)).collect()
+    }
+
+    #[test]
+    fn a_baseline_preparation_checks_each_distinct_file_once() {
+        let sample = crate::report::test_support::sample().remove(0);
+        let row = |file: &str, function: String| CrapEntry {
+            file: file.into(),
+            function,
+            ..sample.clone()
+        };
+        let mut rows = Vec::new();
+        for i in 0..25 {
+            rows.push(row("src/kept.ts", format!("kept{i}")));
+            rows.push(row("gone/old.ts", format!("old{i}")));
+        }
+        rows.push(row("src/kept.ts", "skip".into()));
+        let member = |file: &str, name: &str| Location {
+            file: file.into(),
+            start_line: 1,
+            end_line: 2,
+            name: name.into(),
+        };
+        let groups = vec![
+            vec![member("src/kept.ts", "a"), member("gone/old.ts", "b")],
+            vec![member("src/other.ts", "c"), member("src/kept.ts", "d")],
+        ];
+        let family = |file: &str, stem: &str| Family {
+            file: file.into(),
+            stem: stem.into(),
+            fingerprints: Vec::new(),
+        };
+        let history = crate::delta::DuplicateHistory {
+            groups: groups.clone(),
+            context: crate::duplicates::model::DuplicateContext {
+                repo_prefix: Some("pkg".into()),
+                families: vec![
+                    family("src/kept.ts", "a"),
+                    family("gone/old.ts", "b"),
+                    family("src/other.ts", "c"),
+                    family("src/kept.ts", "d"),
+                ],
+            },
+        };
+        let allow = AllowSet::compile(&["skip".into()]).unwrap();
+        let scope = Counting::default();
+        let filter = BaselineFilter::new(&scope, &allow);
+        let crapts = filter.prepare_crapts(CraptsBaseline {
+            duplicate_history: Some(history),
+            entries: rows.clone(),
+            baseline_version: "0.1.0".into(),
+            regression_gate_skipped: false,
+            notice: None,
+        });
+        assert_eq!(
+            scope.take(),
+            counted(&[
+                ("gone/old.ts", 1),
+                ("hist/gone/old.ts", 1),
+                ("hist/src/kept.ts", 1),
+                ("hist/src/other.ts", 1),
+                ("src/kept.ts", 1),
+            ])
+        );
+        let plain = filter.prepare(Baseline {
+            entries: rows,
+            try_weight: DEFAULT_TRY_WEIGHT,
+            duplicate_groups: Some(groups),
+        });
+        assert_eq!(
+            scope.take(),
+            counted(&[("gone/old.ts", 1), ("src/kept.ts", 1), ("src/other.ts", 1)])
+        );
+        let expected: Vec<String> = (0..25).map(|i| format!("kept{i}")).collect();
+        let crapts_groups = vec![vec!["c", "d"]];
+        let plain_groups = vec![vec!["a"], vec!["c", "d"]];
+        for (prepared, groups) in [(&crapts, crapts_groups), (&plain, plain_groups)] {
+            let baseline = prepared.as_baseline();
+            let names: Vec<_> = baseline
+                .entries
+                .iter()
+                .map(|e| e.function.clone())
+                .collect();
+            assert_eq!(names, expected);
+            let members: Vec<Vec<&str>> = baseline
+                .duplicate_groups
+                .iter()
+                .flatten()
+                .map(|g| g.iter().map(|m| m.name.as_str()).collect())
+                .collect();
+            assert_eq!(members, groups);
+        }
+        let (_, families) = crapts.duplicate_record().unwrap();
+        let families: Vec<_> = families
+            .iter()
+            .map(|f| (f.file.as_str(), f.stem.as_str()))
+            .collect();
+        assert_eq!(
+            families,
+            [("hist/src/other.ts", "c"), ("hist/src/kept.ts", "d")]
+        );
+    }
+
+    #[test]
+    fn each_spelling_of_a_file_gets_its_own_scope_answer() {
+        struct Exact(std::cell::RefCell<Vec<String>>);
+        impl Scope for Exact {
+            fn keeps(
+                &self,
+                file: &Path,
+            ) -> bool {
+                let file = file.to_str().unwrap();
+                self.0.borrow_mut().push(file.to_owned());
+                file == "/repo/src/lib.rs"
+            }
+        }
+        let sample = crate::report::test_support::sample().remove(0);
+        let spellings = [
+            "/repo/src/lib.rs",
+            "/repo/src//lib.rs",
+            "/repo/src/./lib.rs",
+        ];
+        let allow = AllowSet::compile(&[]).unwrap();
+        for order in [spellings, [spellings[2], spellings[1], spellings[0]]] {
+            let rows: Vec<CrapEntry> = order
+                .iter()
+                .flat_map(|file| [*file, *file])
+                .map(|file| CrapEntry {
+                    file: file.into(),
+                    ..sample.clone()
+                })
+                .collect();
+            let scope = Exact(std::cell::RefCell::default());
+            let prepared = BaselineFilter::new(&scope, &allow).prepare(Baseline {
+                entries: rows,
+                try_weight: DEFAULT_TRY_WEIGHT,
+                duplicate_groups: None,
+            });
+            assert_eq!(*scope.0.borrow(), order);
+            let kept: Vec<_> = prepared
+                .as_baseline()
+                .entries
+                .iter()
+                .map(|e| e.file.to_str().unwrap())
+                .collect();
+            assert_eq!(kept, ["/repo/src/lib.rs", "/repo/src/lib.rs"]);
+        }
     }
 
     fn crapts_test_tool() -> Tool {
