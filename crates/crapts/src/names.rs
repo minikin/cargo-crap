@@ -1,3 +1,4 @@
+use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -353,7 +354,12 @@ struct Site {
 
 enum Targets {
     One(Target),
-    Siblings(Vec<Target>),
+    Siblings(Siblings<Target>),
+    /// A JSX element's attributes, whose site label is the element's tag.
+    /// One site for all of them keeps the sites a frame classifies
+    /// independent of the attribute count, and the tag is stored once
+    /// rather than in every attribute's label.
+    Attributes(Siblings<Attribute>),
 }
 
 struct Target {
@@ -368,25 +374,189 @@ impl Target {
             direct: direct_value(expr).span(),
         }
     }
+
+    /// Whether the scope can hold some span that lies within `outer`.
+    fn meets(
+        &self,
+        outer: Span,
+    ) -> bool {
+        self.scope.start <= outer.end && outer.start <= self.scope.end
+    }
 }
 
-impl Targets {
+struct Attribute {
+    target: Target,
+    name: String,
+}
+
+trait Sibling {
+    fn target(&self) -> &Target;
+}
+
+impl Sibling for Target {
+    fn target(&self) -> &Target {
+        self
+    }
+}
+
+impl Sibling for Attribute {
+    fn target(&self) -> &Target {
+        &self.target
+    }
+}
+
+/// Targets in source order, which is also the order the walk reaches them.
+/// The cursor keeps the last sibling a lookup found, so a run of lookups in
+/// source order checks one or two siblings each instead of searching.
+struct Siblings<T> {
+    items: Vec<T>,
+    cursor: Cell<usize>,
+}
+
+impl<T: Sibling> Siblings<T> {
+    fn new(items: Vec<T>) -> Self {
+        Self {
+            items,
+            cursor: Cell::new(0),
+        }
+    }
+
+    fn start(
+        &self,
+        index: usize,
+    ) -> u32 {
+        #[cfg(test)]
+        site_checks::count();
+        self.items[index].target().scope.start
+    }
+
+    /// The last sibling that starts at or before `start`, the only one a
+    /// span starting there can lie in.
+    #[inline]
+    fn nearest(
+        &self,
+        start: u32,
+    ) -> Option<usize> {
+        let cursor = self.cursor.get();
+        let len = self.items.len();
+        if cursor >= len {
+            return None;
+        }
+        let found = if start < self.start(cursor) {
+            self.search(0..cursor, start)
+        } else if cursor + 1 == len || start < self.start(cursor + 1) {
+            Some(cursor)
+        } else if cursor + 2 == len || start < self.start(cursor + 2) {
+            Some(cursor + 1)
+        } else {
+            self.search(cursor + 2..len, start)
+        }?;
+        self.cursor.set(found);
+        Some(found)
+    }
+
+    /// The last sibling in `range` that starts at or before `start`, or the
+    /// one before `range` when none does.
+    fn search(
+        &self,
+        range: std::ops::Range<usize>,
+        start: u32,
+    ) -> Option<usize> {
+        let before = self.items[range.clone()].partition_point(|item| {
+            #[cfg(test)]
+            site_checks::count();
+            item.target().scope.start <= start
+        });
+        (range.start + before).checked_sub(1)
+    }
+
     fn enclosing(
         &self,
         span: Span,
-    ) -> Option<&Target> {
-        let target = match self {
-            Self::One(target) => target,
-            Self::Siblings(siblings) => {
-                let end = siblings.partition_point(|s| s.scope.start <= span.start);
-                siblings.get(end.checked_sub(1)?)?
-            },
+    ) -> Option<&T> {
+        self.items.get(self.nearest(span.start)?)
+    }
+
+    /// Whether some span within `outer` could find a sibling: the one tried
+    /// for `outer` itself, or one that starts inside `outer`.
+    fn reaches(
+        &self,
+        outer: Span,
+    ) -> bool {
+        let next = match self.nearest(outer.start) {
+            Some(i) if self.items[i].target().meets(outer) => return true,
+            Some(i) => i + 1,
+            None => 0,
         };
-        target.scope.contains_inclusive(span).then_some(target)
+        next < self.items.len() && self.start(next) <= outer.end
+    }
+}
+
+/// A site's label as `resolve` writes it. An attribute's label is formatted
+/// only when it becomes part of a name.
+#[derive(Clone, Copy)]
+enum Label<'s> {
+    Text(&'s str),
+    Attribute { tag: &'s str, name: &'s str },
+}
+
+impl Label<'_> {
+    fn write_to(
+        self,
+        out: &mut String,
+    ) {
+        match self {
+            Self::Text(text) => out.push_str(text),
+            Self::Attribute { tag, name } => {
+                out.extend(["<", tag, " ", name, ">"]);
+            },
+        }
     }
 }
 
 impl Site {
+    fn enclosing(
+        &self,
+        span: Span,
+    ) -> Option<(&Target, Label<'_>)> {
+        let (target, label) = match &self.targets {
+            Targets::One(target) => (target, Label::Text(&self.label)),
+            Targets::Siblings(siblings) => (siblings.enclosing(span)?, Label::Text(&self.label)),
+            Targets::Attributes(attributes) => {
+                let attribute = attributes.enclosing(span)?;
+                let label = Label::Attribute {
+                    tag: &self.label,
+                    name: &attribute.name,
+                };
+                (&attribute.target, label)
+            },
+        };
+        target
+            .scope
+            .contains_inclusive(span)
+            .then_some((target, label))
+    }
+
+    /// Whether some span within `outer` could find a target of this site.
+    fn reaches(
+        &self,
+        outer: Span,
+    ) -> bool {
+        match &self.targets {
+            Targets::One(target) => target.meets(outer),
+            Targets::Siblings(siblings) => siblings.reaches(outer),
+            Targets::Attributes(attributes) => attributes.reaches(outer),
+        }
+    }
+
+    /// The direct value of a placeholder, the only span it can name.
+    fn placeholder(&self) -> Option<Span> {
+        match (self.kind, &self.targets) {
+            (SiteKind::Placeholder, Targets::One(target)) => Some(target.direct),
+            _ => None,
+        }
+    }
+
     fn expression(
         kind: SiteKind,
         label: String,
@@ -427,17 +597,48 @@ pub(super) fn direct_value<'b, 'a>(mut value: &'b Expression<'a>) -> &'b Express
     }
 }
 
+/// The open naming sites, and for each entered node the sites that can still
+/// name something inside it. A site whose targets all lie outside a node can
+/// name nothing inside it, so `resolve` reads only the sites its innermost
+/// node kept, rather than every site open around it.
 #[derive(Default)]
 pub(super) struct Names {
     enclosing: String,
     sites: Vec<Site>,
-    lengths: Vec<usize>,
+    frames: Vec<Frame>,
+    links: Vec<Link>,
+    pending: Vec<usize>,
+    placeholders: HashMap<Span, Vec<usize>>,
+    /// A buffer `resolve` reuses to merge placeholders into a frame's sites.
+    scratch: Cell<Vec<usize>>,
+}
+
+struct Frame {
+    span: Span,
+    first_site: usize,
+    links_len: usize,
+    /// Where this frame's run of `pending` starts. Its sites have a target
+    /// that meets the node without holding it.
+    pending_start: usize,
+    /// The last link of a chain through `links` of the sites with a target
+    /// that holds the node, and so every span inside it. A child shares its
+    /// parent's chain rather than copying it.
+    head: Option<usize>,
+    /// The chain and the pending run in the order the sites opened, built
+    /// by the first name resolved in the frame. Neither changes while the
+    /// frame is innermost, which is the only time `resolve` reads it.
+    sites: OnceCell<Box<[usize]>>,
+}
+
+struct Link {
+    site: usize,
+    next: Option<usize>,
 }
 
 impl Names {
     #[cfg(test)]
     pub(super) fn retained_frames(&self) -> (usize, usize) {
-        (self.lengths.len(), self.sites.len())
+        (self.frames.len(), self.sites.len())
     }
 
     pub(super) fn enclosing(name: String) -> Self {
@@ -453,14 +654,82 @@ impl Names {
         declared: Option<&str>,
         unit: Unit,
     ) -> String {
-        let mut parts = Vec::new();
+        let name = match self.frames.last() {
+            Some(frame) if frame.span.contains_inclusive(span) => {
+                let sites = frame.sites.get_or_init(|| self.frame_sites(frame));
+                match self.placeholders.get(&span) {
+                    Some(placeholders) => {
+                        let mut merged = self.scratch.take();
+                        merged.clear();
+                        merge(&mut merged, sites, placeholders);
+                        let name = self.name_from(&merged, span, declared, unit);
+                        self.scratch.set(merged);
+                        name
+                    },
+                    None => self.name_from(sites, span, declared, unit),
+                }
+            },
+            _ => self.name(self.sites.iter(), span, declared, unit),
+        };
+        #[cfg(test)]
+        if site_checks::cross_checking() {
+            let scanned = self.name(self.sites.iter(), span, declared, unit);
+            assert_eq!(name, scanned, "{span:?}");
+            site_checks::cross_checked_one();
+        }
+        name
+    }
+
+    fn name_from(
+        &self,
+        sites: &[usize],
+        span: Span,
+        declared: Option<&str>,
+        unit: Unit,
+    ) -> String {
+        self.name(sites.iter().map(|&i| &self.sites[i]), span, declared, unit)
+    }
+
+    /// The sites of a frame's chain and pending run in the order they opened.
+    fn frame_sites(
+        &self,
+        frame: &Frame,
+    ) -> Box<[usize]> {
+        let mut chain = Vec::new();
+        let mut link = frame.head;
+        while let Some(at) = link {
+            chain.push(self.links[at].site);
+            link = self.links[at].next;
+        }
+        // A frame links its sites after its parent's, so the chain usually
+        // runs newest first. A site whose deep target only holds a later
+        // node can link after a newer one, which a sort puts back in place.
+        chain.reverse();
+        if !chain.is_sorted() {
+            chain.sort_unstable();
+        }
+        let mut sites = Vec::with_capacity(chain.len());
+        merge(&mut sites, &chain, &self.pending[frame.pending_start..]);
+        sites.into_boxed_slice()
+    }
+
+    fn name<'s>(
+        &'s self,
+        sites: impl Iterator<Item = &'s Site>,
+        span: Span,
+        declared: Option<&str>,
+        unit: Unit,
+    ) -> String {
+        let mut parts = Joined::default();
         if !self.enclosing.is_empty() {
-            parts.push(self.enclosing.as_str());
+            parts.push(Label::Text(&self.enclosing));
         }
         let encoded_name = declared.map(unquoted);
-        let mut own = encoded_name.as_deref();
-        for site in &self.sites {
-            let Some(target) = site.targets.enclosing(span) else {
+        let mut own = encoded_name.as_deref().map(Label::Text);
+        for site in sites {
+            #[cfg(test)]
+            site_checks::count();
+            let Some((target, label)) = site.enclosing(span) else {
                 continue;
             };
             let direct = target.direct == span;
@@ -469,24 +738,24 @@ impl Names {
                     if !matches!(unit, Unit::FunctionDeclaration | Unit::ClassDeclaration)
                         || declared.is_none()
                     {
-                        own = Some(&site.label);
+                        own = Some(label);
                     }
                 },
-                (SiteKind::Role, true) if declared.is_none() => own = Some(&site.label),
+                (SiteKind::Role, true) if declared.is_none() => own = Some(label),
                 (SiteKind::Placeholder, true)
                     if unit == Unit::FunctionExpression && declared.is_none() =>
                 {
-                    own = Some(&site.label);
+                    own = Some(label);
                 },
                 (SiteKind::Placeholder, _) => {},
-                _ => parts.push(&site.label),
+                _ => parts.push(label),
             }
         }
-        parts.push(own.unwrap_or(match unit {
+        parts.push(own.unwrap_or(Label::Text(match unit {
             Unit::ClassExpression | Unit::ClassDeclaration => "<class>",
             Unit::FunctionExpression | Unit::FunctionDeclaration => "<anonymous>",
-        }));
-        parts.join("::")
+        })));
+        parts.text
     }
 
     pub(super) fn enter(
@@ -494,9 +763,9 @@ impl Names {
         node: AstKind<'_>,
         source: Source<'_>,
     ) {
-        self.lengths.push(self.sites.len());
+        let first = self.sites.len();
         if let Some(site) = binding(node, source) {
-            self.sites.push(site);
+            self.push(site);
         }
         match node {
             AstKind::CallExpression(n) => self.call(&n.callee, &n.arguments, "", source),
@@ -519,11 +788,100 @@ impl Names {
             AstKind::JSXFragment(n) => self.children("Fragment", &n.children),
             _ => {},
         }
+        self.open(node.span(), first);
     }
 
     pub(super) fn leave(&mut self) {
-        self.sites
-            .truncate(self.lengths.pop().expect("balanced Oxc visitor"));
+        let frame = self.frames.pop().expect("balanced Oxc visitor");
+        self.release_sites(frame.first_site);
+        self.links.truncate(frame.links_len);
+        self.pending.truncate(frame.pending_start);
+    }
+
+    fn release_sites(
+        &mut self,
+        first: usize,
+    ) {
+        let placeholders = &mut self.placeholders;
+        for direct in self
+            .sites
+            .drain(first..)
+            .filter_map(|site| site.placeholder())
+        {
+            release(placeholders, direct);
+        }
+    }
+
+    fn push(
+        &mut self,
+        site: Site,
+    ) {
+        if let Some(direct) = site.placeholder() {
+            self.placeholders
+                .entry(direct)
+                .or_default()
+                .push(self.sites.len());
+        }
+        self.sites.push(site);
+    }
+
+    /// Opens the frame of a node at `span` whose own sites start at `first`.
+    /// A node inside its parent classifies only the parent's pending sites,
+    /// and any other node classifies every open site.
+    fn open(
+        &mut self,
+        span: Span,
+        first: usize,
+    ) {
+        let mut frame = Frame {
+            span,
+            first_site: first,
+            links_len: self.links.len(),
+            pending_start: self.pending.len(),
+            head: None,
+            sites: OnceCell::new(),
+        };
+        match self.frames.last() {
+            Some(parent) if parent.span.contains_inclusive(span) => {
+                frame.head = parent.head;
+                for at in parent.pending_start..frame.pending_start {
+                    self.classify(self.pending[at], &mut frame);
+                }
+            },
+            _ => {
+                for site in 0..first {
+                    self.classify(site, &mut frame);
+                }
+            },
+        }
+        for site in first..self.sites.len() {
+            self.classify(site, &mut frame);
+        }
+        self.frames.push(frame);
+    }
+
+    /// Placeholders name only their direct value, which `resolve` looks up
+    /// by span, so no frame keeps them.
+    fn classify(
+        &mut self,
+        index: usize,
+        frame: &mut Frame,
+    ) {
+        #[cfg(test)]
+        site_checks::count();
+        let site = &self.sites[index];
+        if site.placeholder().is_some() {
+            return;
+        }
+        if site.enclosing(frame.span).is_some() {
+            self.links.push(Link {
+                site: index,
+                next: frame.head,
+            });
+            frame.head = Some(self.links.len() - 1);
+        } else if site.reaches(frame.span) {
+            self.pending.push(index);
+        }
     }
 
     fn return_value(
@@ -531,7 +889,7 @@ impl Names {
         value: Option<&Expression<'_>>,
     ) {
         if let Some(value) = value {
-            self.sites.push(Site::expression(
+            self.push(Site::expression(
                 SiteKind::Placeholder,
                 "<return>".into(),
                 value,
@@ -546,7 +904,7 @@ impl Names {
         prefix: &str,
         source: Source<'_>,
     ) {
-        self.sites.push(Site::expression(
+        self.push(Site::expression(
             SiteKind::Placeholder,
             "<iife>".into(),
             callee,
@@ -569,10 +927,10 @@ impl Names {
         label: String,
         targets: impl Iterator<Item = Target>,
     ) {
-        self.sites.push(Site {
+        self.push(Site {
             label,
             kind: SiteKind::Role,
-            targets: Targets::Siblings(targets.collect()),
+            targets: Targets::Siblings(Siblings::new(targets.collect())),
         });
     }
 
@@ -582,22 +940,8 @@ impl Names {
     ) {
         let opening = &element.opening_element;
         let tag = jsx_name(&opening.name.to_string());
-        for item in &opening.attributes {
-            if let JSXAttributeItem::Attribute(attr) = item
-                && let Some(value) = attr.value.as_ref().and_then(attribute_target)
-            {
-                let attr = match &attr.name {
-                    oxc_ast::ast::JSXAttributeName::Identifier(id) => jsx_name(id.name.as_str()),
-                    oxc_ast::ast::JSXAttributeName::NamespacedName(name) => {
-                        jsx_name(&name.to_string())
-                    },
-                };
-                self.sites.push(Site {
-                    kind: SiteKind::Role,
-                    label: format!("<{tag} {attr}>"),
-                    targets: Targets::One(value),
-                });
-            }
+        if let Some(site) = attribute_roles(&tag, &opening.attributes) {
+            self.push(site);
         }
         self.children(&tag, &element.children);
     }
@@ -617,6 +961,85 @@ impl Names {
                 _ => None,
             }),
         );
+    }
+}
+
+/// Sites leave in the reverse of the order they entered, so the placeholder
+/// leaving is the last one registered at its span.
+fn release(
+    placeholders: &mut HashMap<Span, Vec<usize>>,
+    direct: Span,
+) {
+    let sites = placeholders
+        .get_mut(&direct)
+        .expect("each placeholder is registered when pushed");
+    sites.pop();
+    if sites.is_empty() {
+        placeholders.remove(&direct);
+    }
+}
+
+/// One role site for every attribute of an element that can hold a function.
+fn attribute_roles(
+    tag: &str,
+    attributes: &[JSXAttributeItem<'_>],
+) -> Option<Site> {
+    let mut roles = Vec::new();
+    for item in attributes {
+        if let JSXAttributeItem::Attribute(attr) = item
+            && let Some(target) = attr.value.as_ref().and_then(attribute_target)
+        {
+            let name = match &attr.name {
+                oxc_ast::ast::JSXAttributeName::Identifier(id) => jsx_name(id.name.as_str()),
+                oxc_ast::ast::JSXAttributeName::NamespacedName(name) => jsx_name(&name.to_string()),
+            };
+            roles.push(Attribute { target, name });
+        }
+    }
+    (!roles.is_empty()).then(|| Site {
+        kind: SiteKind::Role,
+        label: tag.to_owned(),
+        targets: Targets::Attributes(Siblings::new(roles)),
+    })
+}
+
+/// Merges two ascending runs into one ascending sequence.
+fn merge(
+    out: &mut Vec<usize>,
+    mut left: &[usize],
+    mut right: &[usize],
+) {
+    while let (Some(&l), Some(&r)) = (left.first(), right.first()) {
+        if l < r {
+            out.push(l);
+            left = &left[1..];
+        } else {
+            out.push(r);
+            right = &right[1..];
+        }
+    }
+    out.extend_from_slice(left);
+    out.extend_from_slice(right);
+}
+
+/// A name written part by part. Parts only ever join at the end, so they
+/// go straight into the text rather than through a list.
+#[derive(Default)]
+struct Joined {
+    text: String,
+    parts: usize,
+}
+
+impl Joined {
+    fn push(
+        &mut self,
+        label: Label<'_>,
+    ) {
+        if self.parts > 0 {
+            self.text.push_str("::");
+        }
+        self.parts += 1;
+        label.write_to(&mut self.text);
     }
 }
 
@@ -771,6 +1194,49 @@ fn member_key(
         PropertyKey::StaticIdentifier(id) => unquoted(id.name.as_str()),
         PropertyKey::PrivateIdentifier(id) => format!("#{}", unquoted(id.name.as_str())),
         _ => source.subscript(key.to_expression()),
+    }
+}
+
+/// How many naming sites this thread examined, so that a test can bound the
+/// work naming does without timing it, and whether each name should also be
+/// checked against a scan of every open site.
+#[cfg(test)]
+pub(crate) mod site_checks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CHECKS: Cell<usize> = const { Cell::new(0) };
+        static CROSS_CHECK: Cell<bool> = const { Cell::new(false) };
+        static CROSS_CHECKED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn cross_checking() -> bool {
+        CROSS_CHECK.get()
+    }
+
+    pub(super) fn cross_checked_one() {
+        CROSS_CHECKED.with(|n| n.set(n.get() + 1));
+    }
+
+    /// Runs `walk` with every resolved name compared to a full scan, and
+    /// returns how many names it compared.
+    pub(crate) fn cross_checked(walk: impl FnOnce()) -> usize {
+        CROSS_CHECK.set(true);
+        CROSS_CHECKED.set(0);
+        walk();
+        CROSS_CHECK.set(false);
+        CROSS_CHECKED.get()
+    }
+
+    pub(crate) fn count() {
+        CHECKS.with(|n| n.set(n.get() + 1));
+    }
+
+    /// Runs `walk` and returns how many sites it examined.
+    pub(crate) fn during(walk: impl FnOnce()) -> usize {
+        CHECKS.set(0);
+        walk();
+        CHECKS.get()
     }
 }
 
@@ -1170,6 +1636,157 @@ mod tests {
                 expected
             );
         }
+    }
+
+    fn binding_site(
+        label: &str,
+        scope: Span,
+    ) -> Site {
+        Site::binding(label.into(), scope, scope)
+    }
+
+    #[test]
+    fn a_node_outside_its_parent_reclassifies_every_open_site() {
+        let mut names = Names::default();
+        names.push(binding_site("outer", Span::new(0, 100)));
+        names.push(binding_site("later", Span::new(40, 60)));
+        names.open(Span::new(0, 30), 0);
+        names.open(Span::new(35, 70), 2);
+        let compared = site_checks::cross_checked(|| {
+            assert_eq!(
+                names.resolve(Span::new(45, 55), None, Unit::FunctionExpression),
+                "outer::later::<anonymous>"
+            );
+        });
+        assert_eq!(compared, 1);
+    }
+
+    #[test]
+    fn a_site_that_holds_a_later_node_than_a_newer_site_keeps_its_place() {
+        let mut names = Names::default();
+        names.push(binding_site("deep", Span::new(20, 30)));
+        names.push(binding_site("wide", Span::new(0, 100)));
+        names.open(Span::new(0, 100), 0);
+        names.open(Span::new(20, 30), 2);
+        assert_eq!(
+            names.resolve(Span::new(22, 28), None, Unit::FunctionExpression),
+            "deep::wide::<anonymous>"
+        );
+    }
+
+    #[test]
+    fn a_target_meets_every_span_that_touches_its_scope() {
+        let target = Target {
+            scope: Span::new(10, 20),
+            direct: Span::new(10, 20),
+        };
+        for (outer, meets) in [
+            ((0, 9), false),
+            ((0, 10), true),
+            ((12, 18), true),
+            ((20, 29), true),
+            ((21, 29), false),
+        ] {
+            assert_eq!(
+                target.meets(Span::new(outer.0, outer.1)),
+                meets,
+                "{outer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_span_outside_the_innermost_node_reads_every_open_site() {
+        let mut names = Names::default();
+        names.push(binding_site("outer", Span::new(0, 100)));
+        names.push(binding_site("tail", Span::new(80, 90)));
+        names.open(Span::new(0, 100), 0);
+        names.open(Span::new(10, 20), 2);
+        assert_eq!(
+            names.resolve(Span::new(82, 88), None, Unit::FunctionExpression),
+            "outer::tail::<anonymous>"
+        );
+    }
+
+    fn sibling_targets(spans: &[(u32, u32)]) -> Siblings<Target> {
+        Siblings::new(
+            spans
+                .iter()
+                .map(|&(start, end)| Target {
+                    scope: Span::new(start, end),
+                    direct: Span::new(start, end),
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_sibling_that_starts_inside_a_node_keeps_its_site() {
+        let cases = [
+            ((0, 9), false),
+            ((0, 10), true),
+            ((20, 29), true),
+            ((21, 29), false),
+            ((25, 35), true),
+            ((41, 49), false),
+            ((61, 70), false),
+            ((60, 70), true),
+        ];
+        let siblings = sibling_targets(&[(10, 20), (30, 40), (50, 60)]);
+        for (outer, reached) in cases.iter().chain(cases.iter().rev()) {
+            assert_eq!(
+                siblings.reaches(Span::new(outer.0, outer.1)),
+                *reached,
+                "{outer:?}"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn the_sibling_cursor_finds_what_a_search_finds_in_any_order(
+            gaps in proptest::collection::vec(1..4u32, 0..12),
+            queries in proptest::collection::vec(0..60u32, 1..24),
+        ) {
+            let mut start = 0;
+            let spans: Vec<_> = gaps
+                .iter()
+                .map(|gap| {
+                    start += gap * 2;
+                    (start, start + 1)
+                })
+                .collect();
+            let siblings = sibling_targets(&spans);
+            for query in queries {
+                let expected = spans.iter().rposition(|&(start, _)| start <= query);
+                proptest::prop_assert_eq!(siblings.nearest(query), expected, "{}", query);
+            }
+        }
+    }
+
+    #[test]
+    fn leaving_a_call_releases_its_placeholders() {
+        let source = "f(() => 1)";
+        let arena = Allocator::default();
+        let parsed = Parser::new(&arena, source, SourceType::ts())
+            .with_config(oxc_parser::config::TokensParserConfig)
+            .parse();
+        let oxc_ast::ast::Statement::ExpressionStatement(stmt) = &parsed.program.body[0] else {
+            panic!("expected expression statement");
+        };
+        let Expression::CallExpression(call) = &stmt.expression else {
+            panic!("expected call")
+        };
+        let mut names = Names::default();
+        let src = Source {
+            text: source,
+            tokens: &parsed.tokens,
+        };
+        names.enter(AstKind::CallExpression(call), src);
+        assert_eq!(names.placeholders.len(), 1);
+        names.leave();
+        assert!(names.placeholders.is_empty());
+        assert_eq!(names.retained_frames(), (0, 0));
     }
 
     #[test]
