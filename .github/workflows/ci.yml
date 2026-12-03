@@ -48,6 +48,9 @@ jobs:
               - 'actions/crapts/action.yml'
               - 'npm/crapts/package.json'
               - '**/*.rs'
+              # The workspace seed check lists these: adding or deleting one runs it.
+              - '**/*.proptest-regressions'
+              - '**/proptest-regressions/**'
               - 'crates/crapts/**'
               - 'crates/cargo-crap-core/**'
               # Both: the root manifest does not depend on how picomatch reads
