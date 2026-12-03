@@ -30,6 +30,7 @@ fn body(source: &str) -> (usize, std::collections::BTreeSet<Fingerprint>) {
 
 #[test]
 fn s01_prints_use_the_discovered_files_and_scoring_locations() {
+    isolate!();
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path();
     assert!(

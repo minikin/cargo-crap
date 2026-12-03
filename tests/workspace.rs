@@ -627,10 +627,41 @@ fn cargo_crap_s_published_package_holds_no_core_and_no_gate_script() {
                 || p.starts_with("scripts/action/crapts/")
                 || p.starts_with("scripts/gates/")
                 || p.starts_with("scripts/release/")
+                || p.starts_with("scripts/corpus/")
+                || *p == "scripts/action/test.sh"
                 || p.starts_with("npm/")
         })
         .collect();
     assert!(leaked.is_empty(), "packaged: {leaked:?}");
+}
+
+#[test]
+fn every_packaged_shell_script_ships_the_siblings_it_sources() {
+    let listing = cargo(
+        &root(),
+        &["package", "--list", "-p", "cargo-crap", "--allow-dirty"],
+    );
+    let paths: BTreeSet<String> = listing.lines().map(|l| l.replace('\\', "/")).collect();
+    let mut missing = Vec::new();
+    for script in paths
+        .iter()
+        .filter(|p| Path::new(p).extension().is_some_and(|ext| ext == "sh"))
+    {
+        let text = std::fs::read_to_string(root().join(script))
+            .unwrap_or_else(|e| panic!("reading {script}: {e}"));
+        let dir = script.rsplit_once('/').map_or("", |(dir, _)| dir);
+        for line in text.lines() {
+            let Some(target) = line.trim_start().strip_prefix("source ") else {
+                continue;
+            };
+            let name = target.trim().trim_matches('"').rsplit('/').next();
+            let sibling = format!("{dir}/{}", name.unwrap_or_default());
+            if !paths.contains(&sibling) {
+                missing.push(format!("{script} sources {sibling}"));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "not packaged: {missing:?}");
 }
 
 #[test]

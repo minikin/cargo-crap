@@ -103,8 +103,8 @@ def requests(log):
     return [json.loads(line) for line in Path(log).read_text().splitlines()] if Path(log).exists() else []
 
 
-def groups(binary, project):
-    result = subprocess.run([str(binary), "--duplicates", "--format", "json"], cwd=project,
+def groups(binary, project, env=None):
+    result = subprocess.run([str(binary), "--duplicates", "--format", "json"], cwd=project, env=env,
                             capture_output=True, text=True, check=True)
     return json.loads(result.stdout)["duplicate_groups"]
 

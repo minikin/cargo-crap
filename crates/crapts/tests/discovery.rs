@@ -53,6 +53,7 @@ fn files(
 
 #[test]
 fn discover_the_ordinary_git_file_set() {
+    isolate!();
     let dir = tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -92,6 +93,7 @@ fn discover_the_ordinary_git_file_set() {
 
 #[test]
 fn retain_outer_index_files_beneath_a_nested_git_entry() {
+    isolate!();
     let dir = tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -113,6 +115,7 @@ fn retain_outer_index_files_beneath_a_nested_git_entry() {
 
 #[test]
 fn resolve_input_roots_and_preserve_path_spelling() {
+    isolate!();
     let dir = tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -136,6 +139,7 @@ fn resolve_input_roots_and_preserve_path_spelling() {
 fn git_records_preserve_filename_bytes() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
+    isolate!();
     let dir = tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -199,6 +203,7 @@ fn walk_when_a_gitfile_does_not_identify_a_worktree() {
 
 #[test]
 fn sort_unicode_paths_in_utf16_order() {
+    isolate!();
     let dir = tempdir().unwrap();
     let root = dir.path();
     write(root, "\u{10000}.ts", "");
@@ -210,6 +215,7 @@ fn sort_unicode_paths_in_utf16_order() {
 
 #[test]
 fn a_hook_environment_cannot_redirect_the_discovery_index() {
+    isolate!();
     let key = "CRAPTS_TEST_HOOK_CWD";
     if let Some(cwd) = std::env::var_os(key) {
         assert_eq!(files(Path::new(&cwd), &[]), ["mine.ts"]);
@@ -251,6 +257,7 @@ fn walking_fixture(root: &Path) {
 
 #[test]
 fn match_path_globs_and_account_for_unused_exclusions() {
+    isolate!();
     let dir = tempdir().unwrap();
     let cwd = dir.path();
     for name in [
@@ -338,6 +345,7 @@ fn path_globs_are_anchored_literal_and_case_sensitive() {
 
 #[test]
 fn apply_discovery_scope_to_current_and_old_git_paths() {
+    isolate!();
     let dir = tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -418,6 +426,7 @@ fn filesystem_scope_keeps_historical_siblings_and_prunes_walk_boundaries() {
 
 #[test]
 fn an_ignore_check_failure_retains_the_candidate_and_command() {
+    isolate!();
     let dir = tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -432,6 +441,7 @@ fn an_ignore_check_failure_retains_the_candidate_and_command() {
 #[cfg(any(unix, windows))]
 #[test]
 fn absent_paths_beneath_a_directory_link_are_outside_scope() {
+    isolate!();
     let dir = tempdir().unwrap();
     let root = dir.path();
     write(root, "real/live.ts", "");
@@ -483,6 +493,7 @@ fn flag(pattern: &str) -> ExcludePattern {
 
 #[test]
 fn select_the_eight_source_extensions_case_sensitively() {
+    isolate!();
     let dir = tempdir().unwrap();
     let root = dir.path();
     for suffix in [
@@ -510,6 +521,7 @@ fn select_the_eight_source_extensions_case_sensitively() {
 
 #[test]
 fn apply_default_and_caller_supplied_exclusions() {
+    isolate!();
     let dir = tempdir().unwrap();
     let cwd = dir.path();
     git(cwd, &["init", "-q"]);
@@ -553,6 +565,7 @@ fn apply_default_and_caller_supplied_exclusions() {
 
 #[test]
 fn explicit_file_roots_use_the_same_filters_as_directory_roots() {
+    isolate!();
     let dir = tempdir().unwrap();
     let cwd = dir.path();
     write(cwd, "only.json", "");
@@ -612,6 +625,7 @@ fn walk_regular_files_outside_a_git_worktree() {
 
 #[test]
 fn a_bare_repository_does_not_supply_a_worktree() {
+    isolate!();
     let dir = tempdir().unwrap();
     git(dir.path(), &["init", "--bare", "-q"]);
     write(dir.path(), "outside.ts", "");
@@ -706,6 +720,7 @@ fn link(
 #[cfg(any(unix, windows))]
 #[test]
 fn skip_symbolic_links_to_files_and_directories() {
+    isolate!();
     for use_git in [false, true] {
         let dir = tempdir().unwrap();
         let cwd = dir.path();
@@ -730,6 +745,7 @@ fn skip_symbolic_links_to_files_and_directories() {
 #[cfg(any(unix, windows))]
 #[test]
 fn retain_a_cached_file_reached_through_a_replaced_parent() {
+    isolate!();
     let dir = tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -811,6 +827,7 @@ fn an_absolute_alias_above_the_scan_boundary_keeps_its_spelling() {
 #[cfg(any(unix, windows))]
 #[test]
 fn a_git_invocation_alias_accepts_both_spellings_of_its_physical_roots() {
+    isolate!();
     let dir = tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     git(&root, &["init", "-q"]);
@@ -848,6 +865,7 @@ fn macos_tmp_and_private_tmp_preserve_the_invocation_spelling() {
 
 #[test]
 fn a_recursive_exclusion_cannot_consume_parent_directory_components() {
+    isolate!();
     let dir = tempdir().unwrap();
     let cwd = dir.path().join("pkg");
     for file in [
@@ -1025,6 +1043,7 @@ fn check_corrupt_index_failures() {
 
 #[test]
 fn report_discovery_failures() {
+    isolate!();
     check_missing_root_failures();
     check_outside_worktree_failures();
     check_malformed_glob_failures();
@@ -1034,6 +1053,7 @@ fn report_discovery_failures() {
 #[cfg(any(unix, windows))]
 #[test]
 fn explicit_broken_and_cyclic_symlink_roots_follow_metadata_rules() {
+    isolate!();
     let dir = tempdir().unwrap();
     let root = dir.path();
     if !link(&root.join("missing.ts"), &root.join("dangling.ts"), false) {
@@ -1057,6 +1077,7 @@ fn explicit_broken_and_cyclic_symlink_roots_follow_metadata_rules() {
 
 #[test]
 fn file_and_flag_globs_keep_their_origins_across_a_subdirectory_run() {
+    isolate!();
     let key = "CRAPTS_TEST_GLOB_BASES_WITHOUT_GIT";
     if let Some(dir) = std::env::var_os(key) {
         check_glob_bases(Path::new(&dir));
@@ -1274,11 +1295,31 @@ printf '%s/\377\n' "$CRAPTS_TEST_INVALID_GIT_PATH"
     );
 }
 
+/// The overrides from `GIT_NAMESPACE` on leave no other trace in the probe,
+/// so it reads them from the environment Git hands an alias.
+const UNSET_ONLY: &[&str] = common::GIT_ENVIRONMENT_OVERRIDES.split_at(13).1;
+
+/// The lines of `output` that assign one of `names`.
+fn assignments(
+    output: &str,
+    names: &[&str],
+) -> String {
+    output
+        .lines()
+        .filter(|line| {
+            line.split_once('=')
+                .is_some_and(|(name, _)| names.contains(&name))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Every route by which a caller's environment reaches Git, each aimed at
 /// something a fixture must not see: a marker key in every config source,
 /// a failing signer, a `*.rs` ignore, a `hostile` attribute, repository
-/// and attribute-source overrides that do not exist, and sha256 and
-/// reftable defaults for new repositories.
+/// and attribute-source overrides that do not exist, namespace, pathspec,
+/// replace-object, index-version, external-diff, ceiling, shallow and graft settings,
+/// and sha256 and reftable defaults for new repositories.
 fn hostile_git_env(dir: &Path) -> Vec<(&'static str, OsString)> {
     fs::create_dir_all(dir.join("xdg/git")).expect("xdg dir");
     fs::create_dir_all(dir.join("template")).expect("template dir");
@@ -1307,6 +1348,18 @@ fn hostile_git_env(dir: &Path) -> Vec<(&'static str, OsString)> {
         ("GIT_ATTR_SOURCE", "no-such-tree".into()),
         ("GIT_DEFAULT_HASH", "sha256".into()),
         ("GIT_DEFAULT_REF_FORMAT", "reftable".into()),
+        ("GIT_NAMESPACE", "hostile".into()),
+        ("GIT_LITERAL_PATHSPECS", "1".into()),
+        ("GIT_GLOB_PATHSPECS", "1".into()),
+        ("GIT_NOGLOB_PATHSPECS", "1".into()),
+        ("GIT_ICASE_PATHSPECS", "1".into()),
+        ("GIT_NO_REPLACE_OBJECTS", "1".into()),
+        ("GIT_INDEX_VERSION", "4".into()),
+        ("GIT_EXTERNAL_DIFF", "false".into()),
+        ("GIT_CEILING_DIRECTORIES", path("ceiling")),
+        ("GIT_SHALLOW_FILE", path("shallow")),
+        ("GIT_GRAFT_FILE", path("graft")),
+        ("GIT_CONFIG_NOSYSTEM", "0".into()),
         (
             "GIT_CONFIG_PARAMETERS",
             "'fixture.hostile'='parameters' 'commit.gpgsign'='true' 'gpg.program'='false'".into(),
@@ -1344,7 +1397,17 @@ fn fixture_git_sees_nothing_the_callers_environment_sets() {
             (probe.join(".git").is_dir() && !dir.path().join("hostile/elsewhere.git").exists())
                 .to_string(),
         ),
-        ("system attributes", git(&["var", "GIT_ATTR_SYSTEM"])),
+        // Read from the listing: Git before 2.42 refuses `git var GIT_ATTR_SYSTEM`,
+        // and its listing has no such line, so there the row checks nothing.
+        (
+            "system attributes",
+            assignments(&git(&["var", "-l"]), &["GIT_ATTR_SYSTEM"]),
+        ),
+        (
+            "exported",
+            assignments(&git(&["-c", "alias.env=!env", "env"]), UNSET_ONLY),
+        ),
+        ("fsmonitor", git(&["config", "core.fsmonitor"])),
         ("ignored", git(&["check-ignore", "x.rs"])),
         ("attribute", git(&["check-attr", "hostile", "--", "x.rs"])),
         (
@@ -1369,6 +1432,8 @@ fn fixture_git_sees_nothing_the_callers_environment_sets() {
         ("reftable", "false"),
         ("repository here", "true"),
         ("system attributes", ""),
+        ("exported", ""),
+        ("fsmonitor", "false"),
         ("ignored", ""),
         ("attribute", "x.rs: hostile: unspecified"),
         ("commit", ""),
@@ -1398,4 +1463,86 @@ fn fixture_repositories_ignore_inherited_defaults_for_new_repositories() {
         "{stdout}{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// Discovery lists files behind `--literal-pathspecs` and asks
+/// `check-ignore` about former paths. Git refuses glob and icase magic
+/// beside the first and every pathspec setting beside the second.
+fn discovery_under_ambient_pathspec_magic(
+    test: &str,
+    variable: &str,
+) {
+    if !common::isolated(test, &[(variable, "1".into())]) {
+        return;
+    }
+    assert!(std::env::var_os(variable).is_some());
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write(root, ".gitignore", "src/gen*\n");
+    for name in ["src/[x].ts", "src/x.ts", "src/generated.ts"] {
+        write(root, name, "");
+    }
+    let scan = discover(&paths(&["src"]), &DiscoveryOptions::new(root)).unwrap();
+    assert_eq!(scan.files, paths(&["src/[x].ts", "src/x.ts"]));
+    assert!(scan.scope.keeps(Path::new("src/old.ts")).unwrap());
+    assert!(!scan.scope.keeps(Path::new("src/gen-old.ts")).unwrap());
+}
+
+#[test]
+fn an_ambient_literal_pathspec_setting_changes_nothing_discovery_sees() {
+    discovery_under_ambient_pathspec_magic(test_path!(), "GIT_LITERAL_PATHSPECS");
+}
+
+#[test]
+fn an_ambient_glob_pathspec_setting_changes_nothing_discovery_sees() {
+    discovery_under_ambient_pathspec_magic(test_path!(), "GIT_GLOB_PATHSPECS");
+}
+
+#[test]
+fn an_ambient_noglob_pathspec_setting_changes_nothing_discovery_sees() {
+    discovery_under_ambient_pathspec_magic(test_path!(), "GIT_NOGLOB_PATHSPECS");
+}
+
+#[test]
+fn an_ambient_icase_pathspec_setting_changes_nothing_discovery_sees() {
+    discovery_under_ambient_pathspec_magic(test_path!(), "GIT_ICASE_PATHSPECS");
+}
+
+/// An unknown reference backend makes every Git command in the worktree
+/// fail, which the probe once read as "not a worktree": `.gitignore` then
+/// stopped applying while crapts still exited 0.
+#[test]
+fn an_ambient_reference_backend_cannot_hide_the_worktree_from_discovery() {
+    if !common::isolated(
+        test_path!(),
+        &[("GIT_REFERENCE_BACKEND", "no-such-backend".into())],
+    ) {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write(root, ".gitignore", "ignored.ts\n");
+    write(root, "kept.ts", "");
+    write(root, "ignored.ts", "");
+    assert_eq!(files(root, &[]), ["kept.ts"]);
+}
+
+/// Outside a repository Git says so and discovery walks the directory, but
+/// any other probe failure would silently drop the worktree's ignore rules.
+#[test]
+fn a_probe_failure_other_than_no_repository_is_an_input_error() {
+    isolate!();
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(root, ".git", "gitdir: missing-metadata\n");
+    write(root, "a.ts", "");
+    let error = discover(&[], &DiscoveryOptions::new(root)).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("git rev-parse --show-toplevel"),
+        "{message}"
+    );
+    assert!(message.contains("fatal:"), "{message}");
 }

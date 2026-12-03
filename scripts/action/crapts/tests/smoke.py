@@ -3,12 +3,17 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+from isolated_git import isolated_git_env
 from support import VERSION, write_history
 from test_baseline import coverage, function
 
+SCRATCH = tempfile.TemporaryDirectory()
+
 
 def git(cwd, *args):
-    return subprocess.check_output(["git", "-C", str(cwd), *args], text=True).strip()
+    return subprocess.check_output(["git", "-C", str(cwd), *args], env=isolated_git_env(SCRATCH.name),
+                                   text=True).strip()
 
 
 def setup(directory):
@@ -32,7 +37,8 @@ printf 'SF:fee.ts\\nDA:1,%s\\nend_of_record\\n' "$hits" > coverage.info
 if test -e fresh.ts; then printf 'SF:fresh.ts\\nDA:1,0\\nend_of_record\\n' >> coverage.info; fi
 """}, {project + "lock": "head\n", project + "fresh.ts": function("fresh", 6), project + "tests/fee.test.ts": None})
     checkout = directory / "checkout"
-    subprocess.run(["git", "clone", "--quiet", "--depth=1", "--branch", "pr", origin.as_uri(), str(checkout)], check=True)
+    subprocess.run(["git", "clone", "--quiet", "--depth=1", "--branch", "pr", origin.as_uri(), str(checkout)],
+                   env=isolated_git_env(SCRATCH.name), check=True)
     assert git(checkout, "rev-parse", "--is-shallow-repository") == "true"
     push = directory / "push"
     push.mkdir()

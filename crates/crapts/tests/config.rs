@@ -114,7 +114,7 @@ fn git_free_lookup_stops_at_a_marker_and_walks_past_its_former_location() {
 }
 
 fn signal_config(cwd: &std::path::Path) -> serde_json::Value {
-    let out = Command::new(env!("CARGO_BIN_EXE_crapts"))
+    let out = common::crapts()
         .current_dir(cwd)
         .args([
             "--print-config",
@@ -240,7 +240,7 @@ fn s16_invalid_signal_config_precedes_scoring_even_when_disabled() {
             vec!["--print-config"],
             vec!["--coverage", "lcov.info", "--output", "report"],
         ] {
-            let out = Command::new(env!("CARGO_BIN_EXE_crapts"))
+            let out = common::crapts()
                 .current_dir(cwd)
                 .args(args)
                 .output()
@@ -257,7 +257,7 @@ fn s16_invalid_signal_config_precedes_scoring_even_when_disabled() {
     }
     for flag in ["--help", "--version"] {
         assert!(
-            Command::new(env!("CARGO_BIN_EXE_crapts"))
+            common::crapts()
                 .current_dir(cwd)
                 .arg(flag)
                 .output()

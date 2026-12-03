@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+from isolated_git import isolated_git_env
 from support import ActionTest, BINARY
 
 
@@ -59,7 +60,8 @@ class HeadCoverage(ActionTest):
 
 
 def remote_at(path, depth, merge=False, disjoint=False):
-    subprocess.run(["git", "init", "--bare", "-q", str(path)], check=True)
+    env = isolated_git_env(path.parent)
+    subprocess.run(["git", "init", "--bare", "-q", str(path)], env=env, check=True)
     seq, mark = [], 0
 
     def commit(branch, parent=None, extra="", second=None):
@@ -87,7 +89,8 @@ def remote_at(path, depth, merge=False, disjoint=False):
     head = commit("pr", head, f"M 100644 inline fee.ts\ndata {len(source)}\n{source}")
     if merge:
         commit("merge", base, f"M 100644 inline fee.ts\ndata {len(source)}\n{source}", second=head)
-    subprocess.run(["git", "-C", str(path), "fast-import", "--quiet"], input="\n".join(seq).encode(), check=True)
+    subprocess.run(["git", "-C", str(path), "fast-import", "--quiet"], env=env, input="\n".join(seq).encode(),
+                   check=True)
 
 
 class History(ActionTest):
@@ -98,7 +101,7 @@ class History(ActionTest):
         base = self.git("-C", str(remote), "rev-parse", "refs/heads/base")
         self.project = self.project / "checkout"
         subprocess.run(["git", "clone", "-q", "-b", ref, *([] if full else ["--depth=1"]),
-                        remote.as_uri(), str(self.project)], check=True)
+                        remote.as_uri(), str(self.project)], env=isolated_git_env(self.temp), check=True)
         if not full and not merge:
             self.git("fetch", "-q", "--depth=1", "origin", base)
         (self.project / "hits.info").write_text("SF:fee.ts\nDA:1,0\nend_of_record\n")
@@ -122,7 +125,8 @@ class History(ActionTest):
 
         def count(cwd):
             result = subprocess.run([str(BINARY), "--base", base, "--format", "json", "--coverage",
-                                     self.prepared()["coverage"]], cwd=cwd, capture_output=True, text=True, check=True)
+                                     self.prepared()["coverage"]], cwd=cwd, env=isolated_git_env(self.temp),
+                                    capture_output=True, text=True, check=True)
             return json.loads(result.stdout)["summary"]["changed_failures"]
         self.assertEqual(count(full_tree), 1)
         self.assertEqual(count(self.project), 1)

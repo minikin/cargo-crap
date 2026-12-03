@@ -42,7 +42,7 @@ pub fn compile(path: &str) -> jsonschema::Validator {
         .unwrap_or_else(|e| panic!("{path} must compile: {e}"))
 }
 
-const GIT_ENVIRONMENT_OVERRIDES: [&str; 13] = [
+pub const GIT_ENVIRONMENT_OVERRIDES: [&str; 24] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -56,6 +56,17 @@ const GIT_ENVIRONMENT_OVERRIDES: [&str; 13] = [
     "GIT_ATTR_SOURCE",
     "GIT_DEFAULT_HASH",
     "GIT_DEFAULT_REF_FORMAT",
+    "GIT_NAMESPACE",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_INDEX_VERSION",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_SHALLOW_FILE",
+    "GIT_GRAFT_FILE",
 ];
 
 // An empty directory rather than an empty `GIT_TEMPLATE_DIR`: Windows
@@ -68,9 +79,11 @@ static GIT_TEMPLATE: LazyLock<PathBuf> = LazyLock::new(|| {
 
 /// Makes a fixture's `git` read no user, system, template or inherited
 /// config, no system or user attributes and no user excludes file, and drops
-/// inherited repository, attribute-source and new-repository overrides, so a
-/// signing key, hook, ignore pattern, `GIT_DIR` or default hash on the
-/// machine cannot change or fail a command in a throwaway repository.
+/// inherited repository, attribute-source, new-repository, namespace,
+/// pathspec, replace-object, index-version, external-diff, ceiling, shallow and graft
+/// overrides, so a signing key, hook, ignore pattern, `GIT_DIR` or default
+/// hash on the machine cannot change or fail a command in a throwaway
+/// repository.
 pub fn isolate_git(command: &mut Command) -> &mut Command {
     let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
     // Never created: Git reads a missing file as empty, and a stray
@@ -85,11 +98,14 @@ pub fn isolate_git(command: &mut Command) -> &mut Command {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_TEMPLATE_DIR", &*GIT_TEMPLATE)
-        .env("GIT_CONFIG_COUNT", "2")
+        .env("GIT_CONFIG_COUNT", "3")
         .env("GIT_CONFIG_KEY_0", "core.excludesFile")
         .env("GIT_CONFIG_VALUE_0", absent.join("ignore"))
         .env("GIT_CONFIG_KEY_1", "core.attributesFile")
         .env("GIT_CONFIG_VALUE_1", absent.join("attributes"))
+        // A host's file-system monitor would add a round trip to every fixture command.
+        .env("GIT_CONFIG_KEY_2", "core.fsmonitor")
+        .env("GIT_CONFIG_VALUE_2", "false")
 }
 
 /// `git` under [`isolate_git`].
@@ -99,8 +115,69 @@ pub fn git() -> Command {
     command
 }
 
+const ISOLATED: &str = "CRAPTS_GIT_TEST_ISOLATED";
+
+/// The path of the enclosing test inside its test binary, as `--exact`
+/// matches it.
+#[macro_export]
+macro_rules! test_path {
+    () => {{
+        fn here() {}
+        let path = std::any::type_name_of_val(&here);
+        let path = path.strip_suffix("::here").expect("a function path");
+        path.split_once("::").expect("a crate-relative path").1
+    }};
+}
+
+/// Discovery runs in this process and inherits its environment, so the test
+/// runs again in a child whose Git reads no user or system config: a global
+/// ignore of `*.ts` cannot hide a fixture source.
+#[macro_export]
+macro_rules! isolate {
+    () => {
+        if !$crate::common::isolated($crate::test_path!(), &[]) {
+            return;
+        }
+    };
+}
+
+/// True in the isolated child. In the parent it runs `test` again under
+/// [`isolate_git`] plus `env`, asserts that it passed, and returns false.
+pub fn isolated(
+    test: &str,
+    env: &[(&str, std::ffi::OsString)],
+) -> bool {
+    if std::env::var_os(ISOLATED).is_some() {
+        return true;
+    }
+    let mut child = Command::new(std::env::current_exe().expect("test binary"));
+    isolate_git(&mut child)
+        .args([test, "--exact", "--test-threads=1"])
+        .env(ISOLATED, "1")
+        .envs(env.iter().map(|(name, value)| (name, value)));
+    let output = child.output().expect("re-running the test binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("running 1 test"), "{test}: {stdout}");
+    assert!(
+        output.status.success(),
+        "{test}: {stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+/// The crapts binary under [`isolate_git`]: discovery honors the user's
+/// ignore files, so a global ignore of `*.ts` would otherwise hide every
+/// fixture source. A test that sets Git variables after this call still
+/// reaches the binary with them.
+pub fn crapts() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_crapts"));
+    isolate_git(&mut command);
+    command
+}
+
 pub fn binary(cwd: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_crapts"));
+    let mut cmd = crapts();
     cmd.current_dir(cwd);
     for key in [
         "GITHUB_REPOSITORY",

@@ -36,7 +36,6 @@ use pages::Page;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::process::Command;
 
 #[test]
 fn s17_omitted_and_explicitly_disabled_signals_match_the_published_cart_reports() {
@@ -74,7 +73,7 @@ fn s17_omitted_and_explicitly_disabled_signals_match_the_published_cart_reports(
 fn cli_help_and_the_printed_settings_cover_the_public_contract() {
     let dir = tempfile::tempdir().unwrap();
     let capture = |arg| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_crapts"));
+        let mut cmd = common::crapts();
         cmd.current_dir(dir.path()).arg(arg);
         for key in ["GITHUB_REPOSITORY", "GITHUB_SERVER_URL", "GITHUB_SHA"] {
             cmd.env_remove(key);
@@ -235,7 +234,7 @@ fn fourteen_config_keys_and_the_documented_aliases_reach_print_config() {
         .replace("uncovered-hints", "uncovered_hints");
     let effective = |input: &str| {
         std::fs::write(&file, input).unwrap();
-        let o = Command::new(env!("CARGO_BIN_EXE_crapts"))
+        let o = common::crapts()
             .current_dir(dir.path())
             .arg("--print-config")
             .output()

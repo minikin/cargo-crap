@@ -5,6 +5,7 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+use cargo_crap_core::git;
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 
 use crate::InputError;
@@ -580,19 +581,7 @@ pub(super) fn source_extension(path: &Path) -> Option<&str> {
 
 fn git(cwd: &Path) -> Command {
     let mut command = Command::new("git");
-    command.current_dir(cwd);
-    for var in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_PREFIX",
-        "GIT_IMPLICIT_WORK_TREE",
-    ] {
-        command.env_remove(var);
-    }
+    git::scrub(&mut command).current_dir(cwd);
     command
 }
 
@@ -605,7 +594,14 @@ pub(crate) struct Worktree {
 
 impl Worktree {
     pub(crate) fn probe(cwd: &Path) -> Result<Self, InputError> {
-        let top = match git(cwd).args(["rev-parse", "--show-toplevel"]).output() {
+        // Git exits 128 both outside a repository and on a broken one, so
+        // only its message tells them apart: read it untranslated.
+        let top = match git(cwd)
+            .env("LC_ALL", "C")
+            .env_remove("LANGUAGE")
+            .args(["rev-parse", "--show-toplevel"])
+            .output()
+        {
             Ok(output) => output,
             Err(error) if error.kind() == ErrorKind::NotFound => return Self::filesystem(cwd),
             Err(error) => {
@@ -616,7 +612,7 @@ impl Worktree {
             },
         };
         if !top.status.success() {
-            return Ok(Self::default());
+            return Self::outside(cwd, &top.stderr);
         }
         let root = PathBuf::from(git_name(git_line(&top.stdout)));
         let root = root.canonicalize().map_err(|error| {
@@ -627,6 +623,28 @@ impl Worktree {
             prefix: git_prefix(cwd)?,
             indexed: true,
         })
+    }
+
+    /// No worktree when Git finds no repository, when `.git` is a file in
+    /// no gitfile format, or when the repository is bare or `cwd` is inside
+    /// `.git`. Any other failure would silently drop the worktree's ignore
+    /// rules, so it is an error.
+    fn outside(
+        cwd: &Path,
+        stderr: &[u8],
+    ) -> Result<Self, InputError> {
+        let stderr = String::from_utf8_lossy(stderr);
+        let outside = stderr.lines().any(|line| {
+            line.starts_with("fatal: not a git repository (or any")
+                || line.starts_with("fatal: invalid gitfile format")
+        });
+        if outside || has_git_dir(cwd)? {
+            return Ok(Self::default());
+        }
+        Err(InputError::at(
+            cwd,
+            format!("git rev-parse --show-toplevel: {}", stderr.trim_end()),
+        ))
     }
 
     fn filesystem(cwd: &Path) -> Result<Self, InputError> {
@@ -648,6 +666,14 @@ impl Worktree {
         }
         Ok(Self::default())
     }
+}
+
+fn has_git_dir(cwd: &Path) -> Result<bool, InputError> {
+    let output = git(cwd)
+        .args(["rev-parse", "--git-dir"])
+        .output()
+        .map_err(|error| InputError::at(cwd, format!("git rev-parse --git-dir: {error}")))?;
+    Ok(output.status.success())
 }
 
 fn git_line(bytes: &[u8]) -> &[u8] {
