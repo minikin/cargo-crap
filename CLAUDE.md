@@ -162,7 +162,10 @@ for the shared triage runner.
 
 Discovery emits unused exclusions before `coverage::read_coverage` reads the
 LCOV or Istanbul input. The command then analyzes each source in ordinary mode
-and emits one parse warning per affected file. `attribute::attribute` assigns coverage
+and emits one parse warning per affected file. `crates/crapts/src/nesting.rs` runs
+each file's parse and walks on a thread whose stack grows with the file, up to
+1 GiB, and skips a file nested deeper than 1,000 levels with one warning, or
+refuses it in strict mode. `attribute::attribute` assigns coverage
 to the functions and supplies the scored rows, measured unit, scope diagnostics
 and remaining warnings. `crates/crapts/src/signals.rs` measures structural signals
 and records their source ranges during analysis. `cli/scoring.rs` calls

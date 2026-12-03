@@ -1,3 +1,4 @@
+mod common;
 mod support;
 
 use std::path::Path;
@@ -74,7 +75,7 @@ fn type_and_ambient_expressions_do_not_run_in_the_enclosing_function() {
 }
 
 #[test]
-fn a_long_logical_chain_fits_on_a_test_thread_stack() {
+fn a_long_logical_chain_is_analyzed_whole() {
     let count = 200_000;
     let mut source = String::from("function f(x) { return x");
     for _ in 1..count {
@@ -85,7 +86,7 @@ fn a_long_logical_chain_fits_on_a_test_thread_stack() {
 }
 
 #[test]
-fn long_binary_and_wrapped_chains_fit_on_a_test_thread_stack() {
+fn long_binary_and_wrapped_chains_are_analyzed_whole() {
     // The callback sits at the innermost operand, so its row only appears
     // when the whole chain was descended. Each wrapper that can sit between
     // two binary nodes without parentheses gets its own chain, since one
@@ -108,10 +109,9 @@ fn long_binary_and_wrapped_chains_fit_on_a_test_thread_stack() {
 }
 
 #[test]
-fn a_deeply_wrapped_chain_operand_fits_on_a_test_thread_stack() {
+fn a_deeply_wrapped_chain_operand_is_analyzed_whole() {
     // A postfix `!` nests on one operand instead of linking two binary
-    // nodes, and the parser handles it in a loop. The same nesting outside a
-    // chain still recurses, which is a limit of its own.
+    // nodes, and the parser handles it in a loop.
     let source = format!("function f(x) {{ return a + x{} }}", "!".repeat(200_000));
     let file = analyze(Path::new("bangs.ts"), source.as_bytes(), Mode::Ordinary).unwrap();
     assert_eq!(file.status, FileStatus::Clean);
@@ -121,6 +121,114 @@ fn a_deeply_wrapped_chain_operand_fits_on_a_test_thread_stack() {
         .map(|row| (row.name.as_str(), row.cyclomatic))
         .collect();
     assert_eq!(rows, [("f", 1)]);
+}
+
+#[test]
+fn deep_wrapper_runs_outside_a_chain_are_analyzed_whole() {
+    // A `<T>` prefix, a unary operator and nested parentheses overflow or
+    // stop the parser first.
+    for run in common::deep_wrapper_runs(200_000) {
+        let label = &run[..run.len().min(40)];
+        let source = format!("function f(x) {{ return g(() => 1){run} }}");
+        let file = analyze(Path::new("wrapped.ts"), source.as_bytes(), Mode::Ordinary).unwrap();
+        assert_eq!(file.status, FileStatus::Clean, "{label}");
+        let rows: Vec<_> = file
+            .rows
+            .iter()
+            .map(|row| (row.name.as_str(), row.cyclomatic))
+            .collect();
+        assert_eq!(rows, [("f", 1), ("f::g()", 1)], "{label}");
+    }
+}
+
+fn chain_rows(source: &str) -> Vec<(String, u32)> {
+    let file = analyze(Path::new("links.ts"), source.as_bytes(), Mode::Ordinary).unwrap();
+    assert_eq!(file.status, FileStatus::Clean);
+    file.rows
+        .into_iter()
+        .map(|row| (row.name, row.cyclomatic))
+        .collect()
+}
+
+#[test]
+fn deep_link_chains_are_analyzed_whole() {
+    // The callback sits at the innermost head, so its row only appears when
+    // the whole chain was descended, and it must keep the name a short chain
+    // gives it.
+    let short = common::deep_link_chains(12);
+    for (chain, short) in common::deep_link_chains(200_000).iter().zip(&short) {
+        let source = |chain: &str| format!("function f(x) {{ return g(() => 1){chain} }}");
+        let rows = chain_rows(&source(chain));
+        assert_eq!(rows, chain_rows(&source(short)), "{short}");
+        assert_eq!(rows.len(), 2, "{short}");
+    }
+    let private = |depth| {
+        format!(
+            "class C {{ #p; m(x) {{ return g(() => 1){} }} }}",
+            ".#p".repeat(depth)
+        )
+    };
+    assert_eq!(chain_rows(&private(200_000)), chain_rows(&private(12)));
+}
+
+/// `analyze::tests` pins the copies in `analyze::test_support` to the same
+/// literals.
+#[test]
+fn the_deep_runs_and_chains_have_the_checked_shapes() {
+    assert_eq!(
+        common::deep_wrapper_runs(7),
+        [
+            "!!!!!!!",
+            " as number as number as number as number as number as number as number",
+            " satisfies number satisfies number satisfies number satisfies number \
+             satisfies number satisfies number satisfies number",
+            "<<T>()=>T><<T>()=>T><<T>()=>T><<T>()=>T><<T>()=>T><<T>()=>T><<T>()=>T>",
+            "!!<<T>()=>T><<T>()=>T> as number satisfies number as number",
+        ]
+    );
+    assert_eq!(
+        common::deep_link_chains(14),
+        [
+            ".p.p.p.p.p.p.p.p.p.p.p.p.p.p",
+            "()()()()()()()()()()()()()()",
+            "[0][0][0][0][0][0][0][0][0][0][0][0][0][0]",
+            "?.p?.p?.p?.p?.p?.p?.p?.p?.p?.p?.p?.p?.p?.p",
+            "`a``a``a``a``a``a``a``a``a``a``a``a``a``a`",
+            "`a`!`a`!.p!()[0]!?.p.p!()[0]",
+        ]
+    );
+}
+
+/// A run of links inside each level of a nesting the parser recurses on,
+/// with the levels one repetition adds. The function, its body and the
+/// `return` take the first four of the 1,000 levels, and the deepest
+/// legal nesting is analyzed whole on any caller's stack.
+#[test]
+fn nested_link_runs_at_the_limit_are_analyzed_and_one_more_is_skipped() {
+    for (open, close, per) in [
+        ("x(", ")", 1),
+        ("x.p.p.p(", ")", 1),
+        ("x!!!(", ")", 1),
+        ("x.p.p.p[", "]", 1),
+        ("x.p.p`${", "}`", 2),
+        ("(", ").p.p.p", 2),
+        ("[", "].p.p.p", 2),
+    ] {
+        let at = (1_000 - 4) / per;
+        for (count, status, rows) in [
+            (at, FileStatus::Clean, 1),
+            (at + 1, FileStatus::SkippedFatal, 0),
+        ] {
+            let source = format!(
+                "function f(x) {{ return {}x{} }}",
+                open.repeat(count),
+                close.repeat(count)
+            );
+            let file = analyze(Path::new("nested.ts"), source.as_bytes(), Mode::Ordinary).unwrap();
+            assert_eq!(file.status, status, "{open} {count}");
+            assert_eq!(file.rows.len(), rows, "{open} {count}");
+        }
+    }
 }
 
 /// That no rule keys on a chain node is pinned by
@@ -324,18 +432,129 @@ fn skip_a_fatal_parse_and_continue_the_ordinary_scan() {
     assert_eq!(names, ["ok"]);
 }
 
+const NESTING_WARNING: &str = "nested deeper than 1,000 levels";
+
+fn nested(
+    open: &str,
+    close: &str,
+    depth: usize,
+) -> String {
+    format!("{}x{}", open.repeat(depth), close.repeat(depth))
+}
+
+fn deep_source(body: &str) -> String {
+    format!("export const f = (x) => {body}")
+}
+
+/// The examples of the scenario, each with whether its file is skipped.
+fn nesting_examples() -> [(String, bool); 7] {
+    [
+        (nested("(", ")", 990), false),
+        (nested("(", ")", 1_001), true),
+        (format!("{}x", "!".repeat(1_001)), true),
+        (nested("[", "]", 1_001), true),
+        (nested("(", ")", 100_000), true),
+        (format!("x{}", ".a".repeat(100_000)), false),
+        (format!("x{}", " + x".repeat(99_999)), false),
+    ]
+}
+
+#[test]
+fn skip_a_file_nested_deeper_than_1000_levels() {
+    for (body, skipped) in nesting_examples() {
+        let label = &body[..body.len().min(24)];
+        let deep = analyze(
+            Path::new("deep.ts"),
+            deep_source(&body).as_bytes(),
+            Mode::Ordinary,
+        )
+        .unwrap();
+        let good = analyze(Path::new("good.ts"), b"const ok = () => 1", Mode::Ordinary).unwrap();
+        let names: Vec<_> = good.rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, ["ok"], "{label}");
+        assert!(good.warnings.is_empty(), "{label}: {:?}", good.warnings);
+        if skipped {
+            assert_eq!(deep.status, FileStatus::SkippedFatal, "{label}");
+            assert!(deep.rows.is_empty(), "{label}");
+            assert_eq!(
+                deep.warnings,
+                [format!("deep.ts: {NESTING_WARNING}")],
+                "{label}"
+            );
+        } else {
+            assert_eq!(deep.status, FileStatus::Clean, "{label}");
+            assert!(deep.warnings.is_empty(), "{label}: {:?}", deep.warnings);
+            let names: Vec<_> = deep.rows.iter().map(|row| row.name.as_str()).collect();
+            assert_eq!(names, ["f"], "{label}");
+        }
+    }
+}
+
+#[test]
+fn a_parse_error_comes_before_the_nesting_limit() {
+    let deep = nested("(", ")", 1_001);
+    let recovered = format!("const y; export const f = (x) => {deep}");
+    let file = analyze(Path::new("deep.ts"), recovered.as_bytes(), Mode::Ordinary).unwrap();
+    assert_eq!(file.status, FileStatus::SkippedFatal);
+    assert!(file.rows.is_empty());
+    assert_eq!(
+        file.warnings,
+        [format!(
+            "deep.ts: parse error: Missing initializer in const declaration, and {NESTING_WARNING}"
+        )]
+    );
+    let fatal = format!("export const f = (x) => {}x", "(".repeat(1_001));
+    let file = analyze(Path::new("deep.ts"), fatal.as_bytes(), Mode::Ordinary).unwrap();
+    assert_eq!(file.status, FileStatus::SkippedFatal);
+    let [warning] = file.warnings.as_slice() else {
+        panic!("{:?}", file.warnings)
+    };
+    assert!(warning.starts_with("deep.ts: parse error: "), "{warning}");
+    for source in [&recovered, &fatal] {
+        let error = analyze(
+            Path::new("deep.ts"),
+            source.as_bytes(),
+            Mode::Strict(Side::Head),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.starts_with("head deep.ts: parse error: "), "{error}");
+    }
+}
+
+#[test]
+fn a_type_nested_past_the_limit_is_analyzed() {
+    // Given a type encloses no expression, its nesting is no level.
+    let source = format!(
+        "type T = {}number{};\nexport const f = () => 1",
+        "A<".repeat(10_000),
+        ">".repeat(10_000)
+    );
+    let file = analyze(Path::new("types.ts"), source.as_bytes(), Mode::Ordinary).unwrap();
+    assert_eq!(file.status, FileStatus::Clean);
+    assert!(file.warnings.is_empty(), "{:?}", file.warnings);
+    let names: Vec<_> = file.rows.iter().map(|row| row.name.as_str()).collect();
+    assert_eq!(names, ["f"]);
+}
+
 #[test]
 fn a_changed_file_comparison_requires_a_clean_parse_on_both_sides() {
     // Then an incomplete syntax tree could make a surviving function look deleted.
     for (side, label) in [(Side::Base, "base"), (Side::Head, "head")] {
-        for bytes in [RECOVERABLE, FATAL] {
+        let deep = deep_source(&nested("(", ")", 1_001));
+        for (bytes, problem) in [
+            (RECOVERABLE, "parse error"),
+            (FATAL, "parse error"),
+            (deep.as_bytes(), NESTING_WARNING),
+        ] {
             let error = analyze(Path::new("src/input.ts"), bytes, Mode::Strict(side)).unwrap_err();
             let message = error.to_string();
             assert!(
                 message.contains(label) && message.contains("src/input.ts"),
                 "{message}"
             );
-            assert!(message.contains("parse error"), "{message}");
+            assert!(message.contains(problem), "{message}");
+            assert_eq!(error.side(), Some(side));
         }
     }
 }

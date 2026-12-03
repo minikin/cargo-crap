@@ -853,6 +853,128 @@ fn deep_binary_and_wrapped_chains_are_scored_and_scanned_without_overflowing() {
     }
 }
 
+#[test]
+fn a_file_nested_deeper_than_1000_levels_is_skipped_by_scoring_and_the_duplicate_scan() {
+    let copy = |name: &str| {
+        format!("function {name}(x) {{ if (x) work(x); if (!x) work(x); return x + 1; }}\n")
+    };
+    for (depth, skipped) in [(990, false), (1_001, true), (100_000, true)] {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = d.path();
+        let body = format!("{}x{}", "(".repeat(depth), ")".repeat(depth));
+        source(
+            cwd,
+            "deep.ts",
+            &format!("{}export const f = (x) => {body}\n", copy("first")),
+        );
+        source(
+            cwd,
+            "good.ts",
+            &format!("{}const ok = () => 1\n", copy("second")),
+        );
+        source(cwd, ".crapts.toml", "[duplicates]\nmin-nodes=0");
+        source(
+            cwd,
+            "lcov.info",
+            "SF:deep.ts\nDA:1,1\nDA:2,1\nend_of_record\nSF:good.ts\nDA:1,1\nDA:2,1\nend_of_record\n",
+        );
+        let base = ["--coverage", "lcov.info", "--format", "json"];
+        for extra in [&[][..], &["--duplicates"][..]] {
+            let args: Vec<&str> = base.iter().copied().chain(extra.iter().copied()).collect();
+            let out = invoke(cwd, &args);
+            check(&out, 0);
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            let deep: Vec<_> = stderr.lines().filter(|l| l.contains("deep.ts")).collect();
+            let v = validated_report(&out.stdout);
+            let mut names: Vec<_> = v["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["function"].as_str().unwrap().to_owned())
+                .collect();
+            names.sort();
+            let groups = v["duplicate_groups"].as_array().map_or(0, Vec::len);
+            if skipped {
+                assert_eq!(
+                    deep,
+                    ["warning: deep.ts: nested deeper than 1,000 levels"],
+                    "{depth} {args:?}"
+                );
+                assert_eq!(names, ["ok", "second"], "{depth} {args:?}");
+                assert_eq!(v["diagnostics"]["analyzed_files"], 1, "{depth}");
+                assert_eq!(groups, 0, "{depth} {args:?}");
+            } else {
+                assert!(deep.is_empty(), "{depth} {args:?}: {stderr}");
+                assert_eq!(names, ["f", "first", "ok", "second"], "{depth} {args:?}");
+                assert_eq!(v["diagnostics"]["analyzed_files"], 2, "{depth}");
+                assert_eq!(groups, usize::from(!extra.is_empty()), "{depth} {args:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn deep_wrapper_runs_are_scored_and_scanned_without_overflowing() {
+    for run in common::deep_wrapper_runs(200_000) {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = d.path();
+        let label = &run[..run.len().min(40)];
+        source(
+            cwd,
+            "wrapped.ts",
+            &format!("function f(x) {{ return x{run} }}\n"),
+        );
+        source(cwd, "lcov.info", "SF:wrapped.ts\nDA:1,1\nend_of_record\n");
+        let base = ["--coverage", "lcov.info", "--format", "json"];
+        for extra in [&[][..], &["--duplicates"][..]] {
+            let args: Vec<&str> = base.iter().copied().chain(extra.iter().copied()).collect();
+            let out = invoke(cwd, &args);
+            check(&out, 0);
+            assert_eq!(out.stderr.as_slice(), b"", "{label} {args:?}");
+            let v = validated_report(&out.stdout);
+            assert_eq!(
+                v["entries"].as_array().unwrap().len(),
+                1,
+                "{label} {args:?}"
+            );
+            assert_eq!(v["entries"][0]["function"], "f", "{label}");
+            assert_eq!(v["entries"][0]["cyclomatic"], 1, "{label}");
+            assert_eq!(v["diagnostics"]["analyzed_files"], 1, "{label}");
+        }
+    }
+}
+
+#[test]
+fn deep_link_chains_are_scored_and_scanned_without_overflowing() {
+    for chain in common::deep_link_chains(200_000) {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = d.path();
+        let label = &chain[..chain.len().min(40)];
+        source(
+            cwd,
+            "links.ts",
+            &format!("function f(x) {{ return x{chain} }}\n"),
+        );
+        source(cwd, "lcov.info", "SF:links.ts\nDA:1,1\nend_of_record\n");
+        let base = ["--coverage", "lcov.info", "--format", "json"];
+        for extra in [&[][..], &["--duplicates"][..]] {
+            let args: Vec<&str> = base.iter().copied().chain(extra.iter().copied()).collect();
+            let out = invoke(cwd, &args);
+            check(&out, 0);
+            assert_eq!(out.stderr.as_slice(), b"", "{label} {args:?}");
+            let v = validated_report(&out.stdout);
+            assert_eq!(
+                v["entries"].as_array().unwrap().len(),
+                1,
+                "{label} {args:?}"
+            );
+            assert_eq!(v["entries"][0]["function"], "f", "{label}");
+            assert_eq!(v["entries"][0]["cyclomatic"], 1, "{label}");
+            assert_eq!(v["diagnostics"]["analyzed_files"], 1, "{label}");
+        }
+    }
+}
+
 fn source(
     cwd: &Path,
     name: &str,

@@ -339,7 +339,7 @@ fn s49_meaningful_jsx_text_contributes_one_slot() {
 }
 
 #[test]
-fn long_logical_and_type_chains_keep_the_scoring_analyzers_stack_bound() {
+fn long_logical_and_type_chains_are_printed_whole() {
     let source = format!(
         "function f(x: T{}) {{ return x{} }}",
         "[]".repeat(20_000),
@@ -351,7 +351,7 @@ fn long_logical_and_type_chains_keep_the_scoring_analyzers_stack_bound() {
 }
 
 #[test]
-fn long_binary_and_wrapped_chains_keep_the_duplicate_normalizer_stack_bound() {
+fn long_binary_and_wrapped_chains_are_normalized_whole() {
     // Wrappers are erased from the shape, so every chain normalizes to the
     // same node count.
     for operand in [" + x", " as number + x", " satisfies number + x"] {
@@ -359,6 +359,47 @@ fn long_binary_and_wrapped_chains_keep_the_duplicate_normalizer_stack_bound() {
         let rows = prints("chain.ts", &source);
         assert_eq!(rows.len(), 1, "{operand}");
         assert_eq!(rows[0].node_count, 40_007, "{operand}");
+    }
+}
+
+#[test]
+fn deep_wrapper_runs_are_normalized_whole() {
+    // Wrappers are erased from the shape, so every run normalizes like the
+    // bare call.
+    let bare = shape("wrapped.ts", "function f(x) { return g(() => 1) }");
+    for run in common::deep_wrapper_runs(100_000) {
+        let source = format!("function f(x) {{ return g(() => 1){run} }}");
+        assert_eq!(
+            shape("wrapped.ts", &source),
+            bare,
+            "{}",
+            &run[..run.len().min(40)]
+        );
+    }
+}
+
+#[test]
+fn deep_link_chains_are_normalized_whole() {
+    // Every 18 links of a chain add the same nodes, wrappers being erased,
+    // so two short chains fix the count of a deep one.
+    let count = |chains: [String; 6]| {
+        chains.map(|chain| {
+            let rows = prints(
+                "links.ts",
+                &format!("function f(x) {{ return g(() => 1){chain} }}"),
+            );
+            assert_eq!(rows.len(), 2, "{}", &chain[..chain.len().min(40)]);
+            rows[0].node_count
+        })
+    };
+    let (short, longer) = (
+        count(common::deep_link_chains(18)),
+        count(common::deep_link_chains(36)),
+    );
+    let depth = 100_008;
+    let deep = count(common::deep_link_chains(depth));
+    for ((short, longer), deep) in short.into_iter().zip(longer).zip(deep) {
+        assert_eq!(deep, short + (depth - 18) / 18 * (longer - short));
     }
 }
 

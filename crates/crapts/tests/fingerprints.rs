@@ -430,7 +430,7 @@ proptest! {
 }
 
 #[test]
-fn long_postfix_type_chains_fit_on_a_test_thread_stack() {
+fn long_postfix_type_chains_are_analyzed_whole() {
     let count = 100_000;
     let arrays = format!(
         "type T = string{};\nfunction f() {{ return 1 }}",
@@ -473,7 +473,7 @@ fn a_library_caller_can_build_a_row_from_a_known_digest() {
 }
 
 #[test]
-fn long_qualified_type_names_fit_on_a_test_thread_stack() {
+fn long_qualified_type_names_are_analyzed_whole() {
     let count = 100_000;
     let path = ".B".repeat(count);
     let expected = print("short.ts", "function f() { return 1 }", "f");
@@ -488,7 +488,7 @@ fn long_qualified_type_names_fit_on_a_test_thread_stack() {
 }
 
 #[test]
-fn long_import_qualifiers_and_jsdoc_postfix_types_fit_on_a_test_thread_stack() {
+fn long_import_qualifiers_and_jsdoc_postfix_types_are_analyzed_whole() {
     let count = 100_000;
     let expected = print("short.ts", "function f() { return 1 }", "f");
     for declaration in [

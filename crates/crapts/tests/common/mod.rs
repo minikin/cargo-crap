@@ -161,3 +161,52 @@ pub fn validated_report(bytes: &[u8]) -> Value {
 pub fn validated_delta(bytes: &[u8]) -> Value {
     validated(bytes, &DELTA, "/crapts/delta-v1.json")
 }
+
+/// Wrapper runs the parser builds in a loop, each with `depth` wrappers:
+/// postfix `!`, `as`, `satisfies`, instantiations, and last a mixed run of
+/// `depth / 3` `!`s, as many instantiations and casts for the rest. The
+/// mixed run puts its `!`s first, since a `!` after a cast's type parses as
+/// a postfix type operator. `analyze::test_support` builds the same runs,
+/// and `analyze::tests` checks the parsed shape of the mixed one.
+/// `analysis::the_deep_runs_and_chains_have_the_checked_shapes` pins every
+/// entry to the literals that `analyze::tests` pins the other copy to.
+pub fn deep_wrapper_runs(depth: usize) -> [String; 5] {
+    let third = depth / 3;
+    let casts: String = [" as number", " satisfies number"]
+        .into_iter()
+        .cycle()
+        .take(depth - 2 * third)
+        .collect();
+    [
+        "!".repeat(depth),
+        " as number".repeat(depth),
+        " satisfies number".repeat(depth),
+        "<<T>()=>T>".repeat(depth),
+        format!("{}{}{casts}", "!".repeat(third), "<<T>()=>T>".repeat(third)),
+    ]
+}
+
+/// Member, call, index, optional and tagged-template chains of `depth`
+/// links, which the parser builds in a loop, and last a mixed chain of
+/// `depth` links and `!`s. The mixed chain opens with `depth / 6` tagged
+/// templates, each followed by a `!`, since a template after `?.` does not
+/// parse, and cycles through `.p ! () [0] ! ?.p` for the rest, so about two
+/// in five of its nodes are `!`s. `analyze::test_support` builds the same
+/// chains, pinned with these by
+/// `analysis::the_deep_runs_and_chains_have_the_checked_shapes`.
+pub fn deep_link_chains(depth: usize) -> [String; 6] {
+    let pairs = depth / 6;
+    let links: String = [".p", "!", "()", "[0]", "!", "?.p"]
+        .into_iter()
+        .cycle()
+        .take(depth - 2 * pairs)
+        .collect();
+    [
+        ".p".repeat(depth),
+        "()".repeat(depth),
+        "[0]".repeat(depth),
+        "?.p".repeat(depth),
+        "`a`".repeat(depth),
+        format!("{}{links}", "`a`!".repeat(pairs)),
+    ]
+}
