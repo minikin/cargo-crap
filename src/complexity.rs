@@ -10,12 +10,14 @@ use crate::cache::complexity::{ComplexityCache, FileRecord};
 use crate::signals::{self, Signals, Spans};
 use anyhow::{Context, Result};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use proc_macro2::{TokenStream, TokenTree};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use syn::{
     BinOp, ImplItemFn, ItemFn, ItemImpl, ItemTrait, TraitItemFn,
+    ext::IdentExt,
     visit::{self, Visit},
 };
 
@@ -80,7 +82,6 @@ pub fn analyze_source(
     try_weight: f64,
 ) -> Result<Vec<FunctionComplexity>> {
     let syntax = syn::parse_file(source).with_context(|| format!("parsing {}", path.display()))?;
-
     let mut visitor = FunctionVisitor {
         file: path,
         out: Vec::new(),
@@ -100,14 +101,56 @@ pub(crate) fn has_attr(
     attrs.iter().any(|a| a.path().is_ident(name))
 }
 
-/// Returns `true` if `attrs` contains `#[cfg(test)]` exactly.
+/// Returns `true` if `attrs` holds a `#[cfg]` whose predicate requires `test`.
 ///
-/// More complex forms (`#[cfg(not(test))]`, `#[cfg(any(test, ...))]`) are not
-/// matched — we only skip the common, unambiguous case.
+/// That is `#[cfg(test)]`, or an `all(...)` with such a term, as in
+/// `#[cfg(all(test, feature = "integration"))]`: either compiles only under
+/// `cargo test`. `not(test)` and `any(test, ...)` can compile outside tests, so
+/// they are left alone.
 pub(crate) fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|a| {
-        a.path().is_ident("cfg") && a.parse_args::<syn::Ident>().is_ok_and(|id| id == "test")
+    attrs.iter().any(|a| match &a.meta {
+        syn::Meta::List(list) if is_named(&list.path, "cfg") => {
+            matches!(terms(list.tokens.clone()).as_slice(), [only] if requires_test(only))
+        },
+        _ => false,
     })
+}
+
+/// Each term is parsed on its own, so a term syn cannot read as a `Meta`,
+/// such as `true`, never hides a `test` beside it. Such a term is not `test`.
+fn requires_test(term: &TokenStream) -> bool {
+    match syn::parse2::<syn::Meta>(term.clone()) {
+        Ok(syn::Meta::Path(path)) => is_named(&path, "test"),
+        Ok(syn::Meta::List(list)) if is_named(&list.path, "all") => {
+            terms(list.tokens).iter().any(requires_test)
+        },
+        _ => false,
+    }
+}
+
+/// The comma-separated terms of a predicate list, without a trailing empty one.
+fn terms(tokens: TokenStream) -> Vec<TokenStream> {
+    let mut terms = Vec::new();
+    let mut current = TokenStream::new();
+    for tree in tokens {
+        if matches!(&tree, TokenTree::Punct(p) if p.as_char() == ',') {
+            terms.push(std::mem::take(&mut current));
+        } else {
+            current.extend([tree]);
+        }
+    }
+    if !current.is_empty() {
+        terms.push(current);
+    }
+    terms
+}
+
+/// `rustc` reads `r#test` as `test`.
+fn is_named(
+    path: &syn::Path,
+    name: &str,
+) -> bool {
+    path.get_ident().is_some_and(|id| id.unraw() == name)
 }
 
 /// Extract a simple type name from an `impl` self-type for use as a prefix.
@@ -200,12 +243,21 @@ impl<'ast> Visit<'ast> for FunctionVisitor<'_> {
         }
     }
 
+    fn visit_file(
+        &mut self,
+        node: &'ast syn::File,
+    ) {
+        if !is_cfg_test(&node.attrs) {
+            visit::visit_file(self, node);
+        }
+    }
+
     fn visit_item_mod(
         &mut self,
         node: &'ast syn::ItemMod,
     ) {
-        // Skip the entire #[cfg(test)] module — functions inside it will
-        // never appear in coverage reports and would all score pessimistically.
+        // Skip the entire module gated on `test`: functions inside it never
+        // appear in coverage reports and would all score pessimistically.
         if !is_cfg_test(&node.attrs) {
             visit::visit_item_mod(self, node);
         }
@@ -1103,6 +1155,137 @@ mod inner {
             names.contains(&"in_module"),
             "fn inside a plain mod must be included, got: {names:?}"
         );
+    }
+
+    #[test]
+    fn modules_gated_on_test_and_more_are_skipped() {
+        let f = write_temp(
+            r#"
+#[cfg(all(test, feature = "integration"))]
+mod integration {
+    pub fn gated() -> i32 { 1 }
+}
+#[cfg(all(feature = "a", all(unix, test)))]
+mod nested {
+    pub fn nested_gated() -> i32 { 1 }
+}
+#[cfg(any(test, feature = "a"))]
+mod either {
+    pub fn either_fn() -> i32 { 1 }
+}
+#[cfg(not(test))]
+mod production {
+    pub fn not_test_fn() -> i32 { 1 }
+}
+#[cfg(all(unix, feature = "a"))]
+mod plain_all {
+    pub fn plain_all_fn() -> i32 { 1 }
+}
+#[cfg(all(test, true))]
+mod with_bool {
+    pub fn bool_gated() -> i32 { 1 }
+}
+#[cfg(all(test, 1 + 1))]
+mod with_unparseable_term {
+    pub fn unparseable_gated() -> i32 { 1 }
+}
+#[cfg(test,)]
+mod trailing_comma {
+    pub fn trailing_gated() -> i32 { 1 }
+}
+#[cfg(all(test, unix),)]
+mod all_trailing_comma {
+    pub fn all_trailing_gated() -> i32 { 1 }
+}
+#[cfg(r#test)]
+mod raw_test {
+    pub fn raw_gated() -> i32 { 1 }
+}
+#[cfg(r#all(r#test, unix))]
+mod raw_all {
+    pub fn raw_all_gated() -> i32 { 1 }
+}
+#[r#cfg(test)]
+mod raw_cfg {
+    pub fn raw_cfg_gated() -> i32 { 1 }
+}
+#[cfg(all())]
+mod empty_all {
+    pub fn empty_all_fn() -> i32 { 1 }
+}
+#[cfg_attr(unix, cfg(test))]
+mod conditional {
+    pub fn cfg_attr_fn() -> i32 { 1 }
+}
+#[cfg(test, unix)]
+mod two_predicates {
+    pub fn two_predicates_fn() -> i32 { 1 }
+}
+#[cfg(all(not(test), unix))]
+mod all_not_test {
+    pub fn all_not_test_fn() -> i32 { 1 }
+}
+#[cfg(nottest)]
+mod other_name {
+    pub fn other_name_fn() -> i32 { 1 }
+}
+#[custom(test)]
+mod other_attribute {
+    pub fn other_attribute_fn() -> i32 { 1 }
+}
+"#,
+        );
+        let fns = analyze_file(f.path()).expect("analyze");
+        let names: Vec<_> = fns.iter().map(|fc| fc.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "either_fn",
+                "not_test_fn",
+                "plain_all_fn",
+                "empty_all_fn",
+                "cfg_attr_fn",
+                "two_predicates_fn",
+                "all_not_test_fn",
+                "other_name_fn",
+                "other_attribute_fn",
+            ]
+        );
+    }
+
+    #[test]
+    fn cfg_test_on_a_single_function_or_impl_is_still_scored() {
+        let f = write_temp(
+            r"
+#[cfg(test)]
+fn gated_fn() -> i32 { 1 }
+struct S;
+#[cfg(test)]
+impl S {
+    fn gated_method(&self) -> i32 { 1 }
+}
+",
+        );
+        let fns = analyze_file(f.path()).expect("analyze");
+        let names: Vec<_> = fns.iter().map(|fc| fc.name.as_str()).collect();
+        assert_eq!(names, ["gated_fn", "S::gated_method"]);
+    }
+
+    #[test]
+    fn a_file_gated_on_test_is_skipped() {
+        let gated = write_temp(
+            r#"#![cfg(all(test, feature = "integration"))]
+fn gated() -> i32 { 1 }
+"#,
+        );
+        assert!(
+            analyze_file(gated.path()).expect("analyze").is_empty(),
+            "a file gated on test has no rows"
+        );
+        let production = write_temp("#![cfg(not(test))]\nfn kept() -> i32 { 1 }\n");
+        let fns = analyze_file(production.path()).expect("analyze");
+        let names: Vec<_> = fns.iter().map(|fc| fc.name.as_str()).collect();
+        assert_eq!(names, ["kept"]);
     }
 
     #[test]

@@ -51,6 +51,16 @@ characters.
 - Escape pipes, backticks, and newlines in Markdown and PR-comment table cells,
   percent-encode reserved characters in `SourceLinks` commit refs, and avoid
   panicking on caller-built `DeltaEntry` rows with `delta: None`.
+- The complexity pass and duplicate detection now skip an inline module gated
+  by a `test` term inside `all(...)`, nested to any depth, as in
+  `#[cfg(all(test, feature = "integration"))]`, and a file whose inner
+  attribute requires `test` the same way, such as
+  `#![cfg(all(test, feature = "integration"))]`. The gate may use a trailing
+  comma or raw identifiers (`r#test`). Previously such code was scored as
+  production code, and its functions read as uncovered when coverage ran
+  without the extra condition enabled. `#[cfg(test)]` on a single function or
+  `impl` is still scored, and so is the file behind an out-of-line
+  `#[cfg(test)] mod name;` declaration.
 
 
 ## [0.10.0] - 2026-11-25
