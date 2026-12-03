@@ -224,7 +224,7 @@ still exceeds the limit, the command exits 2.
 ## Tests
 
 - Unit tests live in each module (`#[cfg(test)]` blocks in `src/*.rs` and `core/*.rs`).
-- `crates/cargo-crap-core/tests/acceptance.rs` calls the core as an external crate. Root tests cannot reach the core's `#[cfg(test)]` helpers. The core's property seeds live under `crates/cargo-crap-core/proptest-regressions/`, and `tests/workspace.rs` lists every seed file of all three packages.
+- `crates/cargo-crap-core/tests/acceptance.rs` calls the core as an external crate. Root tests cannot reach the core's `#[cfg(test)]` helpers. The core's property seeds live under `crates/cargo-crap-core/proptest-regressions/`, and `tests/workspace.rs` lists every seed file of all three packages. An integration test's seeds sit where proptest writes them, beside it as `tests/<name>.proptest-regressions` or, for a directory target `tests/<name>/main.rs`, under `tests/proptest-regressions/`, and are listed too.
 - CLI integration tests live in `tests/cli.rs` and exercise the binary end-to-end via `assert_cmd`.
 - The integration test in `tests/integration.rs` exercises the full pipeline against `tests/fixtures/sample_project/` and is the end-to-end check for path matching across the complexity/coverage boundary. `tests/cli.rs::ambiguous_lcov_suffixes_bind_deterministically` pins the longest-suffix rule.
 - The fixture includes a deliberate relative-path LCOV file to exercise suffix matching.
