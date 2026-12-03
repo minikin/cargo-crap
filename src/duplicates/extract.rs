@@ -103,12 +103,21 @@ impl<'ast> Visit<'ast> for Collector {
         visit::visit_trait_item_fn(self, node);
     }
 
+    fn visit_file(
+        &mut self,
+        node: &'ast File,
+    ) {
+        if !is_cfg_test(&node.attrs) {
+            visit::visit_file(self, node);
+        }
+    }
+
     fn visit_item_mod(
         &mut self,
         node: &'ast ItemMod,
     ) {
-        // Not recursed into at all: everything inside a `#[cfg(test)]` module
-        // is test code, whatever it is named.
+        // Not recursed into at all: everything inside a module gated on
+        // `test` is test code, whatever it is named.
         if !is_cfg_test(&node.attrs) {
             visit::visit_item_mod(self, node);
         }
@@ -289,6 +298,33 @@ mod tests {
             2,
             "exactly the production functions: {found:?}"
         );
+    }
+
+    #[test]
+    fn modules_gated_on_test_and_more_are_not_compared() {
+        let f = fns(r#"
+            fn real(xs: &[i32]) -> i32 { let mut n = 0; for x in xs { n += x; } n }
+            #[cfg(all(test, feature = "integration"))]
+            mod integration {
+                fn helper(v: &[i32]) -> i32 { let mut n = 0; for x in v { n += x; } n }
+            }
+        "#);
+        let found: Vec<_> = f.iter().map(|p| p.location.name.as_str()).collect();
+        assert_eq!(found, ["real"]);
+    }
+
+    #[test]
+    fn a_file_gated_on_test_is_not_extracted() {
+        let gated = names(
+            "#![cfg(all(test, feature = \"integration\"))]
+            fn helper(v: &[i32]) -> i32 { let mut n = 0; for x in v { n += x; } n }",
+        );
+        assert_eq!(gated, Vec::<String>::new());
+        let production = names(
+            "#![cfg(not(test))]
+            fn kept(v: &[i32]) -> i32 { let mut n = 0; for x in v { n += x; } n }",
+        );
+        assert_eq!(production, ["kept"]);
     }
 
     #[test]
