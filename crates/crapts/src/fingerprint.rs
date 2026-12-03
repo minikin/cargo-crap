@@ -5,7 +5,7 @@ use oxc_ast::ast::{
     LogicalExpression, Program, StringLiteral, TSImportTypeQualifier, TSQualifiedName, TSType,
     TemplateElement,
 };
-use oxc_ast_visit::{Visit, walk};
+use oxc_ast_visit::Visit;
 use oxc_parser::{Kind, Token};
 use oxc_span::Span;
 use oxc_str::JSStr;
@@ -228,30 +228,18 @@ struct Literals {
 }
 
 impl<'a> Visit<'a> for Literals {
-    /// Oxc parses `T[][]`, `T['k']['k']`, `T!!`, `A.B.B` and `import("m").A.B` in
-    /// a loop but nests one node per suffix, so a recursive walk can exhaust the
-    /// stack on valid input.
+    /// `A.B.B` and `import("m").A.B` also nest one node per suffix. Their
+    /// visits below hold identifiers only and stop there.
     fn visit_ts_type(
         &mut self,
-        mut ty: &TSType<'a>,
+        ty: &TSType<'a>,
     ) {
         #[cfg(test)]
         {
             self.depth += 1;
             self.deepest = self.deepest.max(self.depth);
         }
-        loop {
-            match ty {
-                TSType::TSArrayType(array) => ty = &array.element_type,
-                TSType::JSDocNonNullableType(inner) => ty = &inner.type_annotation,
-                TSType::JSDocNullableType(inner) => ty = &inner.type_annotation,
-                TSType::TSIndexedAccessType(access) => {
-                    self.visit_ts_type(&access.index_type);
-                    ty = &access.object_type;
-                },
-                _ => break walk::walk_ts_type(self, ty),
-            }
-        }
+        crate::analyze::walk_type_suffixes(self, ty);
         #[cfg(test)]
         {
             self.depth -= 1;

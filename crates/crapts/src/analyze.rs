@@ -150,7 +150,10 @@ impl fmt::Display for InputError {
 impl std::error::Error for InputError {}
 
 /// # Errors
-/// Invalid UTF-8 and unknown extensions fail in either mode. Strict mode also rejects any parse diagnostic.
+/// Invalid UTF-8 and unknown extensions fail in either mode. Strict mode also
+/// rejects any parse diagnostic, nesting deeper than 1,000 levels and an
+/// analysis thread that cannot start. Ordinary mode reports each of these as
+/// a warning on the file instead.
 pub fn analyze(
     path: &Path,
     bytes: &[u8],
@@ -202,10 +205,53 @@ pub(crate) fn analyze_file(
     mode: Mode,
     with_prints: bool,
 ) -> Result<Analysis, InputError> {
-    crate::nesting::on_stack(crate::nesting::stack_size(bytes.len()), || {
-        analyze_here(path, bytes, mode, with_prints)
-    })
-    .map_err(|e| located(path, mode, format!("cannot start the analysis thread: {e}")))?
+    analyze_on(
+        crate::nesting::stacks(bytes.len()),
+        path,
+        bytes,
+        mode,
+        with_prints,
+    )
+}
+
+/// Runs the analysis on the first of `stacks` that a thread can start with.
+fn analyze_on(
+    stacks: [usize; 2],
+    path: &Path,
+    bytes: &[u8],
+    mode: Mode,
+    with_prints: bool,
+) -> Result<Analysis, InputError> {
+    let work = || analyze_here(path, bytes, mode, with_prints);
+    let [first, retry] = stacks;
+    match crate::nesting::on_stack(first, work).or_else(|_| crate::nesting::on_stack(retry, work)) {
+        Ok(analysis) => analysis,
+        Err(e) => unstarted(path, mode, &e),
+    }
+}
+
+/// One file whose thread cannot start ends only that file's analysis, unless
+/// a comparison needs it.
+fn unstarted(
+    path: &Path,
+    mode: Mode,
+    error: &std::io::Error,
+) -> Result<Analysis, InputError> {
+    let problem = located(
+        path,
+        mode,
+        format!("cannot start the analysis thread: {error}"),
+    );
+    if mode != Mode::Ordinary {
+        return Err(problem);
+    }
+    let file = FileAnalysis {
+        status: FileStatus::SkippedFatal,
+        rows: Vec::new(),
+        warnings: vec![problem.to_string()],
+        git_lines: GitLines::LF_ONLY,
+    };
+    Ok((file, Vec::new()))
 }
 
 fn located(
@@ -245,17 +291,10 @@ fn analyze_here(
         warnings: Vec::new(),
         git_lines: lines.git_lines().clone(),
     };
-    for (message, fatal) in problems(&parsed) {
-        let problem = error(message);
-        if strict {
-            return Err(problem);
-        }
-        file.warnings.push(problem.to_string());
-        if fatal {
-            file.status = FileStatus::SkippedFatal;
-            return Ok((file, Vec::new()));
-        }
-        file.status = FileStatus::Recovered;
+    if let Some(problem) = problem(&parsed)
+        && problem.record(&mut file, strict, error)?
+    {
+        return Ok((file, Vec::new()));
     }
     let mut collector = Collector::new(path, source, &parsed.tokens, lines);
     collector.visit_program(&parsed.program);
@@ -295,32 +334,73 @@ fn analyze_here(
     Ok((file, prints))
 }
 
-/// What rules the parse out, in order, each with whether it ends the
-/// analysis: a parse diagnostic, then nesting past the limit.
-fn problems(parsed: &oxc_parser::ParserReturn<'_>) -> Vec<(String, bool)> {
-    let mut found = Vec::new();
-    if let Some(diagnostic) = parsed.diagnostics.first() {
-        // Oxc exposes a fatal flag without tagging the responsible diagnostic.
-        // A module error can follow it and a recoverable parser error can precede it.
-        let message = if parsed.fatal_error {
-            parsed
-                .diagnostics
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(" | ")
-        } else {
-            diagnostic.to_string()
+/// What keeps a parse from a clean analysis.
+enum Problem {
+    /// The parse recovered, so the analysis goes on.
+    Recovered(String),
+    /// The analysis of the file ends here.
+    Fatal(String),
+}
+
+impl Problem {
+    /// Records the problem on `file`, or fails a strict analysis with it, and
+    /// says whether the analysis of the file ends here.
+    fn record(
+        self,
+        file: &mut FileAnalysis,
+        strict: bool,
+        error: impl Fn(String) -> InputError,
+    ) -> Result<bool, InputError> {
+        let (message, fatal) = match self {
+            Self::Recovered(message) => (message, false),
+            Self::Fatal(message) => (message, true),
         };
-        found.push((format!("parse error: {message}"), parsed.fatal_error));
-        if parsed.fatal_error {
-            return found;
+        let problem = error(message);
+        if strict {
+            return Err(problem);
         }
+        file.warnings.push(problem.to_string());
+        file.status = if fatal {
+            FileStatus::SkippedFatal
+        } else {
+            FileStatus::Recovered
+        };
+        Ok(fatal)
     }
-    if crate::nesting::too_deep(&parsed.program) {
-        found.push((crate::nesting::TOO_DEEP.to_owned(), true));
+}
+
+/// A parse diagnostic, nesting past the limit, or both in one message with
+/// the diagnostic first.
+fn problem(parsed: &oxc_parser::ParserReturn<'_>) -> Option<Problem> {
+    let parse = parse_error(parsed);
+    if parsed.fatal_error {
+        return parse.map(Problem::Fatal);
     }
-    found
+    if !crate::nesting::too_deep(&parsed.program) {
+        return parse.map(Problem::Recovered);
+    }
+    let too_deep = crate::nesting::TOO_DEEP;
+    Some(Problem::Fatal(parse.map_or_else(
+        || too_deep.to_owned(),
+        |parse| format!("{parse}, and {too_deep}"),
+    )))
+}
+
+fn parse_error(parsed: &oxc_parser::ParserReturn<'_>) -> Option<String> {
+    let diagnostic = parsed.diagnostics.first()?;
+    // Oxc exposes a fatal flag without tagging the responsible diagnostic.
+    // A module error can follow it and a recoverable parser error can precede it.
+    let message = if parsed.fatal_error {
+        parsed
+            .diagnostics
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" | ")
+    } else {
+        diagnostic.to_string()
+    };
+    Some(format!("parse error: {message}"))
 }
 
 pub(crate) fn grammar_for(path: &Path) -> Result<SourceType, oxc_span::UnknownExtension> {
@@ -906,6 +986,28 @@ pub(crate) fn chain_link<'a, 'b, V: Visit<'a>>(
 /// `chain_link` splits.
 pub(crate) fn link_head<'a, 'b>(expr: &'b Expression<'a>) -> Option<&'b Expression<'a>> {
     link_kinds!((wrapper_parts) inner expr)
+}
+
+/// Oxc parses `T[][]`, `T['k']['k']`, `T!!` and `T?` in a loop but nests one
+/// node per suffix, so a recursive walk can exhaust the stack on valid input.
+/// This walks the suffixes in a loop, without entering their nodes, then the
+/// type they apply to.
+pub(crate) fn walk_type_suffixes<'a, V: Visit<'a>>(
+    visitor: &mut V,
+    mut ty: &TSType<'a>,
+) {
+    loop {
+        match ty {
+            TSType::TSArrayType(array) => ty = &array.element_type,
+            TSType::JSDocNonNullableType(inner) => ty = &inner.type_annotation,
+            TSType::JSDocNullableType(inner) => ty = &inner.type_annotation,
+            TSType::TSIndexedAccessType(access) => {
+                visitor.visit_ts_type(&access.index_type);
+                ty = &access.object_type;
+            },
+            _ => break walk::walk_ts_type(visitor, ty),
+        }
+    }
 }
 
 /// The wrapper or link `expr` is, split for the work stack.
@@ -2270,5 +2372,57 @@ mod tests {
                 source
             );
         }
+    }
+
+    /// More than any machine can reserve, so its thread cannot start.
+    const UNRESERVABLE: usize = usize::MAX >> 2;
+
+    fn on_stacks(
+        stacks: [usize; 2],
+        mode: Mode,
+    ) -> Result<FileAnalysis, InputError> {
+        analyze_on(
+            stacks,
+            Path::new("good.ts"),
+            b"const ok = () => 1",
+            mode,
+            false,
+        )
+        .map(|(file, _)| file)
+    }
+
+    #[test]
+    fn a_thread_that_cannot_start_is_retried_on_the_smallest_stack() {
+        let file = on_stacks([UNRESERVABLE, crate::nesting::MIN_STACK], Mode::Ordinary).unwrap();
+        assert_eq!(file.status, FileStatus::Clean);
+        assert!(file.warnings.is_empty(), "{:?}", file.warnings);
+        let names: Vec<_> = file.rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, ["ok"]);
+    }
+
+    #[test]
+    fn a_thread_that_never_starts_skips_the_file_with_one_warning() {
+        let file = on_stacks([UNRESERVABLE; 2], Mode::Ordinary).unwrap();
+        assert_eq!(file.status, FileStatus::SkippedFatal);
+        assert!(file.rows.is_empty());
+        let [warning] = file.warnings.as_slice() else {
+            panic!("{:?}", file.warnings)
+        };
+        assert!(
+            warning.starts_with("good.ts: cannot start the analysis thread: "),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn a_comparison_needs_the_thread_to_start() {
+        let error = on_stacks([UNRESERVABLE; 2], Mode::Strict(Side::Base)).unwrap_err();
+        assert_eq!(error.side(), Some(Side::Base));
+        assert_eq!(error.path(), Path::new("good.ts"));
+        let message = error.to_string();
+        assert!(
+            message.starts_with("base good.ts: cannot start the analysis thread: "),
+            "{message}"
+        );
     }
 }

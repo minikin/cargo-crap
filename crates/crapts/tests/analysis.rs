@@ -499,10 +499,9 @@ fn a_parse_error_comes_before_the_nesting_limit() {
     assert!(file.rows.is_empty());
     assert_eq!(
         file.warnings,
-        [
-            "deep.ts: parse error: Missing initializer in const declaration".to_owned(),
-            format!("deep.ts: {NESTING_WARNING}"),
-        ]
+        [format!(
+            "deep.ts: parse error: Missing initializer in const declaration, and {NESTING_WARNING}"
+        )]
     );
     let fatal = format!("export const f = (x) => {}x", "(".repeat(1_001));
     let file = analyze(Path::new("deep.ts"), fatal.as_bytes(), Mode::Ordinary).unwrap();
@@ -521,6 +520,21 @@ fn a_parse_error_comes_before_the_nesting_limit() {
         .to_string();
         assert!(error.starts_with("head deep.ts: parse error: "), "{error}");
     }
+}
+
+#[test]
+fn a_type_nested_past_the_limit_is_analyzed() {
+    // Given a type encloses no expression, its nesting is no level.
+    let source = format!(
+        "type T = {}number{};\nexport const f = () => 1",
+        "A<".repeat(10_000),
+        ">".repeat(10_000)
+    );
+    let file = analyze(Path::new("types.ts"), source.as_bytes(), Mode::Ordinary).unwrap();
+    assert_eq!(file.status, FileStatus::Clean);
+    assert!(file.warnings.is_empty(), "{:?}", file.warnings);
+    let names: Vec<_> = file.rows.iter().map(|row| row.name.as_str()).collect();
+    assert_eq!(names, ["f"]);
 }
 
 #[test]
