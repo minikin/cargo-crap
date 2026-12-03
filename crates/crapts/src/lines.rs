@@ -14,18 +14,62 @@ pub struct SourceSpan {
     pub end: Position,
 }
 
+/// Git numbers the lines of a diff by LF alone, while ECMA-262 also breaks on
+/// a lone CR, U+2028 and U+2029. Every LF is an ECMA-262 break too, so
+/// ECMA-262 lines refine Git's and each one lies in exactly one Git line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitLines {
+    /// The ECMA-262 lines ended by a break Git does not count, ascending.
+    extra: Vec<u32>,
+}
+
+impl GitLines {
+    /// The identity translation, for a source whose only breaks are LFs.
+    pub const LF_ONLY: Self = Self { extra: Vec::new() };
+
+    /// The translation [`FileAnalysis`](crate::FileAnalysis) records for this
+    /// same source, for a caller that holds the source but not the analysis.
+    #[must_use]
+    pub fn new(source: &str) -> Self {
+        LineIndex::new(source).git
+    }
+
+    /// Git numbers lines by LF alone, so a line ended by any other terminator
+    /// stays inside the Git line that the next LF ends.
+    fn ended_by(
+        &mut self,
+        terminator: char,
+        line: u32,
+    ) {
+        if terminator != '\n' {
+            self.extra.push(line);
+        }
+    }
+
+    /// The Git line number of an ECMA-262 line number.
+    #[must_use]
+    pub fn line(
+        &self,
+        line: u32,
+    ) -> u32 {
+        line - self.extra.partition_point(|&ended| ended < line) as u32
+    }
+}
+
 pub(crate) struct LineIndex {
     line_starts: Vec<u32>,
     // Each non-ASCII character changes the cumulative difference between Oxc
     // bytes and UTF-16 units. Indexing those changes avoids rescanning a
     // minified line for every row on it.
     width_changes: Vec<(u32, u32)>,
+    git: GitLines,
 }
 
 impl LineIndex {
     pub(crate) fn new(source: &str) -> Self {
         let mut line_starts = vec![0];
         let mut width_changes = vec![(0, 0)];
+        let mut git = GitLines::LF_ONLY;
         let mut excess = 0;
         for (byte, ch) in source.char_indices() {
             let after = byte + ch.len_utf8();
@@ -39,13 +83,19 @@ impl LineIndex {
                 _ => false,
             };
             if line_break {
+                git.ended_by(ch, line_starts.len() as u32);
                 line_starts.push(after as u32);
             }
         }
         Self {
             line_starts,
             width_changes,
+            git,
         }
+    }
+
+    pub(crate) fn git_lines(&self) -> &GitLines {
+        &self.git
     }
 
     fn utf16_offset(
@@ -117,6 +167,37 @@ mod tests {
             }
             prop_assert_eq!(index.position(source.len() as u32), expected);
         }
+    }
+
+    proptest! {
+        #[test]
+        fn a_git_line_counts_the_line_feeds_before_the_byte(chars in prop::collection::vec(
+            prop_oneof![any::<char>(), prop::sample::select(vec!['\r', '\n', '\u{2028}', '\u{2029}', 'x'])],
+            0..64,
+        )) {
+            let source: String = chars.into_iter().collect();
+            let index = LineIndex::new(&source);
+            let git = index.git_lines();
+            let offsets = source.char_indices().map(|(byte, _)| byte).chain([source.len()]);
+            for byte in offsets {
+                let feeds = source[..byte].matches('\n').count();
+                prop_assert_eq!(
+                    git.line(index.position(byte as u32).line),
+                    feeds as u32 + 1,
+                    "byte {}", byte
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn git_lines_merge_the_terminators_git_does_not_split_on() {
+        let source = "a\u{2028}b\r\nc\rd\ne\u{2029}f";
+        let git = GitLines::new(source);
+        assert_eq!(&git, LineIndex::new(source).git_lines());
+        let lines: Vec<u32> = (1..=6).map(|line| git.line(line)).collect();
+        assert_eq!(lines, [1, 1, 2, 2, 3, 3]);
+        assert_eq!(GitLines::LF_ONLY.line(4), 4);
     }
 
     #[test]

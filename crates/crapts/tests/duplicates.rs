@@ -351,6 +351,27 @@ fn long_logical_and_type_chains_keep_the_scoring_analyzers_stack_bound() {
 }
 
 #[test]
+fn long_binary_and_wrapped_chains_keep_the_duplicate_normalizer_stack_bound() {
+    // Wrappers are erased from the shape, so every chain normalizes to the
+    // same node count.
+    for operand in [" + x", " as number + x", " satisfies number + x"] {
+        let source = format!("function f(x) {{ return x{} }}", operand.repeat(20_000));
+        let rows = prints("chain.ts", &source);
+        assert_eq!(rows.len(), 1, "{operand}");
+        assert_eq!(rows[0].node_count, 40_007, "{operand}");
+    }
+}
+
+#[test]
+fn binary_chains_keep_their_operator_nesting_and_operand_order() {
+    assert_ne!(body("return a + b"), body("return a - b"));
+    assert_ne!(body("return a + f()"), body("return f() + a"));
+    assert_ne!(body("return a + b + c"), body("return a + (b + c)"));
+    assert_eq!(body("return a + b + c"), body("return (a + b) + c"));
+    assert_eq!(body("return a + (b as number)"), body("return a + b"));
+}
+
+#[test]
 fn synthetic_row_sharing_an_arrows_span_keeps_the_arrow_opaque() {
     let a = prints("a.ts", "class A { f = () => 1 }");
     let b = prints("a.ts", "class A { f = () => g() }");

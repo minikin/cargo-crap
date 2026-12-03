@@ -2,7 +2,7 @@ mod support;
 
 use std::path::Path;
 
-use crapts::{FileStatus, Mode, Side, analyze};
+use crapts::{FileStatus, GitLines, Mode, Side, analyze};
 
 fn complexity(
     source: &str,
@@ -82,6 +82,70 @@ fn a_long_logical_chain_fits_on_a_test_thread_stack() {
     }
     source.push_str(" }");
     assert_eq!(complexity(&source, "f"), count);
+}
+
+#[test]
+fn long_binary_and_wrapped_chains_fit_on_a_test_thread_stack() {
+    // The callback sits at the innermost operand, so its row only appears
+    // when the whole chain was descended. Each wrapper that can sit between
+    // two binary nodes without parentheses gets its own chain, since one
+    // unhandled arm overflows on its kind alone.
+    for operand in [" + x", " as number + x", " satisfies number + x"] {
+        let mut source = String::from("function f(x) { return g(() => 1)");
+        for _ in 1..200_000 {
+            source.push_str(operand);
+        }
+        source.push_str(" }");
+        let file = analyze(Path::new("chain.ts"), source.as_bytes(), Mode::Ordinary).unwrap();
+        assert_eq!(file.status, FileStatus::Clean, "{operand}");
+        let rows: Vec<_> = file
+            .rows
+            .iter()
+            .map(|row| (row.name.as_str(), row.cyclomatic))
+            .collect();
+        assert_eq!(rows, [("f", 1), ("f::g()", 1)], "{operand}");
+    }
+}
+
+#[test]
+fn a_deeply_wrapped_chain_operand_fits_on_a_test_thread_stack() {
+    // A postfix `!` nests on one operand instead of linking two binary
+    // nodes, and the parser handles it in a loop. The same nesting outside a
+    // chain still recurses, which is a limit of its own.
+    let source = format!("function f(x) {{ return a + x{} }}", "!".repeat(200_000));
+    let file = analyze(Path::new("bangs.ts"), source.as_bytes(), Mode::Ordinary).unwrap();
+    assert_eq!(file.status, FileStatus::Clean);
+    let rows: Vec<_> = file
+        .rows
+        .iter()
+        .map(|row| (row.name.as_str(), row.cyclomatic))
+        .collect();
+    assert_eq!(rows, [("f", 1)]);
+}
+
+/// That no rule keys on a chain node is pinned by
+/// `analyze::tests::no_scoring_rule_keys_on_a_binary_expression`; this checks
+/// that the walk itself neither double-counts nor drops an operand.
+#[test]
+fn a_binary_chain_scores_like_its_bare_operand() {
+    let measure = |body: &str| {
+        let source = format!("function f(x) {{ return {body} }}");
+        analyze(Path::new("chain.ts"), source.as_bytes(), Mode::Ordinary)
+            .unwrap()
+            .rows
+            .remove(0)
+    };
+    let plain = measure("x");
+    for body in [
+        "x + x",
+        "x + x + x + x",
+        "x as number + x as number + x",
+        "x satisfies number + x satisfies number + x",
+    ] {
+        let chained = measure(body);
+        assert_eq!(chained.cyclomatic, plain.cyclomatic, "{body}");
+        assert_eq!(chained.measured.signals, plain.measured.signals, "{body}");
+    }
 }
 
 #[test]
@@ -1023,5 +1087,44 @@ proptest::proptest! {
         source.push('}');
         let result = analyze(Path::new("list.ts"), source.as_bytes(), Mode::Strict(Side::Head)).unwrap();
         proptest::prop_assert_eq!(&result.rows[0].statement_lines, &expected);
+    }
+}
+
+#[test]
+fn every_status_records_the_git_lines_of_its_source() {
+    for (source, status) in [
+        (
+            "const x = 1\rfunction ok() { return x }\n",
+            FileStatus::Clean,
+        ),
+        ("const x = 1\rconst y; 1 # 2\n", FileStatus::Recovered),
+        (
+            "const x = 1\rfunction partial() {",
+            FileStatus::SkippedFatal,
+        ),
+    ] {
+        let file = analyze(Path::new("status.js"), source.as_bytes(), Mode::Ordinary).unwrap();
+        assert_eq!(file.status, status, "{source:?}");
+        assert_eq!(file.git_lines, GitLines::new(source), "{source:?}");
+        assert_eq!(file.git_lines.line(2), 1, "{source:?}");
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(support::proptest_config())]
+
+    #[test]
+    fn the_recorded_git_lines_are_the_sources_whatever_the_status(
+        pieces in proptest::collection::vec(
+            proptest::sample::select(vec![
+                "function f() {", "}", "return 1", "const x = 1", "let s = 'abc",
+                "1 # 2", "@", "\n", "\r\n", "\r", "\u{2028}", "\u{2029}",
+            ]),
+            0..24,
+        ),
+    ) {
+        let source = pieces.concat();
+        let file = analyze(Path::new("any.js"), source.as_bytes(), Mode::Ordinary).unwrap();
+        proptest::prop_assert_eq!(&file.git_lines, &GitLines::new(&source), "{:?}", source);
     }
 }
