@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::fmt;
 
 use oxc_ast::ast::{
-    BinaryExpression, LogicalExpression, Program, StringLiteral, TSImportTypeQualifier,
-    TSQualifiedName, TSType, TemplateElement,
+    LogicalExpression, Program, StringLiteral, TSImportTypeQualifier, TSQualifiedName, TSType,
+    TemplateElement,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::{Kind, Token};
@@ -272,12 +272,7 @@ impl<'a> Visit<'a> for Literals {
     ) {
     }
 
-    fn visit_binary_expression(
-        &mut self,
-        root: &BinaryExpression<'a>,
-    ) {
-        crate::analyze::visit_binary_chain(self, root);
-    }
+    crate::analyze::walk_wrapper_runs!('a);
 
     fn visit_logical_expression(
         &mut self,
@@ -324,6 +319,24 @@ mod tests {
             panic!("{source} produced {:?}", file.rows)
         };
         row.fingerprint
+    }
+
+    #[test]
+    fn literals_under_deep_wrapper_runs_are_decoded_without_recursion() {
+        for run in crate::analyze::deep_wrapper_runs(100_000) {
+            let source = format!("const v = \"\\u0061\"{run};");
+            let allocator = oxc_allocator::Allocator::default();
+            let parsed =
+                oxc_parser::Parser::new(&allocator, &source, oxc_span::SourceType::ts()).parse();
+            let label = &run[..run.len().min(40)];
+            assert!(parsed.diagnostics.is_empty(), "{label}");
+            let values = literal_values(&parsed.program);
+            assert_eq!(
+                values.get(&10).map(String::as_str),
+                Some("\"a\""),
+                "{label}"
+            );
+        }
     }
 
     /// The parser itself recurses on a prefix `?`, so only a depth count, not

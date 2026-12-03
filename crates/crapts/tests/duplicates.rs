@@ -363,6 +363,22 @@ fn long_binary_and_wrapped_chains_keep_the_duplicate_normalizer_stack_bound() {
 }
 
 #[test]
+fn deep_wrapper_runs_keep_every_scoring_and_duplicate_visitor_stack_bound() {
+    // Wrappers are erased from the shape, so every run normalizes like the
+    // bare call.
+    let bare = shape("wrapped.ts", "function f(x) { return g(() => 1) }");
+    for run in common::deep_wrapper_runs(100_000) {
+        let source = format!("function f(x) {{ return g(() => 1){run} }}");
+        assert_eq!(
+            shape("wrapped.ts", &source),
+            bare,
+            "{}",
+            &run[..run.len().min(40)]
+        );
+    }
+}
+
+#[test]
 fn binary_chains_keep_their_operator_nesting_and_operand_order() {
     assert_ne!(body("return a + b"), body("return a - b"));
     assert_ne!(body("return a + f()"), body("return f() + a"));

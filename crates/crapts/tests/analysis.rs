@@ -1,3 +1,4 @@
+mod common;
 mod support;
 
 use std::path::Path;
@@ -110,8 +111,7 @@ fn long_binary_and_wrapped_chains_fit_on_a_test_thread_stack() {
 #[test]
 fn a_deeply_wrapped_chain_operand_fits_on_a_test_thread_stack() {
     // A postfix `!` nests on one operand instead of linking two binary
-    // nodes, and the parser handles it in a loop. The same nesting outside a
-    // chain still recurses, which is a limit of its own.
+    // nodes, and the parser handles it in a loop.
     let source = format!("function f(x) {{ return a + x{} }}", "!".repeat(200_000));
     let file = analyze(Path::new("bangs.ts"), source.as_bytes(), Mode::Ordinary).unwrap();
     assert_eq!(file.status, FileStatus::Clean);
@@ -121,6 +121,59 @@ fn a_deeply_wrapped_chain_operand_fits_on_a_test_thread_stack() {
         .map(|row| (row.name.as_str(), row.cyclomatic))
         .collect();
     assert_eq!(rows, [("f", 1)]);
+}
+
+#[test]
+fn deep_wrapper_runs_outside_a_chain_fit_on_a_test_thread_stack() {
+    // A `<T>` prefix, a unary operator and nested parentheses overflow or
+    // stop the parser first.
+    for run in common::deep_wrapper_runs(200_000) {
+        let label = &run[..run.len().min(40)];
+        let source = format!("function f(x) {{ return g(() => 1){run} }}");
+        let file = analyze(Path::new("wrapped.ts"), source.as_bytes(), Mode::Ordinary).unwrap();
+        assert_eq!(file.status, FileStatus::Clean, "{label}");
+        let rows: Vec<_> = file
+            .rows
+            .iter()
+            .map(|row| (row.name.as_str(), row.cyclomatic))
+            .collect();
+        assert_eq!(rows, [("f", 1), ("f::g()", 1)], "{label}");
+    }
+}
+
+#[test]
+fn a_mixed_wrapper_run_has_the_checked_shape() {
+    assert_eq!(
+        common::deep_wrapper_runs(7)[common::MIXED_RUN],
+        "!!<<T>()=>T><<T>()=>T> as number satisfies number as number"
+    );
+}
+
+/// A debug build recurses through `x.p.p.p...` one set of frames per
+/// member, so a check added to every expression's visit lowers the depth it
+/// reaches, and so does a wrapper walk that costs more than the recursion it
+/// replaces. On an 8 MiB stack in a debug build on this target, the walk
+/// reaches about 12,480 members, 6,720 with a `!` before each and 4,598 with
+/// two. The pins keep 12%, 9% and 9% of headroom, and frame sizes on other
+/// targets are not measured.
+#[cfg(all(debug_assertions, target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn a_member_chain_keeps_its_debug_build_depth() {
+    for (segment, count) in [(".p", 11_000), ("!.p", 6_100), ("!!.p", 4_200)] {
+        let source = format!("function f(x) {{ return x{} }}", segment.repeat(count));
+        let rows = std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(move || {
+                analyze(Path::new("members.ts"), source.as_bytes(), Mode::Ordinary)
+                    .unwrap()
+                    .rows
+                    .len()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(rows, 1, "{segment}");
+    }
 }
 
 /// That no rule keys on a chain node is pinned by

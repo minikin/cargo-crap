@@ -9,8 +9,10 @@ use oxc_ast::ast::{
     AccessorProperty, ArrowFunctionExpression, BinaryExpression, Class, ClassBody, ClassElement,
     ClassType, Declaration, Decorator, ExportDeclaration, ExportDefaultDeclaration,
     ExportDefaultDeclarationKind, Expression, Function, FunctionType, LogicalExpression,
-    MethodDefinition, MethodDefinitionKind, ObjectProperty, PropertyDefinition, PropertyKey,
-    PropertyKind, Statement, StaticBlock, TSClassImplements, TSInterfaceDeclaration, TSType,
+    MethodDefinition, MethodDefinitionKind, ObjectProperty, ParenthesizedExpression,
+    PropertyDefinition, PropertyKey, PropertyKind, Statement, StaticBlock, TSAsExpression,
+    TSClassImplements, TSInstantiationExpression, TSInterfaceDeclaration, TSNonNullExpression,
+    TSSatisfiesExpression, TSType, TSTypeAssertion, TSTypeParameterInstantiation,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::{Kind, Parser, Token, config::TokensParserConfig};
@@ -689,65 +691,171 @@ pub(crate) fn visit_logical_operands<'a>(
     }
 }
 
-/// One expression wrapper, split so that its inner expression can be walked
-/// from a work stack instead of a recursive call.
-struct Wrapper<'a, 'b> {
-    kind: AstKind<'a>,
-    inner: &'b Expression<'a>,
-    /// A `<T>expr` assertion visits its type before the inner expression.
-    lead: Option<&'b TSType<'a>>,
-    /// An `as` or `satisfies` cast visits its type after it.
-    tail: Option<&'b TSType<'a>>,
+/// What a split wrapper's `walk_*` visits beside its inner expression.
+#[derive(Clone, Copy)]
+pub(crate) enum Slot<'a, 'b> {
+    None,
+    /// The type of a `<T>expr` assertion, visited before the inner
+    /// expression.
+    Lead(&'b TSType<'a>),
+    /// The type of an `as` or `satisfies` cast, visited after it.
+    Tail(&'b TSType<'a>),
+    /// The type arguments of an instantiation, visited after it.
+    TypeArguments(&'b TSTypeParameterInstantiation<'a>),
 }
 
-/// The wrappers that can carry a chain: the ones
-/// `Expression::get_inner_expression` unwraps, less
-/// `TSInstantiationExpression`. An instantiation applies to a reference, so
-/// no binary node can sit inside one (`(a + b)<T>` parses as comparisons),
-/// which leaves it an ordinary leaf operand for the recursive walk.
-fn chain_wrapper<'a, 'b, V: Visit<'a>>(
+/// One expression wrapper, split so that its inner expression can be walked
+/// from a work stack instead of a recursive call.
+pub(crate) struct Wrapper<'a, 'b> {
+    kind: AstKind<'a>,
+    inner: &'b Expression<'a>,
+    slot: Slot<'a, 'b>,
+}
+
+/// The wrappers the work stack splits, one row each: the `visit_*` and
+/// `walk_*` methods, the node, the field that holds its inner expression,
+/// the `Wrapper` constructor, and the `Slot` its `walk_*` visits beside the
+/// inner expression. The rows go to the macro named in parentheses, after
+/// the remaining tokens in brackets, so the constructors, the split, the
+/// inner-expression check and `walk_wrapper_runs!` all list the same kinds.
+/// Each row binds its own node name for its slot, since a name the consumer
+/// writes cannot reach an expression written here.
+///
+/// These are the wrappers `Expression::get_inner_expression` unwraps, so
+/// they can sit between two binary nodes. An instantiation cannot, but the
+/// parser builds a run such as `x<<T>() => T><<T>() => T>` in a loop too.
+macro_rules! wrapper_kinds {
+    (($($consumer:tt)+) $($context:tt)*) => {
+        $($consumer)+! { [$($context)*]
+            visit_parenthesized_expression, walk_parenthesized_expression,
+                ParenthesizedExpression, expression, parenthesized, n => Slot::None;
+            visit_ts_non_null_expression, walk_ts_non_null_expression,
+                TSNonNullExpression, expression, non_null, n => Slot::None;
+            visit_ts_as_expression, walk_ts_as_expression,
+                TSAsExpression, expression, as_cast, n => Slot::Tail(&n.type_annotation);
+            visit_ts_satisfies_expression, walk_ts_satisfies_expression,
+                TSSatisfiesExpression, expression, satisfies, n => Slot::Tail(&n.type_annotation);
+            visit_ts_type_assertion, walk_ts_type_assertion,
+                TSTypeAssertion, expression, assertion, n => Slot::Lead(&n.type_annotation);
+            visit_ts_instantiation_expression, walk_ts_instantiation_expression,
+                TSInstantiationExpression, expression, instantiation,
+                n => Slot::TypeArguments(&n.type_arguments);
+        }
+    };
+}
+pub(crate) use wrapper_kinds;
+
+/// The consumer of `wrapper_kinds!` for this module: the constructors, and
+/// the two matches over every kind, chosen by the first context token.
+macro_rules! wrapper_parts {
+    ([constructors] $($visit:ident, $walk:ident, $node:ident, $inner:ident, $new:ident, $n:ident => $slot:expr;)*) => {
+        impl<'a, 'b> Wrapper<'a, 'b> {$(
+            pub(crate) fn $new<V: Visit<'a>>(
+                visitor: &V,
+                $n: &'b $node<'a>,
+            ) -> Self {
+                Self {
+                    kind: AstKind::$node(visitor.alloc($n)),
+                    inner: &$n.$inner,
+                    slot: $slot,
+                }
+            }
+        )*}
+    };
+    ([split $visitor:ident $expr:ident] $($visit:ident, $walk:ident, $node:ident, $inner:ident, $new:ident, $n:ident => $slot:expr;)*) => {
+        match $expr {
+            $(Expression::$node(n) => Some(Wrapper::$new($visitor, n)),)*
+            _ => None,
+        }
+    };
+    ([inner $expr:ident] $($visit:ident, $walk:ident, $node:ident, $inner:ident, $new:ident, $n:ident => $slot:expr;)*) => {
+        match $expr {
+            $(Expression::$node(n) => Some(&n.$inner),)*
+            _ => None,
+        }
+    };
+}
+
+wrapper_kinds!((wrapper_parts) constructors);
+
+/// The wrapper `expr` is, split for the work stack.
+fn stack_wrapper<'a, 'b, V: Visit<'a>>(
     visitor: &V,
     expr: &'b Expression<'a>,
 ) -> Option<Wrapper<'a, 'b>> {
-    let (kind, inner, lead, tail) = match expr {
-        Expression::ParenthesizedExpression(n) => (
-            AstKind::ParenthesizedExpression(visitor.alloc(n)),
-            &n.expression,
-            None,
-            None,
-        ),
-        Expression::TSNonNullExpression(n) => (
-            AstKind::TSNonNullExpression(visitor.alloc(n)),
-            &n.expression,
-            None,
-            None,
-        ),
-        Expression::TSAsExpression(n) => (
-            AstKind::TSAsExpression(visitor.alloc(n)),
-            &n.expression,
-            None,
-            Some(&n.type_annotation),
-        ),
-        Expression::TSSatisfiesExpression(n) => (
-            AstKind::TSSatisfiesExpression(visitor.alloc(n)),
-            &n.expression,
-            None,
-            Some(&n.type_annotation),
-        ),
-        Expression::TSTypeAssertion(n) => (
-            AstKind::TSTypeAssertion(visitor.alloc(n)),
-            &n.expression,
-            Some(&n.type_annotation),
-            None,
-        ),
-        _ => return None,
-    };
-    Some(Wrapper {
-        kind,
-        inner,
-        lead,
-        tail,
-    })
+    wrapper_kinds!((wrapper_parts) split visitor expr)
+}
+
+/// The expression inside `expr` when `expr` is one of the wrappers
+/// `stack_wrapper` splits.
+fn stack_wrapper_inner<'a, 'b>(expr: &'b Expression<'a>) -> Option<&'b Expression<'a>> {
+    wrapper_kinds!((wrapper_parts) inner expr)
+}
+
+/// One entry of the work stack that `visit_binary_chain` and
+/// `walk_wrapper_run` share. The duplicate normalizer keeps a `Step` of its
+/// own, which also tags chain nodes.
+enum Step<'a, 'b> {
+    /// An expression still to walk.
+    Operand(&'b Expression<'a>),
+    /// A wrapper whose inner expression has been walked.
+    Leave(Wrapper<'a, 'b>),
+}
+
+/// Does what the wrapper's `walk_*` does before its inner expression, and
+/// queues the inner expression and the rest.
+fn enter_wrapper<'a, 'b, V: Visit<'a>>(
+    visitor: &mut V,
+    wrapper: Wrapper<'a, 'b>,
+    work: &mut Vec<Step<'a, 'b>>,
+) {
+    visitor.enter_node(wrapper.kind);
+    visitor.visit_span(&wrapper.kind.span());
+    if let Slot::Lead(annotation) = wrapper.slot {
+        visitor.visit_ts_type(annotation);
+    }
+    let inner = wrapper.inner;
+    work.push(Step::Leave(wrapper));
+    work.push(Step::Operand(inner));
+}
+
+/// Does what the wrapper's `walk_*` does after its inner expression.
+fn leave_wrapper<'a, V: Visit<'a>>(
+    visitor: &mut V,
+    wrapper: &Wrapper<'a, '_>,
+) {
+    match wrapper.slot {
+        Slot::Tail(annotation) => visitor.visit_ts_type(annotation),
+        Slot::TypeArguments(arguments) => {
+            visitor.visit_ts_type_parameter_instantiation(arguments);
+        },
+        Slot::None | Slot::Lead(_) => {},
+    }
+    visitor.leave_node(wrapper.kind);
+}
+
+/// Walks the queued steps until the stack is empty. A binary node is split
+/// into its operands and a wrapper into its parts, and any other expression
+/// goes to `visit_expression`, which recurses only through its own
+/// structure.
+fn drain_steps<'a, 'b, V: Visit<'a>>(
+    visitor: &mut V,
+    work: &mut Vec<Step<'a, 'b>>,
+) {
+    while let Some(step) = work.pop() {
+        match step {
+            // A stack pops in reverse, so the left operand is pushed last.
+            Step::Operand(Expression::BinaryExpression(child)) => {
+                work.push(Step::Operand(&child.right));
+                work.push(Step::Operand(&child.left));
+            },
+            Step::Operand(expr) => match stack_wrapper(visitor, expr) {
+                Some(wrapper) => enter_wrapper(visitor, wrapper, work),
+                None => visitor.visit_expression(expr),
+            },
+            Step::Leave(wrapper) => leave_wrapper(visitor, &wrapper),
+        }
+    }
 }
 
 /// Oxc nests one node per operator, so a recursive walk of a generated
@@ -762,44 +870,106 @@ fn chain_wrapper<'a, 'b, V: Visit<'a>>(
 /// `visit_logical_operands`: that one reports a `Spine` and does not unwrap
 /// wrappers, because only parentheses can sit between two logical nodes and
 /// the parser bounds their depth first. The duplicate normalizer tags each
-/// chain node, so it walks chains itself.
+/// chain node, so it walks chains itself. A wrapper among the operands does
+/// not get its own `visit_*`, so a visitor reaches this through
+/// `walk_wrapper_runs!`, which hooks both.
 pub(crate) fn visit_binary_chain<'a, V: Visit<'a>>(
     visitor: &mut V,
     root: &BinaryExpression<'a>,
 ) {
-    enum Step<'a, 'b> {
-        Operand(&'b Expression<'a>),
-        Leave(Wrapper<'a, 'b>),
-    }
-    // A stack pops in reverse, so the left operand is pushed last.
-    let mut work = vec![Step::Operand(&root.right), Step::Operand(&root.left)];
-    while let Some(step) = work.pop() {
-        match step {
-            Step::Operand(expr) => {
-                if let Expression::BinaryExpression(child) = expr {
-                    work.push(Step::Operand(&child.right));
-                    work.push(Step::Operand(&child.left));
-                } else if let Some(wrapper) = chain_wrapper(visitor, expr) {
-                    visitor.enter_node(wrapper.kind);
-                    visitor.visit_span(&wrapper.kind.span());
-                    if let Some(annotation) = wrapper.lead {
-                        visitor.visit_ts_type(annotation);
-                    }
-                    let inner = wrapper.inner;
-                    work.push(Step::Leave(wrapper));
-                    work.push(Step::Operand(inner));
-                } else {
-                    visitor.visit_expression(expr);
-                }
-            },
-            Step::Leave(wrapper) => {
-                if let Some(annotation) = wrapper.tail {
-                    visitor.visit_ts_type(annotation);
-                }
-                visitor.leave_node(wrapper.kind);
-            },
+    drain_steps(
+        visitor,
+        &mut vec![Step::Operand(&root.right), Step::Operand(&root.left)],
+    );
+}
+
+/// Whether a wrapper around `inner` starts a run of at least three wrappers.
+/// In a debug build the stack path's frames cost more than two wrappers'
+/// recursion and less than three's, so a shorter run, such as each `!` in
+/// `x!.p!.p...` or `x!!.p!!.p...`, takes the default walk.
+pub(crate) fn starts_wrapper_run(inner: &Expression<'_>) -> bool {
+    stack_wrapper_inner(inner).is_some_and(|next| stack_wrapper_inner(next).is_some())
+}
+
+/// Walks `node` as its `walk_*` would, with the run of wrappers below it and
+/// any binary chain inside that run on the chain stack. The split is built
+/// here rather than by the caller, so that the caller's frame stays as small
+/// as the default walk's.
+pub(crate) fn walk_wrapper_run<'a: 'b, 'b, V: Visit<'a>, N>(
+    visitor: &mut V,
+    node: &'b N,
+    split: impl FnOnce(&V, &'b N) -> Wrapper<'a, 'b>,
+) {
+    let mut work = Vec::new();
+    let wrapper = split(visitor, node);
+    enter_wrapper(visitor, wrapper, &mut work);
+    drain_steps(visitor, &mut work);
+}
+
+/// The `visit_*` methods of the wrappers in `wrapper_kinds!` and
+/// `visit_binary_expression`, for a visitor that walks binary chains on the
+/// work stack. Oxc parses a postfix `!`, `as`, `satisfies` and an
+/// instantiation in a loop, so `x!!!...` can nest deeper than a recursive
+/// walk survives. The outermost wrapper of a run dispatches here, and the
+/// wrappers below it ride the chain stack: they get `enter_node`,
+/// `leave_node` and the visits of their types, but not their own `visit_*`.
+/// A visitor that expands this macro cannot also override one of these
+/// methods, since the compiler rejects the second definition.
+///
+/// Hooking the wrapper nodes rather than `visit_expression` keeps every
+/// other expression's frame as small as the default walk's. A debug build
+/// recurses through `x.p.p.p...` one frame set per member, so any check added
+/// to `visit_expression` lowers the depth it can handle. For the same reason
+/// a short run takes the default walk, as `starts_wrapper_run` explains.
+macro_rules! walk_wrapper_runs {
+    ([visits $lt:lifetime] $($visit:ident, $walk:ident, $node:ident, $inner:ident, $new:ident, $n:ident => $slot:expr;)*) => {$(
+        fn $visit(
+            &mut self,
+            it: &oxc_ast::ast::$node<$lt>,
+        ) {
+            if $crate::analyze::starts_wrapper_run(&it.$inner) {
+                $crate::analyze::walk_wrapper_run(self, it, $crate::analyze::Wrapper::$new);
+            } else {
+                oxc_ast_visit::walk::$walk(self, it);
+            }
         }
-    }
+    )*};
+    ($lt:lifetime) => {
+        $crate::analyze::wrapper_kinds!(($crate::analyze::walk_wrapper_runs) visits $lt);
+
+        fn visit_binary_expression(
+            &mut self,
+            root: &oxc_ast::ast::BinaryExpression<$lt>,
+        ) {
+            $crate::analyze::visit_binary_chain(self, root);
+        }
+    };
+}
+pub(crate) use walk_wrapper_runs;
+
+#[cfg(test)]
+pub(crate) const MIXED_RUN: usize = 4;
+
+/// Wrapper runs the parser builds in a loop, each with `depth` wrappers:
+/// postfix `!`, `as`, `satisfies`, instantiations, and at `MIXED_RUN` a
+/// mixed run. The mixed run puts its `!`s first, since a `!` after a cast's
+/// type parses as a postfix type operator, which
+/// `tests::a_mixed_wrapper_run_nests_every_kind_on_the_expression` checks.
+#[cfg(test)]
+pub(crate) fn deep_wrapper_runs(depth: usize) -> [String; 5] {
+    let third = depth / 3;
+    let casts: String = [" as number", " satisfies number"]
+        .into_iter()
+        .cycle()
+        .take(depth - 2 * third)
+        .collect();
+    [
+        "!".repeat(depth),
+        " as number".repeat(depth),
+        " satisfies number".repeat(depth),
+        "<<T>()=>T>".repeat(depth),
+        format!("{}{}{casts}", "!".repeat(third), "<<T>()=>T>".repeat(third)),
+    ]
 }
 
 impl<'a> Visit<'a> for Collector<'_> {
@@ -981,12 +1151,7 @@ impl<'a> Visit<'a> for Collector<'_> {
         );
     }
 
-    fn visit_binary_expression(
-        &mut self,
-        root: &BinaryExpression<'a>,
-    ) {
-        visit_binary_chain(self, root);
-    }
+    walk_wrapper_runs!('a);
 
     fn visit_logical_expression(
         &mut self,
@@ -1112,8 +1277,6 @@ impl<'a> Visit<'a> for Collector<'_> {
 
 #[cfg(test)]
 mod tests {
-    use oxc_ast::ast::TSTypeParameterInstantiation;
-
     use super::*;
 
     #[test]
@@ -1241,12 +1404,19 @@ mod tests {
     #[derive(Default)]
     struct Trace {
         events: Vec<(&'static str, u32, u32)>,
-        iterative: bool,
         chains: usize,
         depth: usize,
         /// Deepest nesting of the chain walk. Wrappers that ride the stack
         /// keep it at 1; one handed back to the recursive walk raises it.
         deepest: usize,
+        expression_depth: usize,
+        /// Deepest nesting of `visit_expression`, which a wrapper run walked
+        /// on the stack leaves at its leaf's depth.
+        deepest_expression: usize,
+        /// Set by a binary node's `enter_node`, so that the `visit_span` the
+        /// recursive walk makes next goes unrecorded: the chain walk makes
+        /// neither call for a binary node.
+        binary_span: bool,
     }
 
     impl Trace {
@@ -1259,56 +1429,94 @@ mod tests {
         }
     }
 
-    impl<'a> Visit<'a> for Trace {
-        fn enter_node(
-            &mut self,
-            kind: AstKind<'a>,
-        ) {
-            if !matches!(kind, AstKind::BinaryExpression(_)) {
-                self.record("enter", kind.span());
+    /// Oxc's recursive walk.
+    #[derive(Default)]
+    struct Recursive(Trace);
+
+    /// The walk of the production visitors, through the same macro.
+    #[derive(Default)]
+    struct Iterative(Trace);
+
+    macro_rules! trace_visit {
+        ($visitor:ident $(, $wrapper_runs:ident)?) => {
+            impl<'a> Visit<'a> for $visitor {
+                fn enter_node(
+                    &mut self,
+                    kind: AstKind<'a>,
+                ) {
+                    if matches!(kind, AstKind::BinaryExpression(_)) {
+                        self.0.binary_span = true;
+                    } else {
+                        self.0.record("enter", kind.span());
+                    }
+                }
+
+                fn visit_span(
+                    &mut self,
+                    span: &Span,
+                ) {
+                    if !std::mem::take(&mut self.0.binary_span) {
+                        self.0.record("span", *span);
+                    }
+                }
+
+                fn leave_node(
+                    &mut self,
+                    kind: AstKind<'a>,
+                ) {
+                    if !matches!(kind, AstKind::BinaryExpression(_)) {
+                        self.0.record("leave", kind.span());
+                    }
+                }
+
+                fn visit_ts_type(
+                    &mut self,
+                    ty: &TSType<'a>,
+                ) {
+                    self.0.record("type", ty.span());
+                    walk::walk_ts_type(self, ty);
+                }
+
+                fn visit_ts_type_parameter_instantiation(
+                    &mut self,
+                    arguments: &TSTypeParameterInstantiation<'a>,
+                ) {
+                    self.0.record("arguments", arguments.span);
+                    walk::walk_ts_type_parameter_instantiation(self, arguments);
+                }
+
+                /// Counts binary nodes here rather than in
+                /// `visit_binary_expression`, which `walk_wrapper_runs!`
+                /// defines for the iterative walk. The chain walk never
+                /// passes a chain node to `visit_expression`, so `deepest`
+                /// still counts the nested entries into a chain.
+                fn visit_expression(
+                    &mut self,
+                    expr: &Expression<'a>,
+                ) {
+                    let binary = matches!(expr, Expression::BinaryExpression(_));
+                    let trace = &mut self.0;
+                    trace.expression_depth += 1;
+                    trace.deepest_expression = trace.deepest_expression.max(trace.expression_depth);
+                    if binary {
+                        trace.chains += 1;
+                        trace.depth += 1;
+                        trace.deepest = trace.deepest.max(trace.depth);
+                    }
+                    walk::walk_expression(self, expr);
+                    self.0.expression_depth -= 1;
+                    if binary {
+                        self.0.depth -= 1;
+                    }
+                }
+
+                $($wrapper_runs!('a);)?
             }
-        }
-
-        fn leave_node(
-            &mut self,
-            kind: AstKind<'a>,
-        ) {
-            if !matches!(kind, AstKind::BinaryExpression(_)) {
-                self.record("leave", kind.span());
-            }
-        }
-
-        fn visit_ts_type(
-            &mut self,
-            ty: &TSType<'a>,
-        ) {
-            self.record("type", ty.span());
-            walk::walk_ts_type(self, ty);
-        }
-
-        fn visit_ts_type_parameter_instantiation(
-            &mut self,
-            arguments: &TSTypeParameterInstantiation<'a>,
-        ) {
-            self.record("arguments", arguments.span);
-            walk::walk_ts_type_parameter_instantiation(self, arguments);
-        }
-
-        fn visit_binary_expression(
-            &mut self,
-            root: &BinaryExpression<'a>,
-        ) {
-            self.chains += 1;
-            self.depth += 1;
-            self.deepest = self.deepest.max(self.depth);
-            if self.iterative {
-                visit_binary_chain(self, root);
-            } else {
-                walk::walk_binary_expression(self, root);
-            }
-            self.depth -= 1;
-        }
+        };
     }
+
+    trace_visit!(Recursive);
+    trace_visit!(Iterative, walk_wrapper_runs);
 
     fn traced(
         source: &str,
@@ -1323,12 +1531,15 @@ mod tests {
             "{source}: {:?}",
             parsed.diagnostics
         );
-        let mut trace = Trace {
-            iterative,
-            ..Trace::default()
-        };
-        trace.visit_program(&parsed.program);
-        trace
+        if iterative {
+            let mut visitor = Iterative::default();
+            visitor.visit_program(&parsed.program);
+            visitor.0
+        } else {
+            let mut visitor = Recursive::default();
+            visitor.visit_program(&parsed.program);
+            visitor.0
+        }
     }
 
     fn operators() -> impl proptest::strategy::Strategy<Value = &'static str> {
@@ -1465,6 +1676,176 @@ mod tests {
             let recursive = traced(&source, false);
             assert!(recursive.chains > 0, "{source}");
             assert_eq!(recursive.events, traced(&source, true).events, "{source}");
+        }
+    }
+
+    /// Five wrappers in a run, so a kind the walk hands back to recursion
+    /// shows up as a deeper `visit_expression`.
+    #[test]
+    fn a_wrapper_run_outside_a_chain_rides_the_stack() {
+        for run in [
+            "x!!!!!",
+            "x as A as B as C as D as E",
+            "x satisfies A satisfies B satisfies C satisfies D satisfies E",
+            "<A><B><C><D><E>x",
+            "x<<T>()=>T><<T>()=>T><<T>()=>T><<T>()=>T><<T>()=>T>",
+            "(((((x)))))",
+            "((x! as A)! satisfies B)!",
+            "(a + b)!!!!!",
+        ] {
+            let source = format!("function f(x) {{ return {run} }}");
+            let recursive = traced(&source, false);
+            let iterative = traced(&source, true);
+            assert_eq!(recursive.events, iterative.events, "{source}");
+            assert!(recursive.deepest_expression > 5, "{source}");
+            assert_eq!(iterative.deepest_expression, 2, "{source}");
+        }
+    }
+
+    fn parsed_expression<'a>(
+        arena: &'a Allocator,
+        source: &str,
+    ) -> &'a Expression<'a> {
+        let source = arena.alloc_str(&format!("{source};"));
+        let parsed = Parser::new(arena, source, SourceType::ts()).parse();
+        assert!(parsed.diagnostics.is_empty(), "{source}");
+        let program = arena.alloc(parsed.program);
+        let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
+            panic!("{source}");
+        };
+        &statement.expression
+    }
+
+    /// The macro's `visit_*` methods pass the wrapper's inner expression.
+    #[test]
+    fn only_a_run_of_three_wrappers_takes_the_stack() {
+        let arena = Allocator::default();
+        let heads = |source: &str| {
+            let inner = stack_wrapper_inner(parsed_expression(&arena, source)).unwrap();
+            starts_wrapper_run(inner)
+        };
+        for (two, three) in [
+            ("x!!", "x!!!"),
+            ("((x))", "(((x)))"),
+            ("x as A as A", "x as A as A as A"),
+            (
+                "x satisfies A satisfies A",
+                "x satisfies A satisfies A satisfies A",
+            ),
+            ("<A><A>x", "<A><A><A>x"),
+            ("x<<T>()=>T><<T>()=>T>", "x<<T>()=>T><<T>()=>T><<T>()=>T>"),
+        ] {
+            assert!(!heads(two), "{two}");
+            assert!(heads(three), "{three}");
+        }
+        assert!(!heads("x!"));
+        assert!(!heads("x!!.p!"));
+        assert!(heads("x.p!!!"));
+    }
+
+    #[test]
+    fn the_wrapper_split_and_the_run_check_agree_on_the_inner_expression() {
+        let arena = Allocator::default();
+        let visitor = Recursive::default();
+        for source in [
+            "x!",
+            "(x)",
+            "x as A",
+            "x satisfies A",
+            "<A>x",
+            "x<<T>()=>T>",
+            "x",
+            "x.p",
+            "a + b",
+        ] {
+            let expr = parsed_expression(&arena, source);
+            let split = stack_wrapper(&visitor, expr).map(|wrapper| wrapper.inner);
+            let inner = stack_wrapper_inner(expr);
+            assert_eq!(split.is_some(), inner.is_some(), "{source}");
+            if let (Some(split), Some(inner)) = (split, inner) {
+                assert!(std::ptr::eq(split, inner), "{source}");
+            }
+        }
+    }
+
+    fn wrapper_kinds(source: &str) -> Vec<&'static str> {
+        let arena = Allocator::default();
+        let parsed = Parser::new(&arena, source, SourceType::ts()).parse();
+        assert!(parsed.diagnostics.is_empty(), "{source}");
+        let [Statement::ExpressionStatement(statement)] = parsed.program.body.as_slice() else {
+            panic!("{source}");
+        };
+        let mut kinds = Vec::new();
+        let mut expr = &statement.expression;
+        loop {
+            let (kind, inner) = match expr {
+                Expression::TSNonNullExpression(n) => ("!", &n.expression),
+                Expression::TSInstantiationExpression(n) => ("<>", &n.expression),
+                Expression::TSAsExpression(n) => ("as", &n.expression),
+                Expression::TSSatisfiesExpression(n) => ("satisfies", &n.expression),
+                Expression::Identifier(_) => return kinds,
+                _ => panic!("{source}"),
+            };
+            kinds.push(kind);
+            expr = inner;
+        }
+    }
+
+    #[test]
+    fn a_mixed_wrapper_run_nests_every_kind_on_the_expression() {
+        // `tests/common` builds the same run for the integration tests.
+        let mixed = "!!<<T>()=>T><<T>()=>T> as number satisfies number as number";
+        assert_eq!(deep_wrapper_runs(7)[MIXED_RUN], mixed);
+        assert_eq!(
+            wrapper_kinds(&format!("x{mixed};")),
+            ["as", "satisfies", "as", "<>", "<>", "!", "!"]
+        );
+        // Repeating `! as T satisfies T` makes every `!` after the first a
+        // postfix type operator on `T`.
+        assert_eq!(
+            wrapper_kinds("x! as number satisfies number! as number satisfies number;"),
+            ["satisfies", "as", "satisfies", "as", "!"]
+        );
+    }
+
+    fn wrapper_sources() -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::strategy::Strategy as _;
+        let leaf = proptest::sample::select(vec![
+            "a",
+            "f()",
+            "1",
+            "\"s\"",
+            "g(() => 1)",
+            "(a + b)",
+            "(a && b)",
+            "(f<number>)",
+        ])
+        .prop_map(String::from);
+        let wrap = proptest::sample::select(vec![0_u8, 1, 2, 3, 4, 5]);
+        (leaf, proptest::collection::vec(wrap, 1..12)).prop_map(|(leaf, wraps)| {
+            wraps.into_iter().fold(leaf, |inner, wrap| match wrap {
+                0 => format!("({inner})!"),
+                1 => format!("{inner} as A"),
+                2 => format!("{inner} satisfies B"),
+                3 => format!("<C>({inner})"),
+                4 => format!("({inner})<<T>()=>T>"),
+                _ => format!("({inner})"),
+            })
+        })
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn the_iterative_wrapper_walk_matches_the_recursive_one(
+            run in wrapper_sources()
+        ) {
+            let source = format!("function f(x) {{ return {run} }}");
+            proptest::prop_assert_eq!(
+                &traced(&source, false).events,
+                &traced(&source, true).events,
+                "{}",
+                source
+            );
         }
     }
 }

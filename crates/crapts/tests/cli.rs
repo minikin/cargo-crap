@@ -853,6 +853,37 @@ fn deep_binary_and_wrapped_chains_are_scored_and_scanned_without_overflowing() {
     }
 }
 
+#[test]
+fn deep_wrapper_runs_are_scored_and_scanned_without_overflowing() {
+    for run in common::deep_wrapper_runs(200_000) {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = d.path();
+        let label = &run[..run.len().min(40)];
+        source(
+            cwd,
+            "wrapped.ts",
+            &format!("function f(x) {{ return x{run} }}\n"),
+        );
+        source(cwd, "lcov.info", "SF:wrapped.ts\nDA:1,1\nend_of_record\n");
+        let base = ["--coverage", "lcov.info", "--format", "json"];
+        for extra in [&[][..], &["--duplicates"][..]] {
+            let args: Vec<&str> = base.iter().copied().chain(extra.iter().copied()).collect();
+            let out = invoke(cwd, &args);
+            check(&out, 0);
+            assert_eq!(out.stderr.as_slice(), b"", "{label} {args:?}");
+            let v = validated_report(&out.stdout);
+            assert_eq!(
+                v["entries"].as_array().unwrap().len(),
+                1,
+                "{label} {args:?}"
+            );
+            assert_eq!(v["entries"][0]["function"], "f", "{label}");
+            assert_eq!(v["entries"][0]["cyclomatic"], 1, "{label}");
+            assert_eq!(v["diagnostics"]["analyzed_files"], 1, "{label}");
+        }
+    }
+}
+
 fn source(
     cwd: &Path,
     name: &str,

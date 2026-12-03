@@ -161,3 +161,27 @@ pub fn validated_report(bytes: &[u8]) -> Value {
 pub fn validated_delta(bytes: &[u8]) -> Value {
     validated(bytes, &DELTA, "/crapts/delta-v1.json")
 }
+
+pub const MIXED_RUN: usize = 4;
+
+/// Wrapper runs the parser builds in a loop, each with `depth` wrappers:
+/// postfix `!`, `as`, `satisfies`, instantiations, and at `MIXED_RUN` a
+/// mixed run. The mixed run puts its `!`s first, since a `!` after a cast's
+/// type parses as a postfix type operator. `analyze::tests` checks the
+/// parsed shape of the same run, pinned by
+/// `analysis::a_mixed_wrapper_run_has_the_checked_shape`.
+pub fn deep_wrapper_runs(depth: usize) -> [String; 5] {
+    let third = depth / 3;
+    let casts: String = [" as number", " satisfies number"]
+        .into_iter()
+        .cycle()
+        .take(depth - 2 * third)
+        .collect();
+    [
+        "!".repeat(depth),
+        " as number".repeat(depth),
+        " satisfies number".repeat(depth),
+        "<<T>()=>T>".repeat(depth),
+        format!("{}{}{casts}", "!".repeat(third), "<<T>()=>T>".repeat(third)),
+    ]
+}

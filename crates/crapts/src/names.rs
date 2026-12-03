@@ -3,8 +3,8 @@ use std::fmt::Write as _;
 
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, AssignmentTarget, BinaryExpression, BindingPattern, ChainElement, Expression,
-    JSXAttributeItem, JSXAttributeValue, JSXChild, JSXElement, LogicalExpression, MemberExpression,
+    Argument, AssignmentTarget, BindingPattern, ChainElement, Expression, JSXAttributeItem,
+    JSXAttributeValue, JSXChild, JSXElement, LogicalExpression, MemberExpression,
     MethodDefinitionKind, PropertyKey, PropertyKind, SimpleAssignmentTarget,
 };
 use oxc_ast_visit::{Visit, walk};
@@ -216,7 +216,8 @@ impl<'a> Visit<'a> for EmbeddedExpressions {
     ) {
         self.visit_property_key(&property.key);
         if property.method || property.kind != PropertyKind::Init {
-            // Oxc models a method's parameter list and body as a function expression.
+            // Oxc models a method's parameter list and body as a function
+            // expression, which this walks without the `<function>` label.
             walk::walk_expression(self, &property.value);
         } else {
             self.visit_expression(&property.value);
@@ -238,12 +239,7 @@ impl<'a> Visit<'a> for EmbeddedExpressions {
         self.by_start.insert(span.start, (span.end, label));
     }
 
-    fn visit_binary_expression(
-        &mut self,
-        expr: &BinaryExpression<'a>,
-    ) {
-        crate::analyze::visit_binary_chain(self, expr);
-    }
+    crate::analyze::walk_wrapper_runs!('a);
 
     fn visit_logical_expression(
         &mut self,
@@ -936,6 +932,20 @@ mod tests {
                 computed(&format!("{prefix}f(()=>1)")),
                 format!("{prefix}f(<function>)"),
                 "{operand}"
+            );
+        }
+    }
+
+    #[test]
+    fn computed_text_visits_deep_wrapper_runs_without_recursing() {
+        for run in crate::analyze::deep_wrapper_runs(100_000) {
+            // Computed text keeps a space only between two word tokens.
+            let text = run.replace("! ", "!").replace("> ", ">");
+            assert_eq!(
+                computed(&format!("f(()=>1){run}")),
+                format!("f(<function>){}", text.trim_start()),
+                "{}",
+                &run[..run.len().min(40)]
             );
         }
     }
