@@ -938,7 +938,7 @@ mod tests {
 
     #[test]
     fn computed_text_visits_deep_wrapper_runs_without_recursing() {
-        for run in crate::analyze::deep_wrapper_runs(100_000) {
+        for run in crate::analyze::test_support::deep_wrapper_runs(100_000) {
             // Computed text keeps a space only between two word tokens.
             let text = run.replace("! ", "!").replace("> ", ">");
             assert_eq!(
@@ -952,7 +952,7 @@ mod tests {
 
     #[test]
     fn computed_text_visits_deep_link_chains_without_recursing() {
-        for chain in crate::analyze::deep_link_chains(100_000) {
+        for chain in crate::analyze::test_support::deep_link_chains(100_000) {
             assert_eq!(
                 computed(&format!("f(()=>1){chain}")),
                 format!("f(<function>){chain}"),

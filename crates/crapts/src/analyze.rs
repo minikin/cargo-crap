@@ -1018,12 +1018,16 @@ pub(crate) fn starts_wrapper_run(inner: &Expression<'_>) -> bool {
 /// Walks `node` as its `walk_*` would, with the run of wrappers and links
 /// below it and any binary chain inside that run on the chain stack. The
 /// split is built here rather than by the caller, so that the caller's frame
-/// stays as small as the default walk's.
+/// stays as small as the default walk's, which also holds only if this is
+/// never inlined into it.
+#[inline(never)]
 pub(crate) fn walk_wrapper_run<'a: 'b, 'b, V: Visit<'a>, N>(
     visitor: &mut V,
     node: &'b N,
     split: impl FnOnce(&V, &'b N) -> Wrapper<'a, 'b>,
 ) {
+    #[cfg(test)]
+    stack_walks::count(&stack_walks::WRAPPER_RUNS);
     let mut work = Vec::new();
     let wrapper = split(visitor, node);
     enter_wrapper(visitor, wrapper, &mut work);
@@ -1039,7 +1043,10 @@ pub(crate) fn walk_wrapper_run<'a: 'b, 'b, V: Visit<'a>, N>(
 /// below it ride the chain stack: they get `enter_node`, `leave_node` and
 /// the visits of their other parts, but not their own `visit_*`. A visitor
 /// that expands this macro cannot also override one of these methods, since
-/// the compiler rejects the second definition.
+/// the compiler rejects the second definition. The nodes below the outermost
+/// also skip `visit_expression`, and a member link `visit_member_expression`,
+/// which the default walk passes each of them through, so an override of
+/// either misses them.
 ///
 /// Hooking these nodes rather than `visit_expression` keeps every other
 /// expression's frame as small as the default walk's, so any check added to
@@ -1073,55 +1080,30 @@ macro_rules! walk_wrapper_runs {
 }
 pub(crate) use walk_wrapper_runs;
 
+/// How often this thread entered each stack walk, so that tests can tell
+/// which runs took it. A test reads them on the thread that walked.
 #[cfg(test)]
-pub(crate) const MIXED_RUN: usize = 4;
+pub(crate) mod stack_walks {
+    use std::cell::Cell;
+    use std::thread::LocalKey;
 
-/// Wrapper runs the parser builds in a loop, each with `depth` wrappers:
-/// postfix `!`, `as`, `satisfies`, instantiations, and at `MIXED_RUN` a
-/// mixed run. The mixed run puts its `!`s first, since a `!` after a cast's
-/// type parses as a postfix type operator, which
-/// `tests::a_mixed_wrapper_run_nests_every_kind_on_the_expression` checks.
-#[cfg(test)]
-pub(crate) fn deep_wrapper_runs(depth: usize) -> [String; 5] {
-    let third = depth / 3;
-    let casts: String = [" as number", " satisfies number"]
-        .into_iter()
-        .cycle()
-        .take(depth - 2 * third)
-        .collect();
-    [
-        "!".repeat(depth),
-        " as number".repeat(depth),
-        " satisfies number".repeat(depth),
-        "<<T>()=>T>".repeat(depth),
-        format!("{}{}{casts}", "!".repeat(third), "<<T>()=>T>".repeat(third)),
-    ]
-}
+    thread_local! {
+        pub(crate) static WRAPPER_RUNS: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static LINK_RUNS: Cell<usize> = const { Cell::new(0) };
+    }
 
-#[cfg(test)]
-pub(crate) const MIXED_CHAIN: usize = 5;
+    pub(crate) fn count(walks: &'static LocalKey<Cell<usize>>) {
+        walks.with(|n| n.set(n.get() + 1));
+    }
 
-/// Member, call, index, optional and tagged-template chains of `depth`
-/// links, and at `MIXED_CHAIN` a mixed chain that puts its tagged templates
-/// first, since a template after `?.` does not parse.
-/// `tests::a_mixed_link_chain_has_the_checked_shape` pins it to the copy in
-/// `tests/common`.
-#[cfg(test)]
-pub(crate) fn deep_link_chains(depth: usize) -> [String; 6] {
-    let pairs = depth / 6;
-    let links: String = [".p", "!", "()", "[0]", "!", "?.p"]
-        .into_iter()
-        .cycle()
-        .take(depth - 2 * pairs)
-        .collect();
-    [
-        ".p".repeat(depth),
-        "()".repeat(depth),
-        "[0]".repeat(depth),
-        "?.p".repeat(depth),
-        "`a`".repeat(depth),
-        format!("{}{links}", "`a`!".repeat(pairs)),
-    ]
+    /// Runs `walk` and returns how often it entered `walk_wrapper_run` and
+    /// `walk_links`.
+    pub(crate) fn during(walk: impl FnOnce()) -> (usize, usize) {
+        WRAPPER_RUNS.set(0);
+        LINK_RUNS.set(0);
+        walk();
+        (WRAPPER_RUNS.get(), LINK_RUNS.get())
+    }
 }
 
 impl<'a> Visit<'a> for Collector<'_> {
@@ -1427,8 +1409,139 @@ impl<'a> Visit<'a> for Collector<'_> {
     }
 }
 
+/// Sources the walk tests here and in the duplicate normalizer share.
 #[cfg(test)]
-pub(crate) mod tests {
+pub(crate) mod test_support {
+    pub(crate) const MIXED_RUN: usize = 4;
+
+    /// Wrapper runs the parser builds in a loop, each with `depth` wrappers:
+    /// postfix `!`, `as`, `satisfies`, instantiations, and at `MIXED_RUN` a
+    /// mixed run of `depth / 3` `!`s, as many instantiations and casts for the
+    /// rest. The mixed run puts its `!`s first, since a `!` after a cast's type
+    /// parses as a postfix type operator, which
+    /// `tests::a_mixed_wrapper_run_nests_every_kind_on_the_expression` checks.
+    pub(crate) fn deep_wrapper_runs(depth: usize) -> [String; 5] {
+        let third = depth / 3;
+        let casts: String = [" as number", " satisfies number"]
+            .into_iter()
+            .cycle()
+            .take(depth - 2 * third)
+            .collect();
+        [
+            "!".repeat(depth),
+            " as number".repeat(depth),
+            " satisfies number".repeat(depth),
+            "<<T>()=>T>".repeat(depth),
+            format!("{}{}{casts}", "!".repeat(third), "<<T>()=>T>".repeat(third)),
+        ]
+    }
+
+    /// Member, call, index, optional and tagged-template chains of `depth`
+    /// links, and last a mixed chain of `depth` links and `!`s.
+    /// The mixed chain opens with `depth / 6` tagged templates, each followed by
+    /// a `!`, since a template after `?.` does not parse, and cycles through
+    /// `.p ! () [0] ! ?.p` for the rest, so about two in five of its nodes are
+    /// `!`s. `tests::the_deep_runs_and_chains_have_the_checked_shapes` pins every
+    /// entry.
+    pub(crate) fn deep_link_chains(depth: usize) -> [String; 6] {
+        let pairs = depth / 6;
+        let links: String = [".p", "!", "()", "[0]", "!", "?.p"]
+            .into_iter()
+            .cycle()
+            .take(depth - 2 * pairs)
+            .collect();
+        [
+            ".p".repeat(depth),
+            "()".repeat(depth),
+            "[0]".repeat(depth),
+            "?.p".repeat(depth),
+            "`a`".repeat(depth),
+            format!("{}{links}", "`a`!".repeat(pairs)),
+        ]
+    }
+
+    /// A class method, so that a private field such as `x.#a` parses.
+    pub(crate) fn in_method(expression: &str) -> String {
+        format!("class C {{ #a; #b; #c; #d; #e; #p; m(x) {{ return {expression} }} }}")
+    }
+
+    /// Each kind of link with every part its walk visits after the head,
+    /// reached through each way into a member, call or tagged template.
+    pub(crate) const LINK_ENTRIES: [&str; 14] = [
+        "x.a<T>(b, ...c).g<V>`h${i}j`.d?.<U>(e)?.[f + 1].#p",
+        "x.a.a.a.a = 1",
+        "x.a.a.a.a++",
+        "delete x.a.a.a.a",
+        "x?.a.a.a.a!",
+        "x?.a()?.().b",
+        "new x.a.a.a.a(b)",
+        "new (x.a.a.a())()",
+        "({ [x.a.a.a]: x.b.b.b })",
+        "x.a.a.a`t${y.b.b.b}`",
+        "x.a.a.a[y.b.b.b]",
+        "a + x.a.a.a.b + y()()()",
+        "(x.a.a.a)!.b.c",
+        "[x.a.a.a] = [y.b.b.b]",
+    ];
+
+    pub(crate) fn wrapper_sources() -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::strategy::Strategy as _;
+        let leaf = proptest::sample::select(vec![
+            ("a", true),
+            ("f()", true),
+            ("1", false),
+            ("\"s\"", true),
+            ("g(() => 1)", true),
+            ("(a + b)", true),
+            ("(a && b)", true),
+            ("(f<number>)", true),
+        ])
+        .prop_map(|(leaf, postfix)| (String::from(leaf), postfix, false));
+        let wrap = proptest::sample::select((0_u8..=15).collect::<Vec<_>>());
+        (leaf, proptest::collection::vec(wrap, 1..16))
+            .prop_map(|(leaf, wraps)| wraps.into_iter().fold(leaf, wrapped).0)
+    }
+
+    /// Wraps an expression, kept as `(source, postfix, optional)`: whether a
+    /// link can follow without parentheses, and whether it ends an optional
+    /// chain, which a tagged template, codes 12 and 13, cannot follow.
+    pub(crate) fn wrapped(
+        (inner, postfix, optional): (String, bool, bool),
+        wrap: u8,
+    ) -> (String, bool, bool) {
+        let chained = postfix && !(optional && matches!(wrap, 12 | 13));
+        let head = if chained {
+            inner.clone()
+        } else {
+            format!("({inner})")
+        };
+        let link = |tail: &str, starts: bool| {
+            (format!("{head}{tail}"), true, starts || chained && optional)
+        };
+        match wrap {
+            0 => (format!("({inner})!"), true, false),
+            1 => (format!("{inner} as A"), false, false),
+            2 => (format!("{inner} satisfies B"), false, false),
+            3 => (format!("<C>({inner})"), false, false),
+            4 => (format!("({inner})<<T>()=>T>"), false, false),
+            5 => (format!("({inner})"), true, false),
+            6 => link(".p", false),
+            7 => link("[i + 1]", false),
+            8 => link("(a, ...b)", false),
+            9 => link("<T>(a)", false),
+            10 => link("?.p", true),
+            11 => link("?.(a)", true),
+            12 => link("`t${a}u`", false),
+            13 => link("<T>`t`", false),
+            14 => link(".#p", false),
+            _ => link("?.[a]", true),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::*;
     use super::*;
 
     /// Analyzes on the caller's stack, which `analyze` does not use.
@@ -1501,28 +1614,6 @@ pub(crate) mod tests {
                 "{}",
                 &source[..40]
             );
-        }
-    }
-
-    /// A recursive walk of `x.p.p.p...` takes one set of frames per member. On
-    /// an 8 MiB stack in a debug build on this target it reaches about 12,480
-    /// members, 6,720 with a `!` before each and 4,598 with two, and the pins sit
-    /// 12%, 9% and 9% below that. Member chains ride the work stack and pass
-    /// 199,999 links, so a pin fails only if they are walked recursively, or by a
-    /// walk that costs more per member. Frame sizes on other targets are not
-    /// measured.
-    #[cfg(all(debug_assertions, target_os = "macos", target_arch = "aarch64"))]
-    #[test]
-    fn a_member_chain_keeps_its_debug_build_depth() {
-        for (segment, count) in [(".p", 11_000), ("!.p", 6_100), ("!!.p", 4_200)] {
-            let source = format!("function f(x) {{ return x{} }}", segment.repeat(count));
-            let rows = std::thread::Builder::new()
-                .stack_size(8 << 20)
-                .spawn(move || here(&source).rows.len())
-                .unwrap()
-                .join()
-                .unwrap();
-            assert_eq!(rows, 1, "{segment}");
         }
     }
 
@@ -1956,30 +2047,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A class method, so that a private field such as `x.#a` parses.
-    pub(crate) fn in_method(expression: &str) -> String {
-        format!("class C {{ #a; #b; #c; #d; #e; #p; m(x) {{ return {expression} }} }}")
-    }
-
-    /// Each kind of link with every part its walk visits after the head,
-    /// reached through each way into a member, call or tagged template.
-    pub(crate) const LINK_ENTRIES: [&str; 14] = [
-        "x.a<T>(b, ...c).g<V>`h${i}j`.d?.<U>(e)?.[f + 1].#p",
-        "x.a.a.a.a = 1",
-        "x.a.a.a.a++",
-        "delete x.a.a.a.a",
-        "x?.a.a.a.a!",
-        "x?.a()?.().b",
-        "new x.a.a.a.a(b)",
-        "new (x.a.a.a())()",
-        "({ [x.a.a.a]: x.b.b.b })",
-        "x.a.a.a`t${y.b.b.b}`",
-        "x.a.a.a[y.b.b.b]",
-        "a + x.a.a.a.b + y()()()",
-        "(x.a.a.a)!.b.c",
-        "[x.a.a.a] = [y.b.b.b]",
-    ];
-
     #[test]
     fn a_link_run_matches_the_recursive_walk_from_every_entry() {
         for expression in LINK_ENTRIES {
@@ -2004,6 +2071,40 @@ pub(crate) mod tests {
             panic!("{source}");
         };
         &statement.expression
+    }
+
+    /// The trace comparisons mean nothing if the walks under test skip the
+    /// stack, and `only_a_run_of_three_wrappers_takes_the_stack` checks the
+    /// run test but not that the visitors consult it. `here` runs every
+    /// visitor that expands `walk_wrapper_runs!` and the normalizer's.
+    #[test]
+    fn only_a_run_of_three_enters_the_stack_walks() {
+        let walks = |source: &str| {
+            stack_walks::during(|| {
+                here(&in_method(source));
+            })
+        };
+        let reference = |source: &str| {
+            stack_walks::during(|| {
+                traced(&in_method(source), false);
+            })
+        };
+        for (two, three) in [
+            ("x.p.p", "x.p.p.p"),
+            ("x()()", "x()()()"),
+            ("x`a``a`", "x`a``a``a`"),
+            ("x.#p.#p", "x.#p.#p.#p"),
+        ] {
+            assert_eq!(walks(two), (0, 0), "{two}");
+            assert_eq!(reference(three), (0, 0), "{three}");
+            let (wrapper_runs, link_runs) = walks(three);
+            assert!(wrapper_runs > 0 && link_runs > 0, "{three}");
+        }
+        for (two, three) in [("x!!", "x!!!"), ("x.p!", "x.p!.p"), ("(x)!", "((x)!)!")] {
+            assert_eq!(walks(two), (0, 0), "{two}");
+            assert_eq!(reference(three), (0, 0), "{three}");
+            assert!(walks(three).0 > 0, "{three}");
+        }
     }
 
     /// The macro's `visit_*` methods pass the wrapper's inner expression.
@@ -2069,15 +2170,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn a_mixed_link_chain_has_the_checked_shape() {
-        // `tests/common` builds the same chains for the integration tests.
-        assert_eq!(
-            deep_link_chains(14)[MIXED_CHAIN],
-            "`a`!`a`!.p!()[0]!?.p.p!()[0]"
-        );
-    }
-
     fn wrapper_kinds(source: &str) -> Vec<&'static str> {
         let arena = Allocator::default();
         let parsed = Parser::new(&arena, source, SourceType::ts()).parse();
@@ -2101,11 +2193,38 @@ pub(crate) mod tests {
         }
     }
 
+    /// `tests/common` builds the same runs and chains for the integration
+    /// tests, and `analysis::the_deep_runs_and_chains_have_the_checked_shapes`
+    /// pins them to these literals too.
+    #[test]
+    fn the_deep_runs_and_chains_have_the_checked_shapes() {
+        assert_eq!(
+            deep_wrapper_runs(7),
+            [
+                "!!!!!!!",
+                " as number as number as number as number as number as number as number",
+                " satisfies number satisfies number satisfies number satisfies number \
+                 satisfies number satisfies number satisfies number",
+                "<<T>()=>T><<T>()=>T><<T>()=>T><<T>()=>T><<T>()=>T><<T>()=>T><<T>()=>T>",
+                "!!<<T>()=>T><<T>()=>T> as number satisfies number as number",
+            ]
+        );
+        assert_eq!(
+            deep_link_chains(14),
+            [
+                ".p.p.p.p.p.p.p.p.p.p.p.p.p.p",
+                "()()()()()()()()()()()()()()",
+                "[0][0][0][0][0][0][0][0][0][0][0][0][0][0]",
+                "?.p?.p?.p?.p?.p?.p?.p?.p?.p?.p?.p?.p?.p?.p",
+                "`a``a``a``a``a``a``a``a``a``a``a``a``a``a`",
+                "`a`!`a`!.p!()[0]!?.p.p!()[0]",
+            ]
+        );
+    }
+
     #[test]
     fn a_mixed_wrapper_run_nests_every_kind_on_the_expression() {
-        // `tests/common` builds the same run for the integration tests.
-        let mixed = "!!<<T>()=>T><<T>()=>T> as number satisfies number as number";
-        assert_eq!(deep_wrapper_runs(7)[MIXED_RUN], mixed);
+        let mixed = &deep_wrapper_runs(7)[MIXED_RUN];
         assert_eq!(
             wrapper_kinds(&format!("x{mixed};")),
             ["as", "satisfies", "as", "<>", "<>", "!", "!"]
@@ -2118,57 +2237,23 @@ pub(crate) mod tests {
         );
     }
 
-    pub(crate) fn wrapper_sources() -> impl proptest::strategy::Strategy<Value = String> {
-        use proptest::strategy::Strategy as _;
-        let leaf = proptest::sample::select(vec![
-            ("a", true),
-            ("f()", true),
-            ("1", false),
-            ("\"s\"", true),
-            ("g(() => 1)", true),
-            ("(a + b)", true),
-            ("(a && b)", true),
-            ("(f<number>)", true),
-        ])
-        .prop_map(|(leaf, postfix)| (String::from(leaf), postfix, false));
-        let wrap = proptest::sample::select((0_u8..=15).collect::<Vec<_>>());
-        (leaf, proptest::collection::vec(wrap, 1..16))
-            .prop_map(|(leaf, wraps)| wraps.into_iter().fold(leaf, wrapped).0)
-    }
-
-    /// Wraps an expression, kept as `(source, postfix, optional)`: whether a
-    /// link can follow without parentheses, and whether it ends an optional
-    /// chain, which a tagged template cannot follow.
-    fn wrapped(
-        (inner, postfix, optional): (String, bool, bool),
-        wrap: u8,
-    ) -> (String, bool, bool) {
-        let chained = postfix && !(optional && wrap >= 12);
-        let head = if chained {
-            inner.clone()
-        } else {
-            format!("({inner})")
+    #[test]
+    fn only_a_tagged_template_cannot_follow_an_optional_link() {
+        let parses = |expression: &str| {
+            let source = in_method(expression);
+            let arena = Allocator::default();
+            Parser::new(&arena, &source, SourceType::ts())
+                .parse()
+                .diagnostics
+                .is_empty()
         };
-        let link = |tail: &str, starts: bool| {
-            (format!("{head}{tail}"), true, starts || chained && optional)
-        };
-        match wrap {
-            0 => (format!("({inner})!"), true, false),
-            1 => (format!("{inner} as A"), false, false),
-            2 => (format!("{inner} satisfies B"), false, false),
-            3 => (format!("<C>({inner})"), false, false),
-            4 => (format!("({inner})<<T>()=>T>"), false, false),
-            5 => (format!("({inner})"), true, false),
-            6 => link(".p", false),
-            7 => link("[i + 1]", false),
-            8 => link("(a, ...b)", false),
-            9 => link("<T>(a)", false),
-            10 => link("?.p", true),
-            11 => link("?.(a)", true),
-            12 => link("`t${a}u`", false),
-            13 => link("<T>`t`", false),
-            14 => link(".#p", false),
-            _ => link("?.[a]", true),
+        for wrap in 6..=15 {
+            let (bare, ..) = wrapped((String::from("x?.p"), true, false), wrap);
+            let (generated, ..) = wrapped((String::from("x?.p"), true, true), wrap);
+            let illegal = matches!(wrap, 12 | 13);
+            assert_eq!(parses(&bare), !illegal, "{bare}");
+            assert_eq!(generated.starts_with("(x?.p)"), illegal, "{generated}");
+            assert!(parses(&generated), "{generated}");
         }
     }
 

@@ -171,19 +171,31 @@ fn deep_link_chains_are_analyzed_whole() {
     assert_eq!(chain_rows(&private(200_000)), chain_rows(&private(12)));
 }
 
+/// `analyze::tests` pins the copies in `analyze::test_support` to the same
+/// literals.
 #[test]
-fn a_mixed_link_chain_has_the_checked_shape() {
+fn the_deep_runs_and_chains_have_the_checked_shapes() {
     assert_eq!(
-        common::deep_link_chains(14)[common::MIXED_CHAIN],
-        "`a`!`a`!.p!()[0]!?.p.p!()[0]"
+        common::deep_wrapper_runs(7),
+        [
+            "!!!!!!!",
+            " as number as number as number as number as number as number as number",
+            " satisfies number satisfies number satisfies number satisfies number \
+             satisfies number satisfies number satisfies number",
+            "<<T>()=>T><<T>()=>T><<T>()=>T><<T>()=>T><<T>()=>T><<T>()=>T><<T>()=>T>",
+            "!!<<T>()=>T><<T>()=>T> as number satisfies number as number",
+        ]
     );
-}
-
-#[test]
-fn a_mixed_wrapper_run_has_the_checked_shape() {
     assert_eq!(
-        common::deep_wrapper_runs(7)[common::MIXED_RUN],
-        "!!<<T>()=>T><<T>()=>T> as number satisfies number as number"
+        common::deep_link_chains(14),
+        [
+            ".p.p.p.p.p.p.p.p.p.p.p.p.p.p",
+            "()()()()()()()()()()()()()()",
+            "[0][0][0][0][0][0][0][0][0][0][0][0][0][0]",
+            "?.p?.p?.p?.p?.p?.p?.p?.p?.p?.p?.p?.p?.p?.p",
+            "`a``a``a``a``a``a``a``a``a``a``a``a``a``a`",
+            "`a`!`a`!.p!()[0]!?.p.p!()[0]",
+        ]
     );
 }
 

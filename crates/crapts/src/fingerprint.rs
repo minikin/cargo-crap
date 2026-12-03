@@ -323,7 +323,7 @@ mod tests {
 
     #[test]
     fn literals_under_deep_wrapper_runs_are_decoded_without_recursion() {
-        for run in crate::analyze::deep_wrapper_runs(100_000) {
+        for run in crate::analyze::test_support::deep_wrapper_runs(100_000) {
             let source = format!("const v = \"\\u0061\"{run};");
             let allocator = oxc_allocator::Allocator::default();
             let parsed =
@@ -341,7 +341,7 @@ mod tests {
 
     #[test]
     fn literals_under_deep_link_chains_are_decoded_without_recursion() {
-        for chain in crate::analyze::deep_link_chains(100_000) {
+        for chain in crate::analyze::test_support::deep_link_chains(100_000) {
             let source = format!("const v = \"\\u0061\"{chain};");
             let allocator = oxc_allocator::Allocator::default();
             let parsed =

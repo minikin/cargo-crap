@@ -162,14 +162,14 @@ pub fn validated_delta(bytes: &[u8]) -> Value {
     validated(bytes, &DELTA, "/crapts/delta-v1.json")
 }
 
-pub const MIXED_RUN: usize = 4;
-
 /// Wrapper runs the parser builds in a loop, each with `depth` wrappers:
-/// postfix `!`, `as`, `satisfies`, instantiations, and at `MIXED_RUN` a
-/// mixed run. The mixed run puts its `!`s first, since a `!` after a cast's
-/// type parses as a postfix type operator. `analyze::tests` checks the
-/// parsed shape of the same run, pinned by
-/// `analysis::a_mixed_wrapper_run_has_the_checked_shape`.
+/// postfix `!`, `as`, `satisfies`, instantiations, and last a mixed run of
+/// `depth / 3` `!`s, as many instantiations and casts for the rest. The
+/// mixed run puts its `!`s first, since a `!` after a cast's type parses as
+/// a postfix type operator. `analyze::test_support` builds the same runs,
+/// and `analyze::tests` checks the parsed shape of the mixed one.
+/// `analysis::the_deep_runs_and_chains_have_the_checked_shapes` pins every
+/// entry to the literals that `analyze::tests` pins the other copy to.
 pub fn deep_wrapper_runs(depth: usize) -> [String; 5] {
     let third = depth / 3;
     let casts: String = [" as number", " satisfies number"]
@@ -186,14 +186,14 @@ pub fn deep_wrapper_runs(depth: usize) -> [String; 5] {
     ]
 }
 
-pub const MIXED_CHAIN: usize = 5;
-
 /// Member, call, index, optional and tagged-template chains of `depth`
-/// links, which the parser builds in a loop, and at `MIXED_CHAIN` a mixed
-/// chain. The mixed chain puts its tagged templates first, since a template
-/// after `?.` does not parse, and interleaves `!` with every other link.
-/// `analyze::tests` builds the same chains, pinned by
-/// `analysis::a_mixed_link_chain_has_the_checked_shape`.
+/// links, which the parser builds in a loop, and last a mixed chain of
+/// `depth` links and `!`s. The mixed chain opens with `depth / 6` tagged
+/// templates, each followed by a `!`, since a template after `?.` does not
+/// parse, and cycles through `.p ! () [0] ! ?.p` for the rest, so about two
+/// in five of its nodes are `!`s. `analyze::test_support` builds the same
+/// chains, pinned with these by
+/// `analysis::the_deep_runs_and_chains_have_the_checked_shapes`.
 pub fn deep_link_chains(depth: usize) -> [String; 6] {
     let pairs = depth / 6;
     let links: String = [".p", "!", "()", "[0]", "!", "?.p"]

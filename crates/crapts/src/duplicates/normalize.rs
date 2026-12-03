@@ -31,32 +31,14 @@ pub(crate) fn collect(
     arena: &Allocator,
     tokens: &[Token],
 ) -> Vec<FunctionPrint> {
-    collect_with::<true>(program, rows, lines, arena, tokens)
+    prints(Shapes::new(rows, lines, arena, tokens), program, rows)
 }
 
-/// `RUNS` false walks every link recursively, as the reference the stack
-/// walk is tested against.
-fn collect_with<const RUNS: bool>(
+fn prints(
+    mut visitor: Shapes<'_>,
     program: &Program<'_>,
     rows: &[Row],
-    lines: &LineIndex,
-    arena: &Allocator,
-    tokens: &[Token],
 ) -> Vec<FunctionPrint> {
-    let mut visitor = Shapes::<RUNS> {
-        arena,
-        tokens,
-        lines,
-        regions: BTreeMap::new(),
-        trees: (0..rows.len()).map(|_| Tree::default()).collect(),
-        owner: None,
-        nested: BTreeSet::new(),
-    };
-    for (index, row) in rows.iter().enumerate() {
-        for span in &row.body_regions {
-            visitor.regions.insert((span.start, span.end), index);
-        }
-    }
     visitor.visit_program(program);
     rows.iter()
         .zip(visitor.trees)
@@ -84,7 +66,7 @@ pub(crate) fn last_line(span: SourceSpan) -> u32 {
     }
 }
 
-struct Shapes<'s, const RUNS: bool> {
+struct Shapes<'s> {
     arena: &'s Allocator,
     tokens: &'s [Token],
     lines: &'s LineIndex,
@@ -92,9 +74,40 @@ struct Shapes<'s, const RUNS: bool> {
     trees: Vec<Tree>,
     owner: Option<usize>,
     nested: BTreeSet<(usize, usize)>,
+    /// Walks every link recursively, as the reference the stack walk is
+    /// tested against.
+    #[cfg(test)]
+    recursive: bool,
 }
 
-impl<const RUNS: bool> Shapes<'_, RUNS> {
+impl<'s> Shapes<'s> {
+    fn new(
+        rows: &[Row],
+        lines: &'s LineIndex,
+        arena: &'s Allocator,
+        tokens: &'s [Token],
+    ) -> Self {
+        let mut regions = BTreeMap::new();
+        for (index, row) in rows.iter().enumerate() {
+            for span in &row.body_regions {
+                regions.insert((span.start, span.end), index);
+            }
+        }
+        Self {
+            arena,
+            tokens,
+            lines,
+            regions,
+            trees: (0..rows.len()).map(|_| Tree::default()).collect(),
+            owner: None,
+            nested: BTreeSet::new(),
+            #[cfg(test)]
+            recursive: false,
+        }
+    }
+}
+
+impl Shapes<'_> {
     fn region(
         &self,
         span: Span,
@@ -273,15 +286,36 @@ enum LinkStep<'a, 'b> {
     Leave(Slot<'a, 'b>),
 }
 
-impl<'a, const RUNS: bool> Shapes<'_, RUNS> {
+impl<'a> Shapes<'_> {
+    /// Whether the link whose object, callee or tag is `head` takes
+    /// `walk_links`.
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "only the test reference reads `self`")
+    )]
+    fn takes_link_stack(
+        &self,
+        head: &Expression<'_>,
+    ) -> bool {
+        #[cfg(test)]
+        if self.recursive {
+            return false;
+        }
+        starts_link_run(head)
+    }
+
     /// Walks a run of links as `runtime_nodes!` would, one tree node per
     /// link, without a recursive call per link. Oxc builds a member, call
     /// or tagged-template chain in a loop, so it can nest deeper than a
-    /// recursive walk survives.
+    /// recursive walk survives. Never inlined, so that the frame of the
+    /// link's `visit_*` stays as small as the default walk's.
+    #[inline(never)]
     fn walk_links<'b>(
         &mut self,
         first: Wrapper<'a, 'b>,
     ) {
+        #[cfg(test)]
+        crate::analyze::stack_walks::count(&crate::analyze::stack_walks::LINK_RUNS);
         let mut work = Vec::new();
         self.enter_link(first, &mut work);
         while let Some(step) = work.pop() {
@@ -303,6 +337,9 @@ impl<'a, const RUNS: bool> Shapes<'_, RUNS> {
         link: Wrapper<'a, 'b>,
         work: &mut Vec<LinkStep<'a, 'b>>,
     ) {
+        // `LinkStep::Leave` keeps only what follows the head, which holds
+        // because no link leads with a type.
+        debug_assert!(!matches!(link.slot, Slot::Lead(_)));
         self.open(link_tag(link.kind));
         work.push(LinkStep::Leave(link.slot));
         work.push(LinkStep::Head(link.inner));
@@ -315,7 +352,7 @@ impl<'a, const RUNS: bool> Shapes<'_, RUNS> {
 macro_rules! link_nodes {
     ([] $($visit:ident, $walk:ident, $node:ident, $head:ident, $new:ident, $n:ident => $slot:expr;)*) => {$(
         fn $visit(&mut self, node: &ast::$node<'a>) {
-            if RUNS && starts_link_run(&node.$head) {
+            if self.takes_link_stack(&node.$head) {
                 self.walk_links(Wrapper::$new(self, node));
             } else {
                 self.open(tags::node(AstKind::$node(self.alloc(node)), stringify!($node)));
@@ -326,7 +363,7 @@ macro_rules! link_nodes {
     )*};
 }
 
-impl<'a, const RUNS: bool> Visit<'a> for Shapes<'_, RUNS> {
+impl<'a> Visit<'a> for Shapes<'_> {
     crate::analyze::link_kinds!((link_nodes));
 
     runtime_nodes! {
@@ -898,12 +935,17 @@ impl<'a, const RUNS: bool> Visit<'a> for Shapes<'_, RUNS> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analyze::tests::{LINK_ENTRIES, in_method, wrapper_sources};
+    use crate::analyze::test_support::{LINK_ENTRIES, in_method, wrapper_sources};
     use cargo_crap_core::duplicates::model::Fingerprint;
     use oxc_parser::{Parser, config::TokensParserConfig};
     use oxc_span::SourceType;
 
-    fn shapes<const RUNS: bool>(source: &str) -> Vec<(usize, BTreeSet<Fingerprint>)> {
+    /// The node count and prints of each function in `source`, walked by
+    /// the stack walk or, when `recursive`, by the recursive reference.
+    fn shapes(
+        source: &str,
+        recursive: bool,
+    ) -> Vec<(usize, BTreeSet<Fingerprint>)> {
         let rows = crate::analyze(
             std::path::Path::new("links.ts"),
             source.as_bytes(),
@@ -917,7 +959,9 @@ mod tests {
             .parse();
         assert!(parsed.diagnostics.is_empty(), "{source}");
         let lines = LineIndex::new(source);
-        collect_with::<RUNS>(&parsed.program, &rows, &lines, &arena, &parsed.tokens)
+        let mut visitor = Shapes::new(&rows, &lines, &arena, &parsed.tokens);
+        visitor.recursive = recursive;
+        prints(visitor, &parsed.program, &rows)
             .into_iter()
             .map(|print| (print.node_count, print.prints))
             .collect()
@@ -936,8 +980,8 @@ mod tests {
         ];
         for expression in runs.into_iter().chain(LINK_ENTRIES) {
             let source = in_method(expression);
-            let stacked = shapes::<true>(&source);
-            assert_eq!(stacked, shapes::<false>(&source), "{source}");
+            let stacked = shapes(&source, false);
+            assert_eq!(stacked, shapes(&source, true), "{source}");
             assert!(stacked[0].0 > 10, "{source}");
         }
     }
@@ -946,7 +990,32 @@ mod tests {
         #[test]
         fn the_link_walk_normalizes_as_the_recursive_one(run in wrapper_sources()) {
             let source = in_method(&run);
-            proptest::prop_assert_eq!(shapes::<true>(&source), shapes::<false>(&source), "{}", source);
+            proptest::prop_assert_eq!(shapes(&source, false), shapes(&source, true), "{}", source);
+        }
+    }
+
+    /// The comparison above means nothing if the reference also takes the
+    /// stack, and `only_a_run_of_three_links_takes_the_stack` checks the
+    /// run test but not that the visitors consult it.
+    #[test]
+    fn only_a_run_of_three_links_enters_the_link_walk() {
+        let link_walks = |source: &str, recursive: bool| {
+            crate::analyze::stack_walks::during(|| {
+                shapes(&in_method(source), recursive);
+            })
+            .1
+        };
+        for (two, three) in [
+            ("x.p.p", "x.p.p.p"),
+            ("x()()", "x()()()"),
+            ("x[0][0]", "x[0][0][0]"),
+            ("x`a``a`", "x`a``a``a`"),
+            ("x.#p.#p", "x.#p.#p.#p"),
+            ("x.p!.p", "x.p!.p!.p"),
+        ] {
+            assert_eq!(link_walks(two, false), 0, "{two}");
+            assert_eq!(link_walks(three, true), 0, "{three}");
+            assert!(link_walks(three, false) > 0, "{three}");
         }
     }
 
