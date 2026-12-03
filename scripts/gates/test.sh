@@ -65,9 +65,10 @@ export CARGO_TERM_COLOR=never
 
 # git in the fixtures reads no user, system, template or inherited config, no
 # system or user attributes and no user excludes file, and drops inherited
-# repository, attribute-source and new-repository overrides, so a signing
-# key, an ignore pattern, GIT_DIR, a default hash or a diff.renames setting
-# on the machine cannot change what a case sees. The Action's fixtures do the
+# repository, attribute-source, new-repository, namespace, pathspec,
+# replace-object, index-version, external-diff, ceiling, shallow and graft overrides, so a
+# signing key, an ignore pattern, GIT_DIR, a default hash or a diff.renames
+# setting on the machine cannot change what a case sees. The Action's fixtures do the
 # same in scripts/action/isolated-git.sh, which this job's change filter does
 # not watch.
 mkdir -p "$scratch/git-template"
@@ -75,12 +76,16 @@ fixture_git() {
     (
         unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
             GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_REFERENCE_BACKEND GIT_CONFIG GIT_CONFIG_PARAMETERS \
-            GIT_ATTR_SOURCE GIT_DEFAULT_HASH GIT_DEFAULT_REF_FORMAT
+            GIT_ATTR_SOURCE GIT_DEFAULT_HASH GIT_DEFAULT_REF_FORMAT \
+            GIT_NAMESPACE GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS \
+            GIT_ICASE_PATHSPECS GIT_NO_REPLACE_OBJECTS GIT_INDEX_VERSION GIT_EXTERNAL_DIFF GIT_CEILING_DIRECTORIES \
+            GIT_SHALLOW_FILE GIT_GRAFT_FILE
         # Nothing creates $scratch/absent, and git reads a missing file as empty.
         GIT_CONFIG_GLOBAL="$scratch/absent/config" GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 \
-            GIT_TEMPLATE_DIR="$scratch/git-template" GIT_CONFIG_COUNT=2 \
+            GIT_TEMPLATE_DIR="$scratch/git-template" GIT_CONFIG_COUNT=3 \
             GIT_CONFIG_KEY_0=core.excludesFile GIT_CONFIG_VALUE_0="$scratch/absent/ignore" \
             GIT_CONFIG_KEY_1=core.attributesFile GIT_CONFIG_VALUE_1="$scratch/absent/attributes" \
+            GIT_CONFIG_KEY_2=core.fsmonitor GIT_CONFIG_VALUE_2=false \
             GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.invalid \
             GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.invalid \
             git "$@"
@@ -90,8 +95,9 @@ fixture_git() {
 # Exports every route by which a caller's environment reaches git, each aimed
 # at something a fixture must not see: a marker key in every config source,
 # a failing signer, a `*.rs` ignore, a `hostile` attribute, repository and
-# attribute-source overrides that do not exist, and sha256 and reftable
-# defaults for new repositories.
+# attribute-source overrides that do not exist, namespace, pathspec,
+# replace-object, index-version, external-diff, ceiling, shallow and graft settings, and
+# sha256 and reftable defaults for new repositories.
 hostile_git_env() {
     local h="$1" source
     mkdir -p "$h/xdg/git" "$h/template"
@@ -107,6 +113,10 @@ hostile_git_env() {
         GIT_OBJECT_DIRECTORY="$h/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$h/alternates" \
         GIT_REFERENCE_BACKEND=no-such-backend GIT_ATTR_SOURCE=no-such-tree \
         GIT_DEFAULT_HASH=sha256 GIT_DEFAULT_REF_FORMAT=reftable \
+        GIT_NAMESPACE=hostile GIT_LITERAL_PATHSPECS=1 GIT_GLOB_PATHSPECS=1 GIT_NOGLOB_PATHSPECS=1 \
+        GIT_ICASE_PATHSPECS=1 GIT_NO_REPLACE_OBJECTS=1 GIT_INDEX_VERSION=4 GIT_EXTERNAL_DIFF=false \
+        GIT_CEILING_DIRECTORIES="$h/ceiling" GIT_SHALLOW_FILE="$h/shallow" GIT_GRAFT_FILE="$h/graft" \
+        GIT_CONFIG_NOSYSTEM=0 \
         GIT_CONFIG_PARAMETERS="'fixture.hostile'='parameters' 'commit.gpgsign'='true' 'gpg.program'='false'"
 }
 probe="$(cd "$scratch" && pwd -P)/probe"
@@ -116,6 +126,8 @@ hash=sha1
 reftable=no
 gitdir=$probe/.git
 system-attributes=
+exported=
+fsmonitor=false
 ignored=
 attribute=x.rs: hostile: unspecified
 committed" \
@@ -125,7 +137,11 @@ committed" \
         echo "hash=$(fixture_git -C "$probe" rev-parse --show-object-format 2>&1)" &&
         echo "reftable=$([ -e "$probe/.git/reftable" ] && echo yes || echo no)" &&
         echo "gitdir=$(cd "$probe" && fixture_git rev-parse --absolute-git-dir 2>&1)" &&
-        echo "system-attributes=$(fixture_git var GIT_ATTR_SYSTEM 2>&1)" &&
+        # Git before 2.42 lists no GIT_ATTR_SYSTEM line, so there this row checks nothing.
+        echo "system-attributes=$(fixture_git var -l 2>&1 | sed -n '/^GIT_ATTR_SYSTEM=/p')" &&
+        echo "exported=$(fixture_git -C "$probe" -c 'alias.env=!env' env 2>&1 |
+            sed -nE '/^(GIT_NAMESPACE|GIT_[A-Z]*_PATHSPECS|GIT_NO_REPLACE_OBJECTS|GIT_INDEX_VERSION|GIT_EXTERNAL_DIFF|GIT_CEILING_DIRECTORIES|GIT_SHALLOW_FILE|GIT_GRAFT_FILE)=/p')" &&
+        echo "fsmonitor=$(fixture_git -C "$probe" config core.fsmonitor 2>&1)" &&
         echo "ignored=$(fixture_git -C "$probe" check-ignore x.rs 2>&1)" &&
         echo "attribute=$(fixture_git -C "$probe" check-attr hostile -- x.rs 2>&1)" &&
         fixture_git -C "$probe" commit -q --allow-empty -m probe 2>&1 && echo committed) )"

@@ -27,7 +27,7 @@ class TriageBudget(ActionTest):
         self.addCleanup(server.shutdown)
         self.project = self.project / "shop"
         base = scenarios.budget_history(self.project)
-        self.assertEqual(len(scenarios.groups(BINARY, self.project)), 5)
+        self.assertEqual(len(scenarios.groups(BINARY, self.project, self.env)), 5)
         cache = self.temp / "cold cache"
         trace = self.temp / "project-commands"
         self.env.update(INPUT_BASE=base, INPUT_COVERAGE_COMMAND="bash cover.sh", INPUT_COVERAGE_FILE="coverage.info",

@@ -237,28 +237,47 @@ fn describe(args: &[OsString]) -> String {
     command
 }
 
-/// Variables that would point Git at another repository, index or object
-/// store than the one under `dir`.
-const REPOSITORY_OVERRIDES: [&str; 6] = [
+/// Inherited variables that would point Git at another repository, index,
+/// object or reference store, rewrite the history it reads, or turn on
+/// pathspec magic. Git refuses glob and icase magic beside
+/// `--literal-pathspecs`, and `check-ignore` refuses every pathspec setting.
+/// `GIT_DIFF_OPTS=--unified=<n>` would override `-U0`.
+const INHERITED: [&str; 16] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
     "GIT_COMMON_DIR",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_REFERENCE_BACKEND",
+    "GIT_SHALLOW_FILE",
+    "GIT_GRAFT_FILE",
+    "GIT_PREFIX",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+    "GIT_DIFF_OPTS",
 ];
+
+/// Drops the inherited variables that would make `git` read another
+/// repository or history than the one under its working directory, or
+/// refuse or reinterpret a path it is given. Every front end that runs Git
+/// on the user's worktree applies it.
+pub fn scrub(command: &mut Command) -> &mut Command {
+    for name in INHERITED {
+        command.env_remove(name);
+    }
+    command
+}
 
 fn command(
     program: &str,
     dir: &Path,
 ) -> Command {
     let mut command = Command::new(program);
-    for name in REPOSITORY_OVERRIDES {
-        command.env_remove(name);
-    }
-    // `GIT_DIFF_OPTS=--unified=<n>` would override `-U0`.
-    command.env_remove("GIT_DIFF_OPTS");
-    command
+    scrub(&mut command)
         .args([
             "--literal-pathspecs",
             "-c",
@@ -1245,7 +1264,8 @@ mod tests {
         code: i32,
         stdout: &[u8],
     ) -> Ran {
-        let status = Command::new(GIT)
+        let scratch = TempDir::new().expect("temp dir");
+        let status = isolate_git(&mut Command::new(GIT), scratch.path())
             .args(["-c", &format!("alias.exit=!exit {code}"), "exit"])
             .output()
             .expect("run git")
@@ -1258,6 +1278,37 @@ mod tests {
                 stderr: b"why\n".to_vec(),
             },
         }
+    }
+
+    #[test]
+    fn every_command_drops_inherited_variables_that_redirect_or_reinterpret_git() {
+        let git = command(GIT, Path::new("."));
+        let removed: BTreeSet<&OsStr> = git
+            .get_envs()
+            .filter_map(|(name, value)| value.is_none().then_some(name))
+            .collect();
+        let expected: BTreeSet<&OsStr> = [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_REFERENCE_BACKEND",
+            "GIT_SHALLOW_FILE",
+            "GIT_GRAFT_FILE",
+            "GIT_PREFIX",
+            "GIT_IMPLICIT_WORK_TREE",
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
+            "GIT_DIFF_OPTS",
+        ]
+        .into_iter()
+        .map(OsStr::new)
+        .collect();
+        assert_eq!(removed, expected);
     }
 
     #[test]
@@ -1373,9 +1424,10 @@ mod tests {
     }
 
     /// Inherited variables a fixture's `git` drops: repository overrides,
-    /// config injected by the caller, an attribute source and defaults for
-    /// new repositories.
-    const FIXTURE_GIT_OVERRIDES: [&str; 13] = [
+    /// config injected by the caller, an attribute source, defaults for new
+    /// repositories, and namespace, pathspec, replace-object, index-version,
+    /// external-diff, ceiling, shallow and graft settings.
+    const FIXTURE_GIT_OVERRIDES: [&str; 24] = [
         "GIT_DIR",
         "GIT_WORK_TREE",
         "GIT_INDEX_FILE",
@@ -1389,6 +1441,17 @@ mod tests {
         "GIT_ATTR_SOURCE",
         "GIT_DEFAULT_HASH",
         "GIT_DEFAULT_REF_FORMAT",
+        "GIT_NAMESPACE",
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_INDEX_VERSION",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_SHALLOW_FILE",
+        "GIT_GRAFT_FILE",
     ];
 
     /// Makes a fixture's `git` read no user, system, template or inherited
@@ -1409,18 +1472,41 @@ mod tests {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_TEMPLATE_DIR", template)
-            .env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_COUNT", "3")
             .env("GIT_CONFIG_KEY_0", "core.excludesFile")
             .env("GIT_CONFIG_VALUE_0", absent.join("ignore"))
             .env("GIT_CONFIG_KEY_1", "core.attributesFile")
             .env("GIT_CONFIG_VALUE_1", absent.join("attributes"))
+            // A host's file-system monitor would add a round trip to every fixture command.
+            .env("GIT_CONFIG_KEY_2", "core.fsmonitor")
+            .env("GIT_CONFIG_VALUE_2", "false")
+    }
+
+    /// The overrides from `GIT_NAMESPACE` on leave no other trace in the probe,
+    /// so it reads them from the environment Git hands an alias.
+    const UNSET_ONLY: &[&str] = FIXTURE_GIT_OVERRIDES.split_at(13).1;
+
+    /// The lines of `output` that assign one of `names`.
+    fn assignments(
+        output: &str,
+        names: &[&str],
+    ) -> String {
+        output
+            .lines()
+            .filter(|line| {
+                line.split_once('=')
+                    .is_some_and(|(name, _)| names.contains(&name))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// Every route by which a caller's environment reaches Git, each aimed at
     /// something a fixture must not see: a marker key in every config source,
     /// a failing signer, a `*.rs` ignore, a `hostile` attribute, repository
-    /// and attribute-source overrides that do not exist, and sha256 and
-    /// reftable defaults for new repositories.
+    /// and attribute-source overrides that do not exist, namespace, pathspec,
+    /// replace-object, index-version, external-diff, ceiling, shallow and graft settings,
+    /// and sha256 and reftable defaults for new repositories.
     fn hostile_git_env(dir: &Path) -> Vec<(&'static str, OsString)> {
         fs::create_dir_all(dir.join("xdg/git")).expect("xdg dir");
         fs::create_dir_all(dir.join("template")).expect("template dir");
@@ -1449,6 +1535,18 @@ mod tests {
             ("GIT_ATTR_SOURCE", "no-such-tree".into()),
             ("GIT_DEFAULT_HASH", "sha256".into()),
             ("GIT_DEFAULT_REF_FORMAT", "reftable".into()),
+            ("GIT_NAMESPACE", "hostile".into()),
+            ("GIT_LITERAL_PATHSPECS", "1".into()),
+            ("GIT_GLOB_PATHSPECS", "1".into()),
+            ("GIT_NOGLOB_PATHSPECS", "1".into()),
+            ("GIT_ICASE_PATHSPECS", "1".into()),
+            ("GIT_NO_REPLACE_OBJECTS", "1".into()),
+            ("GIT_INDEX_VERSION", "4".into()),
+            ("GIT_EXTERNAL_DIFF", "false".into()),
+            ("GIT_CEILING_DIRECTORIES", path("ceiling")),
+            ("GIT_SHALLOW_FILE", path("shallow")),
+            ("GIT_GRAFT_FILE", path("graft")),
+            ("GIT_CONFIG_NOSYSTEM", "0".into()),
             (
                 "GIT_CONFIG_PARAMETERS",
                 "'fixture.hostile'='parameters' 'commit.gpgsign'='true' 'gpg.program'='false'"
@@ -1487,7 +1585,17 @@ mod tests {
                 (probe.join(".git").is_dir() && !dir.path().join("hostile/elsewhere.git").exists())
                     .to_string(),
             ),
-            ("system attributes", git(&["var", "GIT_ATTR_SYSTEM"])),
+            // Read from the listing: Git before 2.42 refuses `git var GIT_ATTR_SYSTEM`,
+            // and its listing has no such line, so there the row checks nothing.
+            (
+                "system attributes",
+                assignments(&git(&["var", "-l"]), &["GIT_ATTR_SYSTEM"]),
+            ),
+            (
+                "exported",
+                assignments(&git(&["-c", "alias.env=!env", "env"]), UNSET_ONLY),
+            ),
+            ("fsmonitor", git(&["config", "core.fsmonitor"])),
             ("ignored", git(&["check-ignore", "x.rs"])),
             ("attribute", git(&["check-attr", "hostile", "--", "x.rs"])),
             (
@@ -1512,6 +1620,8 @@ mod tests {
             ("reftable", "false"),
             ("repository here", "true"),
             ("system attributes", ""),
+            ("exported", ""),
+            ("fsmonitor", "false"),
             ("ignored", ""),
             ("attribute", "x.rs: hostile: unspecified"),
             ("commit", ""),

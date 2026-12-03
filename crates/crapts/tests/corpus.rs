@@ -684,7 +684,7 @@ fn run_corpus_with_summary(
     verify_checkout(corpus_dir, expected_pin)?;
     let temp_coverage = decompress_coverage(&fixture_dir.join("coverage-final.json.gz"))?;
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_crapts"));
+    let mut command = common::crapts();
     command
         .current_dir(corpus_dir)
         .arg(".")
@@ -920,11 +920,11 @@ fn fixture_commits_ignore_inherited_config_that_demands_a_failing_signer() {
         .env("GIT_DIR", dir.path().join("elsewhere.git"))
         // Past the entries the isolation writes, so only an inherited count
         // reaches them.
-        .env("GIT_CONFIG_COUNT", "4")
-        .env("GIT_CONFIG_KEY_2", "commit.gpgsign")
-        .env("GIT_CONFIG_VALUE_2", "true")
-        .env("GIT_CONFIG_KEY_3", "gpg.program")
-        .env("GIT_CONFIG_VALUE_3", "false")
+        .env("GIT_CONFIG_COUNT", "5")
+        .env("GIT_CONFIG_KEY_3", "commit.gpgsign")
+        .env("GIT_CONFIG_VALUE_3", "true")
+        .env("GIT_CONFIG_KEY_4", "gpg.program")
+        .env("GIT_CONFIG_VALUE_4", "false")
         .env(
             "GIT_CONFIG_PARAMETERS",
             "'commit.gpgsign'='true' 'gpg.program'='false'",
@@ -2351,4 +2351,56 @@ proptest! {
             );
         }
     }
+}
+
+/// The checkout creates and fetches into a new repository, so the caller's
+/// repository location, config and templates must neither redirect nor
+/// configure it. The local origin lacks the pinned commit, so the fetch
+/// fails after the repository is set up.
+#[cfg(unix)]
+#[test]
+fn the_corpus_checkout_ignores_the_callers_git_environment() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let origin = dir.path().join("origin.git");
+    assert!(
+        common::git()
+            .args(["init", "--bare", "-q"])
+            .arg(&origin)
+            .status()
+            .expect("git init")
+            .success()
+    );
+    let template = dir.path().join("template");
+    fs::create_dir(&template).expect("template");
+    let hostile = "[fixture]\n\thostile = config\n";
+    fs::write(template.join("config"), hostile).expect("template config");
+    let global = dir.path().join("global");
+    fs::write(&global, hostile).expect("global config");
+    let target = dir.path().join("excalidraw");
+    let output = Command::new("bash")
+        .arg(workspace_root().join("scripts/corpus/checkout.sh"))
+        .arg(&target)
+        .env("CRAPTS_CORPUS_REPO_URL", &origin)
+        .env("GIT_DIR", dir.path().join("elsewhere.git"))
+        .env("GIT_CONFIG_GLOBAL", &global)
+        .env("GIT_TEMPLATE_DIR", &template)
+        .env("GIT_CONFIG_PARAMETERS", "'fixture.hostile'='parameters'")
+        .output()
+        .expect("checkout.sh");
+    assert!(!output.status.success());
+    assert!(!dir.path().join("elsewhere.git").exists());
+    let config = |args: &[&str]| {
+        let out = common::git()
+            .current_dir(&target)
+            .arg("config")
+            .args(args)
+            .output()
+            .expect("git config");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    assert_eq!(config(&["--get-all", "fixture.hostile"]), "");
+    assert_eq!(
+        config(&["remote.origin.url"]),
+        origin.to_str().expect("utf-8")
+    );
 }

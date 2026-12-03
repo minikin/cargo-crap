@@ -1285,8 +1285,95 @@ mod worktree_scope_tests {
     use super::*;
     use std::ffi::OsString;
 
+    /// Inherited variables that would send a fixture's `git` elsewhere,
+    /// inject config or change how a repository is laid out or read.
+    const GIT_ENVIRONMENT_OVERRIDES: [&str; 24] = [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_REFERENCE_BACKEND",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_ATTR_SOURCE",
+        "GIT_DEFAULT_HASH",
+        "GIT_DEFAULT_REF_FORMAT",
+        "GIT_NAMESPACE",
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_INDEX_VERSION",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_SHALLOW_FILE",
+        "GIT_GRAFT_FILE",
+    ];
+
+    const ISOLATED: &str = "CRAPTS_SCOPE_TEST_ISOLATED";
+
+    /// Makes `git` read no user, system, template or inherited config, no
+    /// system or user attributes and no user excludes file. `scratch` must
+    /// outlive the command and sit outside any scanned directory.
+    fn isolate_git<'a>(
+        command: &'a mut std::process::Command,
+        scratch: &Path,
+    ) -> &'a mut std::process::Command {
+        let template = scratch.join("template");
+        fs::create_dir_all(&template).unwrap();
+        // Never created: Git reads a missing file as empty.
+        let absent = scratch.join("absent");
+        for name in GIT_ENVIRONMENT_OVERRIDES {
+            command.env_remove(name);
+        }
+        command
+            .env("GIT_CONFIG_GLOBAL", absent.join("config"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("GIT_TEMPLATE_DIR", template)
+            .env("GIT_CONFIG_COUNT", "3")
+            .env("GIT_CONFIG_KEY_0", "core.excludesFile")
+            .env("GIT_CONFIG_VALUE_0", absent.join("ignore"))
+            .env("GIT_CONFIG_KEY_1", "core.attributesFile")
+            .env("GIT_CONFIG_VALUE_1", absent.join("attributes"))
+            // A host's file-system monitor would add a round trip to every fixture command.
+            .env("GIT_CONFIG_KEY_2", "core.fsmonitor")
+            .env("GIT_CONFIG_VALUE_2", "false")
+    }
+
+    /// Discovery runs in this process and inherits its environment, so the
+    /// test runs again in a child whose Git reads no user or system config:
+    /// a global ignore of `*.ts` cannot hide a fixture source. True in that
+    /// child.
+    fn isolated(test: &str) -> bool {
+        if std::env::var_os(ISOLATED).is_some() {
+            return true;
+        }
+        let scratch = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        let output = isolate_git(&mut child, scratch.path())
+            .args([test, "--exact", "--test-threads=1"])
+            .env(ISOLATED, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("running 1 test"), "{test}: {stdout}");
+        assert!(
+            output.status.success(),
+            "{test}: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    /// The scratch directory sits outside `path`, so discovery never sees it.
     fn git_init(path: &Path) {
-        let status = std::process::Command::new("git")
+        let scratch = tempfile::tempdir().unwrap();
+        let status = isolate_git(&mut std::process::Command::new("git"), scratch.path())
             .args(["init", "-q"])
             .current_dir(path)
             .status()
@@ -1316,6 +1403,15 @@ mod worktree_scope_tests {
 
     #[test]
     fn config_rules_use_the_config_directory_and_flag_rules_the_invocation_directory() {
+        fn here() {}
+        let test = std::any::type_name_of_val(&here)
+            .strip_suffix("::here")
+            .and_then(|path| path.split_once("::"))
+            .unwrap()
+            .1;
+        if !isolated(test) {
+            return;
+        }
         let repo = tempfile::tempdir().unwrap();
         git_init(repo.path());
         fs::write(

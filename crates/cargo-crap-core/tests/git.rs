@@ -8,7 +8,7 @@ use tempfile::TempDir;
 
 const ISOLATED: &str = "CARGO_CRAP_GIT_TEST_ISOLATED";
 
-const GIT_ENVIRONMENT_OVERRIDES: [&str; 13] = [
+const GIT_ENVIRONMENT_OVERRIDES: [&str; 24] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -22,6 +22,17 @@ const GIT_ENVIRONMENT_OVERRIDES: [&str; 13] = [
     "GIT_ATTR_SOURCE",
     "GIT_DEFAULT_HASH",
     "GIT_DEFAULT_REF_FORMAT",
+    "GIT_NAMESPACE",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_INDEX_VERSION",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_SHALLOW_FILE",
+    "GIT_GRAFT_FILE",
 ];
 
 // An empty directory rather than an empty `GIT_TEMPLATE_DIR`: Windows
@@ -34,8 +45,10 @@ static GIT_TEMPLATE: LazyLock<PathBuf> = LazyLock::new(|| {
 
 /// Makes `git` read no user, system, template or inherited config, no
 /// system or user attributes and no user excludes file, and drops inherited
-/// repository, attribute-source and new-repository overrides. The crapts tests keep their own copy:
-/// test helpers cannot cross the package boundary.
+/// repository, attribute-source, new-repository, namespace, pathspec,
+/// replace-object, index-version, external-diff, ceiling, shallow and graft overrides. The
+/// crapts tests keep their own copy: test helpers cannot cross the package
+/// boundary.
 fn isolate_git(command: &mut Command) -> &mut Command {
     let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
     // Never created: Git reads a missing file as empty, and a stray
@@ -50,18 +63,41 @@ fn isolate_git(command: &mut Command) -> &mut Command {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_TEMPLATE_DIR", &*GIT_TEMPLATE)
-        .env("GIT_CONFIG_COUNT", "2")
+        .env("GIT_CONFIG_COUNT", "3")
         .env("GIT_CONFIG_KEY_0", "core.excludesFile")
         .env("GIT_CONFIG_VALUE_0", absent.join("ignore"))
         .env("GIT_CONFIG_KEY_1", "core.attributesFile")
         .env("GIT_CONFIG_VALUE_1", absent.join("attributes"))
+        // A host's file-system monitor would add a round trip to every fixture command.
+        .env("GIT_CONFIG_KEY_2", "core.fsmonitor")
+        .env("GIT_CONFIG_VALUE_2", "false")
+}
+
+/// The overrides from `GIT_NAMESPACE` on leave no other trace in the probe,
+/// so it reads them from the environment Git hands an alias.
+const UNSET_ONLY: &[&str] = GIT_ENVIRONMENT_OVERRIDES.split_at(13).1;
+
+/// The lines of `output` that assign one of `names`.
+fn assignments(
+    output: &str,
+    names: &[&str],
+) -> String {
+    output
+        .lines()
+        .filter(|line| {
+            line.split_once('=')
+                .is_some_and(|(name, _)| names.contains(&name))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Every route by which a caller's environment reaches Git, each aimed at
 /// something a fixture must not see: a marker key in every config source,
 /// a failing signer, a `*.rs` ignore, a `hostile` attribute, repository
-/// and attribute-source overrides that do not exist, and sha256 and
-/// reftable defaults for new repositories.
+/// and attribute-source overrides that do not exist, namespace, pathspec,
+/// replace-object, index-version, external-diff, ceiling, shallow and graft settings,
+/// and sha256 and reftable defaults for new repositories.
 fn hostile_git_env(dir: &Path) -> Vec<(&'static str, OsString)> {
     fs::create_dir_all(dir.join("xdg/git")).expect("xdg dir");
     fs::create_dir_all(dir.join("template")).expect("template dir");
@@ -90,6 +126,18 @@ fn hostile_git_env(dir: &Path) -> Vec<(&'static str, OsString)> {
         ("GIT_ATTR_SOURCE", "no-such-tree".into()),
         ("GIT_DEFAULT_HASH", "sha256".into()),
         ("GIT_DEFAULT_REF_FORMAT", "reftable".into()),
+        ("GIT_NAMESPACE", "hostile".into()),
+        ("GIT_LITERAL_PATHSPECS", "1".into()),
+        ("GIT_GLOB_PATHSPECS", "1".into()),
+        ("GIT_NOGLOB_PATHSPECS", "1".into()),
+        ("GIT_ICASE_PATHSPECS", "1".into()),
+        ("GIT_NO_REPLACE_OBJECTS", "1".into()),
+        ("GIT_INDEX_VERSION", "4".into()),
+        ("GIT_EXTERNAL_DIFF", "false".into()),
+        ("GIT_CEILING_DIRECTORIES", path("ceiling")),
+        ("GIT_SHALLOW_FILE", path("shallow")),
+        ("GIT_GRAFT_FILE", path("graft")),
+        ("GIT_CONFIG_NOSYSTEM", "0".into()),
         (
             "GIT_CONFIG_PARAMETERS",
             "'fixture.hostile'='parameters' 'commit.gpgsign'='true' 'gpg.program'='false'".into(),
@@ -127,7 +175,17 @@ fn fixture_git_sees_nothing_the_callers_environment_sets() {
             (probe.join(".git").is_dir() && !dir.path().join("hostile/elsewhere.git").exists())
                 .to_string(),
         ),
-        ("system attributes", git(&["var", "GIT_ATTR_SYSTEM"])),
+        // Read from the listing: Git before 2.42 refuses `git var GIT_ATTR_SYSTEM`,
+        // and its listing has no such line, so there the row checks nothing.
+        (
+            "system attributes",
+            assignments(&git(&["var", "-l"]), &["GIT_ATTR_SYSTEM"]),
+        ),
+        (
+            "exported",
+            assignments(&git(&["-c", "alias.env=!env", "env"]), UNSET_ONLY),
+        ),
+        ("fsmonitor", git(&["config", "core.fsmonitor"])),
         ("ignored", git(&["check-ignore", "x.rs"])),
         ("attribute", git(&["check-attr", "hostile", "--", "x.rs"])),
         (
@@ -152,6 +210,8 @@ fn fixture_git_sees_nothing_the_callers_environment_sets() {
         ("reftable", "false"),
         ("repository here", "true"),
         ("system attributes", ""),
+        ("exported", ""),
+        ("fsmonitor", "false"),
         ("ignored", ""),
         ("attribute", "x.rs: hostile: unspecified"),
         ("commit", ""),
@@ -571,6 +631,92 @@ fn ambient_git_variables_cannot_point_the_reader_at_another_repository() {
     assert!(same_path(repo.root(), &fixture.root()));
     assert_eq!(repo.head().expect("head").as_str(), fixture.rev("HEAD"));
     assert!(!repo.is_dirty().expect("clean"));
+}
+
+#[test]
+fn an_ambient_reference_backend_cannot_point_the_reader_at_another_repository() {
+    if std::env::var_os(ISOLATED).is_none() {
+        let other = Fixture::standard();
+        other.commit("only in the other repository");
+        let mut refs = OsString::from("files://");
+        refs.push(other.root().join(".git"));
+        let probe = Fixture::standard();
+        let seen = isolate_git(&mut Command::new("git"))
+            .args(["rev-parse", "HEAD"])
+            .current_dir(probe.root())
+            .env("GIT_REFERENCE_BACKEND", &refs)
+            .output()
+            .expect("git rev-parse");
+        if String::from_utf8_lossy(&seen.stdout).trim() != other.rev("HEAD") {
+            eprintln!("skipped: this Git ignores GIT_REFERENCE_BACKEND");
+            return;
+        }
+        isolated(test_name!(), &[("GIT_REFERENCE_BACKEND", refs)]);
+        return;
+    }
+    assert!(std::env::var_os("GIT_REFERENCE_BACKEND").is_some());
+    let fixture = Fixture::standard();
+    let repo = Repo::open(&fixture.root()).expect("open");
+    assert_eq!(repo.head().expect("head").as_str(), fixture.rev("HEAD"));
+}
+
+#[test]
+fn an_ambient_shallow_file_cannot_mark_a_full_clone_shallow() {
+    if std::env::var_os(ISOLATED).is_none() {
+        let scratch = TempDir::new().expect("temp dir");
+        let shallow = scratch.path().join("shallow");
+        // Git reads any listed commit as a shallow boundary, so the file
+        // alone makes it report a shallow repository.
+        fs::write(&shallow, format!("{}\n", "0".repeat(40))).expect("shallow file");
+        isolated(test_name!(), &[("GIT_SHALLOW_FILE", shallow.into())]);
+        return;
+    }
+    let fixture = Fixture::standard();
+    let repo = Repo::open(&fixture.root()).expect("open");
+    let head = repo.head().expect("head");
+    assert!(!repo.merge_base(&head, &head).expect("merge base").shallow);
+}
+
+#[test]
+fn an_ambient_graft_file_cannot_rewrite_the_history_the_reader_compares() {
+    const FIXTURE: &str = "CARGO_CRAP_GIT_TEST_GRAFTED";
+    if let Some(root) = std::env::var_os(FIXTURE) {
+        let repo = Repo::open(Path::new(&root)).expect("open");
+        let main = repo.resolve_commit("main").expect("main");
+        let head = repo.head().expect("head");
+        let base = repo.merge_base(&main, &head).expect("merge base");
+        assert_eq!(base.commit, main);
+        return;
+    }
+    let fixture = Fixture::standard();
+    fixture.commit("F1");
+    // A graft line naming a commit alone gives it no parents, so feat and
+    // main would share no history.
+    let graft = fixture.dir.path().join("graft");
+    fs::write(&graft, format!("{}\n", fixture.rev("HEAD"))).expect("graft file");
+    let grafted = fixture
+        .command_in(&fixture.root(), &["merge-base", "main", "HEAD"])
+        .status
+        .success();
+    let honored = !isolate_git(&mut Command::new("git"))
+        .args(["merge-base", "main", "HEAD"])
+        .current_dir(fixture.root())
+        .env("GIT_GRAFT_FILE", &graft)
+        .output()
+        .expect("git merge-base")
+        .status
+        .success();
+    if !(grafted && honored) {
+        eprintln!("skipped: this Git ignores GIT_GRAFT_FILE");
+        return;
+    }
+    isolated(
+        test_name!(),
+        &[
+            ("GIT_GRAFT_FILE", graft.into_os_string()),
+            (FIXTURE, fixture.root().into_os_string()),
+        ],
+    );
 }
 
 #[test]
@@ -1142,6 +1288,43 @@ fn quad(hunks: &[Hunk]) -> Vec<(u32, u32, u32, u32)> {
 #[test]
 fn paths_that_contain_pattern_characters_are_read_literally() {
     isolate!();
+    pattern_paths_read_literally();
+}
+
+/// Git refuses glob and icase pathspec magic beside `--literal-pathspecs`,
+/// so each inherited pathspec setting must leave the reader's paths as they
+/// are.
+fn under_ambient_pathspec_magic(
+    test: &str,
+    variable: &str,
+) {
+    if isolated(test, &[(variable, "1".into())]) {
+        assert!(std::env::var_os(variable).is_some());
+        pattern_paths_read_literally();
+    }
+}
+
+#[test]
+fn an_ambient_literal_pathspec_setting_changes_nothing_the_reader_sees() {
+    under_ambient_pathspec_magic(test_name!(), "GIT_LITERAL_PATHSPECS");
+}
+
+#[test]
+fn an_ambient_glob_pathspec_setting_changes_nothing_the_reader_sees() {
+    under_ambient_pathspec_magic(test_name!(), "GIT_GLOB_PATHSPECS");
+}
+
+#[test]
+fn an_ambient_noglob_pathspec_setting_changes_nothing_the_reader_sees() {
+    under_ambient_pathspec_magic(test_name!(), "GIT_NOGLOB_PATHSPECS");
+}
+
+#[test]
+fn an_ambient_icase_pathspec_setting_changes_nothing_the_reader_sees() {
+    under_ambient_pathspec_magic(test_name!(), "GIT_ICASE_PATHSPECS");
+}
+
+fn pattern_paths_read_literally() {
     let fixture = Fixture::new();
     fixture.git(&["init", "-q", "-b", "main"]);
     fixture.git(&["config", "core.autocrlf", "false"]);

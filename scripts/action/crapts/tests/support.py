@@ -7,9 +7,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
-
-os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
-os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+from isolated_git import isolated_git_env
 
 ROOT = Path(__file__).resolve().parents[4]
 SCRIPTS = ROOT / "scripts/action/crapts"
@@ -45,7 +43,9 @@ class ActionTest(unittest.TestCase):
         (self.run_dir / "args.json").write_text("[]")
         provider_vars = {"TYPESAFE_API_KEY", "OPENAI_API_KEY", "TYPESAFE_BASE_URL", "OPENAI_BASE_URL",
                          "CRAPTS_TRUSTED_TYPESAFE_BASE_URL", "CRAPTS_TRUSTED_OPENAI_BASE_URL"}
-        inherited = {k: v for k, v in os.environ.items() if k.upper() not in provider_vars}
+        # The scripts under test and the crapts they launch read no Git config
+        # or location from the caller. A test of a Git setting passes it.
+        inherited = {k: v for k, v in isolated_git_env(self.temp).items() if k.upper() not in provider_vars}
         self.env = dict(inherited, RUNNER_TEMP=str(self.temp), GITHUB_ACTION_PATH=str(ACTION),
                         GITHUB_PATH=str(self.temp / "path"), GITHUB_ENV=str(self.temp / "env"),
                         GITHUB_OUTPUT=str(self.temp / "outputs"), GITHUB_STEP_SUMMARY=str(self.temp / "summary"),
@@ -76,7 +76,10 @@ class ActionTest(unittest.TestCase):
         return json.loads((self.run_dir / "prepared.json").read_text())
 
     def git(self, *args):
-        return self.command(["git", *args]).stdout.strip()
+        result = subprocess.run(["git", *args], cwd=self.project, env=isolated_git_env(self.temp),
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout.strip()
 
     def stage(self, name, status=0, **env):
         return self.command(["node", "--import", (SCRIPTS / "tests/trace.mjs").as_uri(), str(SCRIPTS / (name + ".mjs")),
@@ -91,8 +94,13 @@ class ActionTest(unittest.TestCase):
 
 
 def write_history(project, base_files, head_changes, *, base_changes=None):
+    with tempfile.TemporaryDirectory() as scratch:
+        return _write_history(project, isolated_git_env(scratch), base_files, head_changes, base_changes)
+
+
+def _write_history(project, env, base_files, head_changes, base_changes):
     def git(*args):
-        return subprocess.check_output(["git", *args], cwd=project, text=True).strip()
+        return subprocess.check_output(["git", *args], cwd=project, env=env, text=True).strip()
 
     git("init", "-q")
     commits = []
@@ -109,6 +117,7 @@ def write_history(project, base_files, head_changes, *, base_changes=None):
             else:
                 commits.extend(["M 100644 inline " + name, "data " + str(len(body.encode())), body])
         commits.append("")
-    subprocess.run(["git", "fast-import", "--quiet"], cwd=project, input="\n".join(commits).encode(), check=True)
+    subprocess.run(["git", "fast-import", "--quiet"], cwd=project, env=env, input="\n".join(commits).encode(),
+                   check=True)
     git("checkout", "-q", "pr")
     return git("rev-parse", "base")

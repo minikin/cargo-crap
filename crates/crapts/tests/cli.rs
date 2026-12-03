@@ -2175,7 +2175,10 @@ fn denied_coverage_reaches_stderr_before_opening_the_output() {
         &["EACCES", label.to_str().unwrap()],
         || {
             let mut cmd = Command::new(&exe);
-            cmd.current_dir(cwd).uid(65534).gid(65534);
+            common::isolate_git(&mut cmd)
+                .current_dir(cwd)
+                .uid(65534)
+                .gid(65534);
             cmd
         },
     );
@@ -2777,5 +2780,88 @@ fn negative_zero_duplicate_settings_print_as_positive_zero() {
         for field in [&dup["min_similarity"], &dup["triage"]["confidence_floor"]] {
             assert_eq!(field["value"].to_string(), "0.0");
         }
+    }
+}
+
+/// Discovery honors the user's ignore files, so a caller who ignores `*.ts`
+/// would hide every fixture source from a binary that inherits that setting.
+#[test]
+fn the_binary_runs_without_the_callers_ignore_files() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("git")).unwrap();
+    fs::write(dir.path().join("git/ignore"), "*.ts\n").unwrap();
+    let test = "repository_paths_are_projected_only_for_link_and_annotation_destinations";
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--test-threads=1"])
+        .env("GIT_CONFIG_GLOBAL", dir.path().join("absent"))
+        .env("XDG_CONFIG_HOME", dir.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("running 1 test"), "{stdout}");
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Git refuses glob and icase pathspec magic beside the literal pathspecs
+/// discovery and the changed gate pass, so an inherited setting once made
+/// `--base` exit 2.
+#[test]
+fn the_changed_gate_ignores_ambient_pathspec_settings() {
+    let repo = git_repo();
+    let cwd = repo.path();
+    measured_files(cwd, &[("src/[x].ts", "bracket")]);
+    for args in [
+        &["add", "-A"][..],
+        &[
+            "-c",
+            "user.name=f",
+            "-c",
+            "user.email=f@e",
+            "commit",
+            "-q",
+            "-m",
+            "base",
+        ],
+    ] {
+        assert!(
+            common::git()
+                .args(args)
+                .current_dir(cwd)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    source(
+        cwd,
+        "src/[x].ts",
+        "function bracket() { if (a) { return 1; } return 0; }",
+    );
+    for variable in [
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+    ] {
+        let out = binary(cwd)
+            .env(variable, "1")
+            .args([
+                "--base",
+                "HEAD",
+                "--coverage",
+                "hits.data",
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        check(&out, 0);
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["entries"][0]["function"], "bracket", "{variable}");
+        assert_eq!(report["entries"][0]["cyclomatic"], 2, "{variable}");
     }
 }

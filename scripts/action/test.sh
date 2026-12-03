@@ -357,8 +357,9 @@ fi
 # Exports every route by which a caller's environment reaches git, each aimed
 # at something a fixture must not see: a marker key in every config source,
 # a failing signer, a `*.rs` ignore, a `hostile` attribute, repository and
-# attribute-source overrides that do not exist, and sha256 and reftable
-# defaults for new repositories.
+# attribute-source overrides that do not exist, namespace, pathspec,
+# replace-object, index-version, external-diff, ceiling, shallow and graft settings, and
+# sha256 and reftable defaults for new repositories.
 hostile_git_env() {
     local h="$1" source
     mkdir -p "$h/xdg/git" "$h/template"
@@ -374,6 +375,10 @@ hostile_git_env() {
         GIT_OBJECT_DIRECTORY="$h/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$h/alternates" \
         GIT_REFERENCE_BACKEND=no-such-backend GIT_ATTR_SOURCE=no-such-tree \
         GIT_DEFAULT_HASH=sha256 GIT_DEFAULT_REF_FORMAT=reftable \
+        GIT_NAMESPACE=hostile GIT_LITERAL_PATHSPECS=1 GIT_GLOB_PATHSPECS=1 GIT_NOGLOB_PATHSPECS=1 \
+        GIT_ICASE_PATHSPECS=1 GIT_NO_REPLACE_OBJECTS=1 GIT_INDEX_VERSION=4 GIT_EXTERNAL_DIFF=false \
+        GIT_CEILING_DIRECTORIES="$h/ceiling" GIT_SHALLOW_FILE="$h/shallow" GIT_GRAFT_FILE="$h/graft" \
+        GIT_CONFIG_NOSYSTEM=0 \
         GIT_CONFIG_PARAMETERS="'fixture.hostile'='parameters' 'commit.gpgsign'='true' 'gpg.program'='false'"
 }
 # What git, run as "$2...", sees in a new repository at $1.
@@ -386,7 +391,12 @@ git_probe() {
     echo "hash=$("$@" -C "$dir" rev-parse --show-object-format 2>&1)"
     echo "reftable=$(exists "$dir/.git/reftable")"
     echo "gitdir=$(cd "$dir" && "$@" rev-parse --absolute-git-dir 2>&1)"
-    echo "system-attributes=$("$@" var GIT_ATTR_SYSTEM 2>&1)"
+    # Git before 2.42 refuses `git var GIT_ATTR_SYSTEM` and lists no such line,
+    # so there this row checks nothing.
+    echo "system-attributes=$("$@" var -l 2>&1 | sed -n '/^GIT_ATTR_SYSTEM=/p')"
+    echo "exported=$("$@" -C "$dir" -c 'alias.env=!env' env 2>&1 |
+        sed -nE '/^(GIT_NAMESPACE|GIT_[A-Z]*_PATHSPECS|GIT_NO_REPLACE_OBJECTS|GIT_INDEX_VERSION|GIT_EXTERNAL_DIFF|GIT_CEILING_DIRECTORIES|GIT_SHALLOW_FILE|GIT_GRAFT_FILE)=/p')"
+    echo "fsmonitor=$("$@" -C "$dir" config core.fsmonitor 2>&1)"
     echo "ignored=$("$@" -C "$dir" check-ignore x.rs 2>&1)"
     echo "attribute=$("$@" -C "$dir" check-attr hostile -- x.rs 2>&1)"
     "$@" -C "$dir" -c user.name=f -c user.email=f@e commit -q --allow-empty -m probe 2>&1 && echo committed
@@ -402,6 +412,8 @@ hash=sha1
 reftable=no
 gitdir=$isolation/probe/.git
 system-attributes=
+exported=
+fsmonitor=false
 ignored=
 attribute=x.rs: hostile: unspecified
 committed" \
