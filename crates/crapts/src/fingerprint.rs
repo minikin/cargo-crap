@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::fmt;
 
 use oxc_ast::ast::{
-    LogicalExpression, Program, StringLiteral, TSImportTypeQualifier, TSQualifiedName, TSType,
-    TemplateElement,
+    BinaryExpression, LogicalExpression, Program, StringLiteral, TSImportTypeQualifier,
+    TSQualifiedName, TSType, TemplateElement,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::{Kind, Token};
@@ -270,6 +270,13 @@ impl<'a> Visit<'a> for Literals {
         &mut self,
         _: &TSImportTypeQualifier<'a>,
     ) {
+    }
+
+    fn visit_binary_expression(
+        &mut self,
+        root: &BinaryExpression<'a>,
+    ) {
+        crate::analyze::visit_binary_chain(self, root);
     }
 
     fn visit_logical_expression(

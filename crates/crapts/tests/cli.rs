@@ -816,6 +816,43 @@ fn config_gates_apply_according_to_the_selected_mode() {
     );
 }
 
+#[test]
+fn deep_binary_and_wrapped_chains_are_scored_and_scanned_without_overflowing() {
+    // Each wrapper that can sit between two binary nodes without parentheses
+    // gets its own chain, since one unhandled arm overflows on its kind alone.
+    for (name, operand) in [
+        ("chain.js", " + x"),
+        ("casts.ts", " as number + x"),
+        ("satisfies.ts", " satisfies number + x"),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = d.path();
+        source(
+            cwd,
+            name,
+            &format!("function f(x) {{ return x{} }}\n", operand.repeat(49_999)),
+        );
+        source(
+            cwd,
+            "lcov.info",
+            &format!("SF:{name}\nDA:1,1\nend_of_record\n"),
+        );
+        let base = ["--coverage", "lcov.info", "--format", "json"];
+        for extra in [&[][..], &["--duplicates"][..]] {
+            let args: Vec<&str> = base.iter().copied().chain(extra.iter().copied()).collect();
+            let out = invoke(cwd, &args);
+            check(&out, 0);
+            assert_eq!(out.stderr.as_slice(), b"", "{name} {args:?}");
+            let v = validated_report(&out.stdout);
+            assert_eq!(v["entries"].as_array().unwrap().len(), 1, "{name} {args:?}");
+            assert_eq!(v["entries"][0]["function"], "f", "{name}");
+            assert_eq!(v["entries"][0]["cyclomatic"], 1, "{name}");
+            assert_eq!(v["entries"][0]["crap"].as_f64(), Some(1.0), "{name}");
+            assert_eq!(v["diagnostics"]["analyzed_files"], 1, "{name}");
+        }
+    }
+}
+
 fn source(
     cwd: &Path,
     name: &str,
