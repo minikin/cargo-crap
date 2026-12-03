@@ -24,6 +24,7 @@ exclude = [
     "npm/",
     "reviews/",
     "scripts/action/crapts/",
+    "scripts/action/isolated-git.sh",
     "scripts/gates/",
     "scripts/release/",
     "specs/",

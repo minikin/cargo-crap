@@ -1,3 +1,4 @@
+mod common;
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -160,7 +161,14 @@ fn git_output(
     corpus_dir: &Path,
     args: &[&str],
 ) -> Result<String, CorpusFailure> {
-    let output = Command::new("git")
+    // Isolation drops the caller's global config and with it any
+    // `safe.directory` that trusts a checkout they do not own, so the
+    // supplied checkout is trusted here, and nothing else.
+    let mut trusted = std::ffi::OsString::from("safe.directory=");
+    trusted.push(std::path::absolute(corpus_dir).unwrap_or_else(|_| corpus_dir.to_path_buf()));
+    let output = common::git()
+        .arg("-c")
+        .arg(trusted)
         .arg("-C")
         .arg(corpus_dir)
         .args(args)
@@ -753,7 +761,7 @@ fn git_run(
     dir: &Path,
     args: &[&str],
 ) -> String {
-    let output = Command::new("git")
+    let output = common::git()
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -865,6 +873,104 @@ impl TempCorpus {
         pretty.push('\n');
         fs::write(self.fixture_dir.path().join("golden.json"), pretty).expect("write golden.json");
     }
+}
+
+const HOSTILE_GIT_CHILD: &str = "CRAPTS_CORPUS_HOSTILE_GIT_CHILD";
+
+/// Fixture and checkout git calls run in a child that inherits every route by
+/// which Git can be told to sign with a signer that always fails, to work in
+/// another repository, or to ignore TypeScript files. Any of them reaching a
+/// fixture repository fails a commit or misreads the checkout.
+#[test]
+fn fixture_commits_ignore_inherited_config_that_demands_a_failing_signer() {
+    if std::env::var_os(HOSTILE_GIT_CHILD).is_some() {
+        let (corpus, _) = TempCorpus::new(&[("src/a.ts", base_source_a())], &json!({}));
+        let head = corpus.commit_file("src/b.ts", base_source_a());
+        let checkout = corpus.repo_dir.path();
+        assert_eq!(verify_checkout(checkout, &head), Ok(()));
+        fs::write(checkout.join("src/stray.ts"), "").expect("stray source");
+        let dirty = verify_checkout(checkout, &head).expect_err("an untracked source");
+        assert_eq!(dirty.kind, FailureKind::DirtyWorktree, "{dirty}");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let hostile = "[commit]\n\tgpgsign = true\n[tag]\n\tgpgsign = true\n\
+                   [gpg]\n\tprogram = false\n[gpg \"ssh\"]\n\tprogram = false\n";
+    let global = dir.path().join("global.gitconfig");
+    fs::write(&global, hostile).expect("global config");
+    let home = dir.path().join("home");
+    fs::create_dir(&home).expect("home");
+    fs::write(home.join(".gitconfig"), hostile).expect("home config");
+    let xdg = dir.path().join("xdg");
+    fs::create_dir_all(xdg.join("git")).expect("xdg");
+    fs::write(xdg.join("git/config"), hostile).expect("xdg config");
+    fs::write(xdg.join("git/ignore"), "*.ts\n").expect("xdg ignore");
+    let template = dir.path().join("template");
+    fs::create_dir(&template).expect("template");
+    fs::write(template.join("config"), hostile).expect("template config");
+    let test = "fixture_commits_ignore_inherited_config_that_demands_a_failing_signer";
+    let output = Command::new(std::env::current_exe().expect("test binary"))
+        .args([test, "--exact", "--test-threads=1"])
+        .env(HOSTILE_GIT_CHILD, "1")
+        .env("GIT_CONFIG_GLOBAL", &global)
+        .env("GIT_CONFIG_SYSTEM", &global)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("GIT_TEMPLATE_DIR", &template)
+        .env("GIT_DIR", dir.path().join("elsewhere.git"))
+        // Past the entries the isolation writes, so only an inherited count
+        // reaches them.
+        .env("GIT_CONFIG_COUNT", "4")
+        .env("GIT_CONFIG_KEY_2", "commit.gpgsign")
+        .env("GIT_CONFIG_VALUE_2", "true")
+        .env("GIT_CONFIG_KEY_3", "gpg.program")
+        .env("GIT_CONFIG_VALUE_3", "false")
+        .env(
+            "GIT_CONFIG_PARAMETERS",
+            "'commit.gpgsign'='true' 'gpg.program'='false'",
+        )
+        .output()
+        .expect("re-running the test binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("running 1 test"), "{stdout}");
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+const TRUSTED_CHILD: &str = "CRAPTS_CORPUS_TRUSTED_CHILD";
+const TRUSTED_HEAD_CHILD: &str = "CRAPTS_CORPUS_TRUSTED_HEAD_CHILD";
+
+/// Git calls a checkout owned by someone else dubious unless config trusts
+/// it, and fixture isolation drops the caller's `safe.directory`. The child
+/// runs where Git is told it owns no repository.
+#[test]
+fn verification_trusts_the_supplied_checkout() {
+    if let (Some(checkout), Ok(head)) = (
+        std::env::var_os(TRUSTED_CHILD),
+        std::env::var(TRUSTED_HEAD_CHILD),
+    ) {
+        assert_eq!(verify_checkout(Path::new(&checkout), &head), Ok(()));
+        return;
+    }
+    let (corpus, head) = TempCorpus::new(&[("src/a.ts", base_source_a())], &json!({}));
+    let test = "verification_trusts_the_supplied_checkout";
+    let output = Command::new(std::env::current_exe().expect("test binary"))
+        .args([test, "--exact", "--test-threads=1"])
+        .env(TRUSTED_CHILD, corpus.repo_dir.path())
+        .env(TRUSTED_HEAD_CHILD, &head)
+        .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+        .output()
+        .expect("re-running the test binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("running 1 test"), "{stdout}");
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn find_row_mut<'a>(

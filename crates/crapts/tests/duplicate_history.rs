@@ -2,7 +2,7 @@ mod common;
 
 use common::{check, invoke, validated_delta, validated_report};
 use serde_json::{Value, json};
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
 
 fn write(
     root: &Path,
@@ -18,7 +18,7 @@ fn project(git: bool) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     if git {
         assert!(
-            Command::new("git")
+            common::git()
                 .args(["init", "-q"])
                 .current_dir(dir.path())
                 .status()

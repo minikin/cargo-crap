@@ -4,6 +4,8 @@ set -u
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source-path=SCRIPTDIR source=lib.sh
 source "$here/lib.sh"
+# shellcheck source-path=SCRIPTDIR source=isolated-git.sh
+source "$here/isolated-git.sh"
 
 failures=0
 check() {
@@ -352,6 +354,82 @@ JS
     node "$comment_test" "$here/../../action.yml" || failures=$((failures + 1))
 fi
 
+# Exports every route by which a caller's environment reaches git, each aimed
+# at something a fixture must not see: a marker key in every config source,
+# a failing signer, a `*.rs` ignore, a `hostile` attribute, repository and
+# attribute-source overrides that do not exist, and sha256 and reftable
+# defaults for new repositories.
+hostile_git_env() {
+    local h="$1" source
+    mkdir -p "$h/xdg/git" "$h/template"
+    for source in global system config template/config; do
+        printf '[fixture]\n\thostile = %s\n[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = false\n' \
+            "$source" > "$h/$source"
+    done
+    echo '*.rs' > "$h/xdg/git/ignore"
+    echo '* hostile' > "$h/xdg/git/attributes"
+    export GIT_CONFIG_GLOBAL="$h/global" GIT_CONFIG_SYSTEM="$h/system" GIT_CONFIG="$h/config" \
+        XDG_CONFIG_HOME="$h/xdg" GIT_TEMPLATE_DIR="$h/template" \
+        GIT_DIR="$h/elsewhere.git" GIT_WORK_TREE="$h" GIT_INDEX_FILE="$h/index" GIT_COMMON_DIR="$h/common" \
+        GIT_OBJECT_DIRECTORY="$h/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$h/alternates" \
+        GIT_REFERENCE_BACKEND=no-such-backend GIT_ATTR_SOURCE=no-such-tree \
+        GIT_DEFAULT_HASH=sha256 GIT_DEFAULT_REF_FORMAT=reftable \
+        GIT_CONFIG_PARAMETERS="'fixture.hostile'='parameters' 'commit.gpgsign'='true' 'gpg.program'='false'"
+}
+# What git, run as "$2...", sees in a new repository at $1.
+git_probe() {
+    local dir="$1"
+    shift
+    "$@" init -q "$dir" 2>&1 || return
+    : > "$dir/x.rs"
+    echo "config=$("$@" -C "$dir" config --get-all fixture.hostile 2>&1)"
+    echo "hash=$("$@" -C "$dir" rev-parse --show-object-format 2>&1)"
+    echo "reftable=$(exists "$dir/.git/reftable")"
+    echo "gitdir=$(cd "$dir" && "$@" rev-parse --absolute-git-dir 2>&1)"
+    echo "system-attributes=$("$@" var GIT_ATTR_SYSTEM 2>&1)"
+    echo "ignored=$("$@" -C "$dir" check-ignore x.rs 2>&1)"
+    echo "attribute=$("$@" -C "$dir" check-attr hostile -- x.rs 2>&1)"
+    "$@" -C "$dir" -c user.name=f -c user.email=f@e commit -q --allow-empty -m probe 2>&1 && echo committed
+}
+exists() { if [ -e "$1" ]; then echo yes; else echo no; fi; }
+isolation="$(mktemp -d)"
+isolation="$(cd "$isolation" && pwd -P)"
+FIXTURE_GIT_SCRATCH="$isolation/scratch"
+mkdir "$FIXTURE_GIT_SCRATCH"
+check "fixture_git sees nothing the caller's environment sets" \
+    "config=
+hash=sha1
+reftable=no
+gitdir=$isolation/probe/.git
+system-attributes=
+ignored=
+attribute=x.rs: hostile: unspecified
+committed" \
+    "$( (hostile_git_env "$isolation/hostile" && git_probe "$isolation/probe" fixture_git) )"
+check "the caller's shell keeps its own Git environment" "$isolation/hostile/elsewhere.git" \
+    "$( (hostile_git_env "$isolation/hostile" && fixture_git --version > /dev/null && echo "$GIT_DIR") )"
+# The submodule fixture writes a SHA-1 gitlink, which a sha256 default rejects.
+check "fixture.sh builds a fixture under a hostile caller environment" "sha1 2" \
+    "$( (hostile_git_env "$isolation/hostile" && bash "$here/fixture.sh" "$isolation/sub" submodule) 2>&1;
+        echo "$(fixture_git -C "$isolation/sub" rev-parse --show-object-format) $(fixture_git -C "$isolation/sub" rev-list --count HEAD)")"
+printf '#!/bin/sh\ncksum < src/lib.rs > base.json\n' > "$isolation/score"
+bash "$here/fixture.sh" "$isolation/prepared" regress
+head="$(fixture_git -C "$isolation/prepared" rev-parse HEAD)"
+check "prepared.sh scores the base commit under a hostile caller environment" \
+    "$(fixture_git -C "$isolation/prepared" show HEAD~1:src/lib.rs | cksum)/$head" \
+    "$( (hostile_git_env "$isolation/hostile" && bash "$here/prepared.sh" "$isolation/prepared" "$isolation/score") 2>&1;
+        echo "$(cat "$isolation/prepared/base.json")/$(fixture_git -C "$isolation/prepared" rev-parse HEAD)")"
+# The calls above cannot reach the workflow's own steps, so every git there,
+# in prepared.sh and in the end-to-end cases below goes through fixture_git.
+# fixture.sh isolates its whole shell, since it runs nothing under test.
+bare_git='(^|[^[:alnum:]_./$-])git( |$)'
+check "fixture git calls go through fixture_git" "" "$(
+    { grep -nE "$bare_git" "$here/prepared.sh" | sed 's/^/prepared.sh:/'
+      sed -n '/^# The score step end to end/,$p' "$here/test.sh" | grep -nE "$bare_git" | sed 's/^/test.sh e2e:/'
+      grep -nE "$bare_git" "$here/../../.github/workflows/action.yml" | sed 's/^/action.yml:/'
+    } | grep -vE '^[^:]+( e2e)?:[0-9]+:[[:space:]]*#')"
+rm -rf "$isolation"
+
 # The score step end to end, on fixture repositories, when CARGO_CRAP_TEST_BIN
 # names a cargo-crap to run it with. It runs the real `cargo llvm-cov`, so
 # `just dev` leaves it out. CARGO_CRAP_OLD_BIN names a release without
@@ -359,6 +437,7 @@ fi
 if [ -n "${CARGO_CRAP_TEST_BIN:-}" ]; then
     e2e_root="$(mktemp -d)"
     e2e_root="$(cd "$e2e_root" && pwd -P)"
+    FIXTURE_GIT_SCRATCH="$e2e_root"
     count=0
     # Run the install and score steps as the Action does, from directory
     # `$1` with binary `$2` and the CRAP_* variables in the environment.
@@ -382,9 +461,8 @@ if [ -n "${CARGO_CRAP_TEST_BIN:-}" ]; then
             PATH="$(cat "$temp/path"):$PATH" "$here/score.sh"
         ) >> "$log" 2>&1 || step=$?
     }
-    exists() { if [ -e "$1" ]; then echo yes; else echo no; fi; }
     output() { grep "^$1=" "$outputs" | tail -1 | cut -d= -f2-; }
-    pr() { git -C "$1" rev-parse HEAD~1; }
+    pr() { fixture_git -C "$1" rev-parse HEAD~1; }
     fixture() { bash "$here/fixture.sh" "$@"; }
     unset_inputs() {
         export CRAP_ARGS="" CRAP_COVERAGE_ARGS="" CRAP_FAIL_ABOVE=false CRAP_FAIL_REGRESSION=true \
@@ -467,9 +545,9 @@ if [ -n "${CARGO_CRAP_TEST_BIN:-}" ]; then
     check "e2e: filtering every measured baseline row leaves no comparison" "0/" "$step/$(output signal-regressions)"
     # Recorded without the config, so without signals.
     (
-        cd "$e2e_root/signals" && mv .cargo-crap.toml "$e2e_root/signals.toml" && git checkout -q HEAD~1 &&
+        cd "$e2e_root/signals" && mv .cargo-crap.toml "$e2e_root/signals.toml" && fixture_git checkout -q HEAD~1 &&
             "$bin" --path . --format json --output plain.json 2> /dev/null &&
-            git checkout -q - && mv "$e2e_root/signals.toml" .cargo-crap.toml
+            fixture_git checkout -q - && mv "$e2e_root/signals.toml" .cargo-crap.toml
     )
     CRAP_BASELINE=plain.json step_in "$e2e_root/signals" "$bin"
     check "e2e: a baseline without signals counts none" "0//0" \
@@ -495,37 +573,37 @@ if [ -n "${CARGO_CRAP_TEST_BIN:-}" ]; then
     fixture "$e2e_root/state" base-only
     (
         cd "$e2e_root/state" || exit 1
-        git switch -q -c feature
+        fixture_git switch -q -c feature
         echo "// staged" >> src/lib.rs
-        git add src/lib.rs
+        fixture_git add src/lib.rs
         echo "// unstaged" >> src/lib.rs
         echo "local" > src/old.rs
-        git worktree add -q --detach "$e2e_root/sibling" HEAD
+        fixture_git worktree add -q --detach "$e2e_root/sibling" HEAD
     )
     CRAP_BASE="$(pr "$e2e_root/state")" step_in "$e2e_root/state" "$bin"
     check "e2e: the comparison ran" "0/0" "$step/$(output status)"
-    check "e2e: the branch is kept" "feature" "$(git -C "$e2e_root/state" symbolic-ref --short HEAD)"
-    check "e2e: the staged edit is kept" "1" "$(git -C "$e2e_root/state" diff --cached | grep -c '^+// staged')"
+    check "e2e: the branch is kept" "feature" "$(fixture_git -C "$e2e_root/state" symbolic-ref --short HEAD)"
+    check "e2e: the staged edit is kept" "1" "$(fixture_git -C "$e2e_root/state" diff --cached | grep -c '^+// staged')"
     check "e2e: the unstaged edit is kept" "// unstaged" "$(tail -n 1 "$e2e_root/state/src/lib.rs")"
     check "e2e: an untracked file the base tracks is kept" "local" "$(cat "$e2e_root/state/src/old.rs")"
-    check "e2e: the sibling worktree is kept, and no other" "2" "$(git -C "$e2e_root/state" worktree list | wc -l | tr -d ' ')"
+    check "e2e: the sibling worktree is kept, and no other" "2" "$(fixture_git -C "$e2e_root/state" worktree list | wc -l | tr -d ' ')"
     check "e2e: the sibling's files are kept" "yes" "$(exists "$e2e_root/sibling/src/lib.rs")"
 
     unset_inputs
     fixture "$e2e_root/broken" broken-base
-    ( cd "$e2e_root/broken" && git switch -q -c feature && echo "// staged" >> src/lib.rs && git add src/lib.rs )
+    ( cd "$e2e_root/broken" && fixture_git switch -q -c feature && echo "// staged" >> src/lib.rs && fixture_git add src/lib.rs )
     CRAP_BASE="$(pr "$e2e_root/broken")" step_in "$e2e_root/broken" "$bin"
     check "e2e: a broken base fails the step" "1" "$([ "$step" -ne 0 ] && echo 1)"
     check "e2e: and keeps the branch and the index" "feature/1" \
-        "$(git -C "$e2e_root/broken" symbolic-ref --short HEAD)/$(git -C "$e2e_root/broken" diff --cached | grep -c '^+// staged')"
-    check "e2e: and removes its worktree" "1" "$(git -C "$e2e_root/broken" worktree list | wc -l | tr -d ' ')"
+        "$(fixture_git -C "$e2e_root/broken" symbolic-ref --short HEAD)/$(fixture_git -C "$e2e_root/broken" diff --cached | grep -c '^+// staged')"
+    check "e2e: and removes its worktree" "1" "$(fixture_git -C "$e2e_root/broken" worktree list | wc -l | tr -d ' ')"
 
     unset_inputs
     fixture "$e2e_root/sub" submodule
     CRAP_BASE="$(pr "$e2e_root/sub")" step_in "$e2e_root/sub" "$bin"
     check "e2e: a submodule that cannot be fetched fails the step" "1" "$step"
     check "e2e: and says so" "1" "$(grep -c "base commit's submodules" "$log")"
-    check "e2e: and removes its worktree" "1" "$(git -C "$e2e_root/sub" worktree list | wc -l | tr -d ' ')"
+    check "e2e: and removes its worktree" "1" "$(fixture_git -C "$e2e_root/sub" worktree list | wc -l | tr -d ' ')"
 
     # A base commit whose crate directory leads out of the worktree.
     unset_inputs
@@ -534,14 +612,14 @@ if [ -n "${CARGO_CRAP_TEST_BIN:-}" ]; then
     fixture "$e2e_root/escape" steady crates/shop
     (
         cd "$e2e_root/escape" || exit 1
-        git checkout -q HEAD~1
-        git rm -q -r crates/shop
+        fixture_git checkout -q HEAD~1
+        fixture_git rm -q -r crates/shop
         mkdir -p crates
         ln -s "$e2e_root/outside" crates/shop
-        git add crates/shop
-        git -c user.name=f -c user.email=f@e commit -q -m escape
-        git rev-parse HEAD > "$e2e_root/escape.sha"
-        git checkout -q -
+        fixture_git add crates/shop
+        fixture_git -c user.name=f -c user.email=f@e commit -q -m escape
+        fixture_git rev-parse HEAD > "$e2e_root/escape.sha"
+        fixture_git checkout -q -
     )
     CRAP_BASE="$(cat "$e2e_root/escape.sha")" step_in "$e2e_root/escape/crates/shop" "$bin"
     check "e2e: a symlinked base directory that leaves the worktree fails" "1" "$step"

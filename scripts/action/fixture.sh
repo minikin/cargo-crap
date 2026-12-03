@@ -25,6 +25,11 @@
 #   submodule    the base commit holds a submodule nobody can fetch, the pull
 #                request removes it
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=isolated-git.sh
+source "$(dirname "${BASH_SOURCE[0]}")/isolated-git.sh"
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+isolate_git "$scratch"
 dir="$1"
 change="${2:-}"
 mkdir -p "$dir/${3:-.}/src"

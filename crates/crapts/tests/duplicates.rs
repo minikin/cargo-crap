@@ -1,3 +1,5 @@
+mod common;
+
 use cargo_crap_core::duplicates::model::{Fingerprint, FunctionPrint};
 use crapts::{
     DiscoveryOptions, FileStatus, Mode, Side, analyze, discover, duplicates::analyze_with_prints,
@@ -31,7 +33,7 @@ fn s01_prints_use_the_discovered_files_and_scoring_locations() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path();
     assert!(
-        Command::new("git")
+        common::git()
             .args(["init", "-q"])
             .current_dir(cwd)
             .status()

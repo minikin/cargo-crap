@@ -1907,15 +1907,6 @@ mod cli {
     const SIDE_FILES: &str =
         "cov.info\nbase.json\n.crapts.toml\nout.json\nreport.json\nfresh.json\nout.sarif\n";
 
-    const GIT_OVERRIDES: [&str; 6] = [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    ];
-
     pub(super) fn app(
         hot: usize,
         edge: usize,
@@ -1945,16 +1936,13 @@ mod cli {
     /// or system configuration.
     pub(super) struct Repo {
         dir: TempDir,
-        empty: PathBuf,
     }
 
     impl Repo {
         pub(super) fn bare() -> Self {
             let dir = TempDir::new().unwrap();
-            let empty = dir.path().join("empty.gitconfig");
-            fs::write(&empty, "").unwrap();
             fs::create_dir(dir.path().join("repo")).unwrap();
-            Self { dir, empty }
+            Self { dir }
         }
 
         pub(super) fn init() -> Self {
@@ -1989,19 +1977,18 @@ mod cli {
             self.dir.path().join("repo")
         }
 
+        #[expect(
+            clippy::unused_self,
+            reason = "kept beside the other repository helpers; isolation needs no per-repository state"
+        )]
         fn command(
             &self,
             program: &Path,
             dir: &Path,
         ) -> Command {
             let mut command = Command::new(program);
-            for name in GIT_OVERRIDES {
-                command.env_remove(name);
-            }
-            command
+            common::isolate_git(&mut command)
                 .current_dir(dir)
-                .env("GIT_CONFIG_GLOBAL", &self.empty)
-                .env("GIT_CONFIG_SYSTEM", &self.empty)
                 .env("GIT_AUTHOR_NAME", "fixture")
                 .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
                 .env("GIT_COMMITTER_NAME", "fixture")

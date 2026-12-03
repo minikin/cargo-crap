@@ -42,6 +42,63 @@ pub fn compile(path: &str) -> jsonschema::Validator {
         .unwrap_or_else(|e| panic!("{path} must compile: {e}"))
 }
 
+const GIT_ENVIRONMENT_OVERRIDES: [&str; 13] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_REFERENCE_BACKEND",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_ATTR_SOURCE",
+    "GIT_DEFAULT_HASH",
+    "GIT_DEFAULT_REF_FORMAT",
+];
+
+// An empty directory rather than an empty `GIT_TEMPLATE_DIR`: Windows
+// does not reliably keep an empty environment variable.
+static GIT_TEMPLATE: LazyLock<PathBuf> = LazyLock::new(|| {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("git-isolation-template");
+    std::fs::create_dir_all(&path).unwrap_or_else(|e| panic!("create {}: {e}", path.display()));
+    path
+});
+
+/// Makes a fixture's `git` read no user, system, template or inherited
+/// config, no system or user attributes and no user excludes file, and drops
+/// inherited repository, attribute-source and new-repository overrides, so a
+/// signing key, hook, ignore pattern, `GIT_DIR` or default hash on the
+/// machine cannot change or fail a command in a throwaway repository.
+pub fn isolate_git(command: &mut Command) -> &mut Command {
+    let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    // Never created: Git reads a missing file as empty, and a stray
+    // `git config --global` fails instead of writing config the next
+    // fixture would read.
+    let absent = scratch.join("git-isolation-absent");
+    for key in GIT_ENVIRONMENT_OVERRIDES {
+        command.env_remove(key);
+    }
+    command
+        .env("GIT_CONFIG_GLOBAL", absent.join("config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_TEMPLATE_DIR", &*GIT_TEMPLATE)
+        .env("GIT_CONFIG_COUNT", "2")
+        .env("GIT_CONFIG_KEY_0", "core.excludesFile")
+        .env("GIT_CONFIG_VALUE_0", absent.join("ignore"))
+        .env("GIT_CONFIG_KEY_1", "core.attributesFile")
+        .env("GIT_CONFIG_VALUE_1", absent.join("attributes"))
+}
+
+/// `git` under [`isolate_git`].
+pub fn git() -> Command {
+    let mut command = Command::new("git");
+    isolate_git(&mut command);
+    command
+}
+
 pub fn binary(cwd: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_crapts"));
     cmd.current_dir(cwd);
