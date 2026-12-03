@@ -732,12 +732,17 @@ const SEEDS: &[(&str, &[&str])] = &[
     ("crates/crapts", &["proptest-regressions/names.txt"]),
 ];
 
-/// Proptest's persistence name. Under a package root, or under `tests/`
-/// for a directory test target (`tests/<name>/main.rs`), it names the
-/// directory that mirrors the sources below the nearest `main.rs` or `lib.rs`.
-/// Beside a source file with neither above it, as an ordinary integration test
-/// has, it is the seed file's extension.
+/// Proptest's persistence name. A source with a `lib.rs` or `main.rs` in a
+/// directory above it records its seeds in a `proptest-regressions`
+/// directory beside the nearest such directory, mirroring the source's path
+/// below it. A source with neither above it, as an ordinary integration test
+/// has, records them beside itself, with this name as the extension.
 const PERSISTENCE: &str = "proptest-regressions";
+
+/// The package directories that hold every non-example target's source.
+/// With the root's own `proptest-regressions`, they hold every seed file
+/// those sources record.
+const SOURCE_DIRS: [&str; 2] = ["src", "tests"];
 
 /// The seed files under `dir` that `keep` accepts, relative to `dir`.
 /// Symlinks are not followed, proptest never writes through one, and a
@@ -779,17 +784,24 @@ fn has_seed_extension(path: &Path) -> bool {
         .is_some_and(|extension| extension == PERSISTENCE)
 }
 
+fn is_seed(path: &Path) -> bool {
+    has_seed_extension(path)
+        || path
+            .components()
+            .any(|component| component.as_os_str() == PERSISTENCE)
+}
+
 /// The seed files recorded in the package rooted at `package`.
 fn recorded_seeds(package: &Path) -> BTreeSet<String> {
     let units = seed_files(&package.join(PERSISTENCE), |_| true)
         .into_iter()
         .map(|seed| format!("{PERSISTENCE}/{seed}"));
-    let integration = seed_files(&package.join("tests"), |seed| {
-        seed.starts_with(PERSISTENCE) || has_seed_extension(seed)
-    })
-    .into_iter()
-    .map(|seed| format!("tests/{seed}"));
-    units.chain(integration).collect()
+    let sources = SOURCE_DIRS.iter().flat_map(|dir| {
+        seed_files(&package.join(dir), is_seed)
+            .into_iter()
+            .map(move |seed| format!("{dir}/{seed}"))
+    });
+    units.chain(sources).collect()
 }
 
 fn names_test(path: &syn::Path) -> bool {
@@ -842,6 +854,14 @@ fn is_closure_form(tokens: proc_macro2::TokenStream) -> bool {
 /// test function. A comment naming the macro, an empty invocation, a
 /// function without a test attribute and a closure outside a test replay
 /// nothing on their own.
+///
+/// The answer is syntactic, and wrong both ways in known cases that pull
+/// against each other. A `proptest!` quoted inside `quote!` or `stringify!`
+/// counts, though it registers nothing. A property generated through
+/// `macro_rules!`, under `cfg_if!`, or behind a wrapper whose arguments are
+/// not statements or expressions, `wrap!(label => proptest! { .. })`, is
+/// missed. Reading every macro body as tokens would catch the second kind
+/// and count more of the first.
 fn declares_property(source: &str) -> bool {
     #[derive(Default)]
     struct Finder {
@@ -868,9 +888,37 @@ fn declares_property(source: &str) -> bool {
                 .segments
                 .last()
                 .is_some_and(|segment| segment.ident == "proptest");
-            self.found |= named
-                && (holds_test_function(mac.tokens.clone())
-                    || (self.in_test && is_closure_form(mac.tokens.clone())));
+            if named {
+                self.found |= holds_test_function(mac.tokens.clone())
+                    || (self.in_test && is_closure_form(mac.tokens.clone()));
+            } else {
+                self.visit_macro_body(mac.tokens.clone());
+            }
+        }
+    }
+    impl Finder {
+        /// Visits another macro's body as statements, items among them, or
+        /// as comma-separated expressions. A `macro_rules!` definition parses
+        /// as neither and counts for nothing, and a file invoking it shows no
+        /// `proptest!` either, so a property a macro generates goes undetected.
+        fn visit_macro_body(
+            &mut self,
+            tokens: proc_macro2::TokenStream,
+        ) {
+            use syn::parse::Parser;
+            use syn::visit::Visit;
+            if let Ok(statements) = syn::Block::parse_within.parse2(tokens.clone()) {
+                for statement in &statements {
+                    self.visit_stmt(statement);
+                }
+            } else if let Ok(expressions) =
+                syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+                    .parse2(tokens)
+            {
+                for expression in &expressions {
+                    self.visit_expr(expression);
+                }
+            }
         }
     }
     syn::parse_file(source).is_ok_and(|file| {
@@ -880,52 +928,125 @@ fn declares_property(source: &str) -> bool {
     })
 }
 
-/// `path` below the directory `dir`, as a string relative to `dir`.
-fn below<'a>(
-    path: &'a str,
-    dir: &str,
-) -> Option<&'a str> {
-    path.strip_prefix(dir)?.strip_prefix('/')
+/// The seed file proptest records for the properties in `source`, both
+/// relative to `package`, following `FileFailurePersistence::resolve`. The
+/// search for a `lib.rs` or `main.rs` climbs from the source's directory past
+/// the package root, as proptest's does, but stops at a directory below the
+/// root that holds its own `Cargo.toml`: a source there belongs to another
+/// package. `None` for such a source, and for one whose seed lands outside
+/// the package.
+fn recorded_seed(
+    package: &Path,
+    source: &Path,
+) -> Option<PathBuf> {
+    let source = package.join(source);
+    let mut dir = source.as_path();
+    while let Some(parent) = dir.parent() {
+        dir = parent;
+        if dir.starts_with(package) && dir != package && dir.join("Cargo.toml").exists() {
+            return None;
+        }
+        if ["lib.rs", "main.rs"]
+            .iter()
+            .any(|root| dir.join(root).is_file())
+        {
+            let below = source
+                .strip_prefix(dir)
+                .expect("the source is below its anchor");
+            let seed = dir
+                .parent()
+                .unwrap_or(dir)
+                .join(PERSISTENCE)
+                .join(below)
+                .with_extension("txt");
+            return seed.strip_prefix(package).ok().map(Path::to_path_buf);
+        }
+    }
+    source
+        .with_extension(PERSISTENCE)
+        .strip_prefix(package)
+        .ok()
+        .map(Path::to_path_buf)
 }
 
-/// The directory test targets under `tests`: subdirectories holding a
-/// `main.rs`, as Cargo discovers them.
-fn directory_targets(tests: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(tests).map_or_else(
-        |_| Vec::new(),
-        |entries| {
-            entries
-                .map(|entry| entry.expect("directory entry").path())
-                .filter(|target| target.join("main.rs").is_file())
-                .collect()
-        },
-    )
+/// The sources that might record `seed`, a `<dir>/proptest-regressions/<module>.txt`
+/// path relative to `package`: each `<dir>/<anchor>/<module>.rs`.
+fn parallel_sources(
+    package: &Path,
+    seed: &Path,
+) -> Vec<PathBuf> {
+    let components: Vec<_> = seed.components().collect();
+    let mut sources = Vec::new();
+    for (at, component) in components.iter().enumerate() {
+        if component.as_os_str() != PERSISTENCE {
+            continue;
+        }
+        let module: PathBuf = components[at + 1..].iter().collect();
+        let dir: PathBuf = components[..at].iter().collect();
+        let Ok(entries) = std::fs::read_dir(package.join(&dir)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            sources.push(
+                dir.join(entry.file_name())
+                    .join(&module)
+                    .with_extension("rs"),
+            );
+        }
+    }
+    sources
 }
 
-/// The file whose properties replay `seed` in the package rooted at
-/// `package`, when that file declares any. A seed under
-/// `tests/proptest-regressions/` carries no target name, so any directory
-/// target with a matching module may own it.
-fn seed_owner(
+/// The files in the package rooted at `package` whose properties replay
+/// `seed`, sorted: the sources a `seed` path could name, kept when proptest
+/// resolves their seed to `seed` and they declare a property.
+fn seed_owners(
     package: &Path,
     seed: &str,
-) -> Option<PathBuf> {
-    let candidates = if let Some(unit) = below(seed, PERSISTENCE) {
-        vec![package.join("src").join(unit)]
-    } else if let Some(module) = below(seed, "tests").and_then(|rest| below(rest, PERSISTENCE)) {
-        directory_targets(&package.join("tests"))
-            .into_iter()
-            .map(|target| target.join(module))
-            .collect()
-    } else if below(seed, "tests").is_some() && has_seed_extension(Path::new(seed)) {
-        vec![package.join(seed)]
+) -> Vec<String> {
+    let seed = Path::new(seed);
+    let candidates = if has_seed_extension(seed) {
+        vec![seed.with_extension("rs")]
     } else {
-        Vec::new()
+        parallel_sources(package, seed)
     };
-    candidates
+    let mut owners: Vec<String> = candidates
         .into_iter()
-        .map(|candidate| candidate.with_extension("rs"))
-        .find(|owner| std::fs::read_to_string(owner).is_ok_and(|source| declares_property(&source)))
+        .filter(|source| recorded_seed(package, source).as_deref() == Some(seed))
+        .filter(|source| {
+            std::fs::read_to_string(package.join(source)).is_ok_and(|text| declares_property(&text))
+        })
+        .map(|source| source.to_string_lossy().replace('\\', "/"))
+        .collect();
+    owners.sort();
+    owners
+}
+
+/// The targets of `package`, a `cargo metadata` package, other than
+/// examples, whose root lies outside `SOURCE_DIRS`, where `recorded_seeds`
+/// would miss their seeds. The gates build and test every target, and only an
+/// example's properties never run there.
+fn uninventoried_targets(package: &Value) -> Vec<String> {
+    let dir = Path::new(package["manifest_path"].as_str().expect("manifest path"))
+        .parent()
+        .expect("package directory");
+    package["targets"]
+        .as_array()
+        .expect("targets array")
+        .iter()
+        .filter(|target| {
+            target["kind"]
+                .as_array()
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind != "example"))
+        })
+        .filter(|target| {
+            let source = Path::new(target["src_path"].as_str().expect("source path"));
+            !SOURCE_DIRS
+                .iter()
+                .any(|source_dir| source.starts_with(dir.join(source_dir)))
+        })
+        .map(|target| target["name"].as_str().expect("target name").to_owned())
+        .collect()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -933,6 +1054,7 @@ enum SeedProblem {
     Unlisted(String),
     NotRecorded(String),
     NoProperty(String),
+    Shared { seed: String, owners: Vec<String> },
 }
 
 impl std::fmt::Display for SeedProblem {
@@ -944,6 +1066,12 @@ impl std::fmt::Display for SeedProblem {
             Self::Unlisted(seed) => write!(f, "{seed} is recorded but not listed"),
             Self::NotRecorded(seed) => write!(f, "{seed} is listed but not recorded"),
             Self::NoProperty(seed) => write!(f, "no property replays {seed}"),
+            Self::Shared { seed, owners } => write!(
+                f,
+                "{seed} is replayed by each of {}: move the properties into \
+                 modules whose paths below their targets differ",
+                owners.join(", ")
+            ),
         }
     }
 }
@@ -962,24 +1090,46 @@ fn seed_problems(
     let not_recorded = listed
         .difference(&recorded)
         .map(|seed| SeedProblem::NotRecorded(seed.clone()));
-    let orphaned = listed
-        .iter()
-        .filter(|seed| seed_owner(package, seed).is_none())
-        .map(|seed| SeedProblem::NoProperty(seed.clone()));
-    unlisted.chain(not_recorded).chain(orphaned).collect()
+    let unowned = listed.iter().filter_map(|seed| {
+        let owners = seed_owners(package, seed);
+        match owners.len() {
+            0 => Some(SeedProblem::NoProperty(seed.clone())),
+            1 => None,
+            _ => Some(SeedProblem::Shared {
+                seed: seed.clone(),
+                owners,
+            }),
+        }
+    });
+    unlisted.chain(not_recorded).chain(unowned).collect()
 }
 
+/// Two known limits: a module file that no target uses still counts as an
+/// owner, so its properties can make a seed look shared, and a module pulled
+/// in with `#[path]` from outside `SOURCE_DIRS` is not followed.
 #[test]
 fn recorded_property_test_seeds_follow_the_tests_that_replay_them() {
     let metadata = metadata(&root(), &[]);
     let members = metadata["workspace_members"]
         .as_array()
         .expect("workspace_members array");
-    let member_dirs: BTreeSet<PathBuf> = metadata["packages"]
+    let member_packages: Vec<&Value> = metadata["packages"]
         .as_array()
         .expect("packages array")
         .iter()
         .filter(|p| members.contains(&p["id"]))
+        .collect();
+    for member in &member_packages {
+        let stray = uninventoried_targets(member);
+        assert!(
+            stray.is_empty(),
+            "{} has targets outside {SOURCE_DIRS:?}, where their seeds go unchecked: \
+             move {stray:?} under src/ or tests/",
+            member["name"].as_str().expect("package name")
+        );
+    }
+    let member_dirs: BTreeSet<PathBuf> = member_packages
+        .iter()
         .map(|p| {
             Path::new(p["manifest_path"].as_str().expect("manifest path"))
                 .parent()
@@ -1033,6 +1183,7 @@ fn no_property(seed: &str) -> Vec<SeedProblem> {
 #[test]
 fn a_seed_beside_an_integration_property_is_accepted() {
     let package = package_with(&[
+        ("Cargo.toml", "[package]\n"),
         ("src/lib.rs", PROPERTY),
         ("proptest-regressions/lib.txt", SEED),
         ("tests/cli.rs", PROPERTY),
@@ -1137,6 +1288,22 @@ fn a_property_is_a_proptest_invocation_holding_a_test_function() {
             "the configured move closure form in a test",
             "#[test]\nfn holds() {\n    proptest!(ProptestConfig::with_cases(1), move |(x in 0..1u8)| {});\n}\n",
         ),
+        (
+            "the macro inside another macro",
+            "wrapper! {\n    proptest! {\n        #[test]\n        fn holds(x in 0..1u8) {}\n    }\n}\n",
+        ),
+        (
+            "the closure form in a test inside another macro",
+            "wrapper! {\n    #[test]\n    fn holds() {\n        proptest!(|(x in 0..1u8)| {});\n    }\n}\n",
+        ),
+        (
+            "the closure form among statements of a macro in a test",
+            "#[test]\nfn holds() {\n    wrapper! {\n        let s = 0..1u8;\n        proptest!(|(x in s)| {});\n    }\n}\n",
+        ),
+        (
+            "the closure form as a macro argument in a test",
+            "#[test]\nfn holds() {\n    wrapper!(1, proptest!(|(x in 0..1u8)| {}));\n}\n",
+        ),
     ] {
         assert!(declares_property(source), "{shape}");
     }
@@ -1167,8 +1334,52 @@ fn a_property_is_a_proptest_invocation_holding_a_test_function() {
             "the closure form in a function nested in a test",
             "#[test]\nfn plain() {\n    fn helper() {\n        proptest!(|(x in 0..1u8)| {});\n    }\n}\n",
         ),
+        (
+            "the closure form outside a test inside another macro",
+            "wrapper! {\n    fn helper() {\n        proptest!(|(x in 0..1u8)| {});\n    }\n}\n",
+        ),
+        (
+            "the closure form in a function nested in a test inside another macro",
+            "wrapper! {\n    #[test]\n    fn plain() {\n        fn helper() {\n            proptest!(|(x in 0..1u8)| {});\n        }\n    }\n}\n",
+        ),
+        (
+            "a function without a test attribute inside another macro",
+            "wrapper! {\n    proptest! {\n        fn holds(x in 0..1u8) {}\n    }\n}\n",
+        ),
     ] {
         assert!(!declares_property(source), "{shape}");
+    }
+}
+
+#[test]
+fn the_property_check_s_known_false_results_stay_as_documented() {
+    for (shape, source) in [
+        (
+            "a property quoted by stringify",
+            "const S: &str = stringify!(proptest! {\n    #[test]\n    fn holds(x in 0..1u8) {}\n});\n",
+        ),
+        (
+            "a property quoted by quote",
+            "fn tokens() {\n    quote! {\n        proptest! {\n            #[test]\n            fn holds(x in 0..1u8) {}\n        }\n    };\n}\n",
+        ),
+    ] {
+        assert!(declares_property(source), "{shape} counts");
+    }
+    for (shape, source) in [
+        (
+            "a property a macro_rules definition generates",
+            "macro_rules! props {\n    () => {\n        proptest! {\n            #[test]\n            fn holds(x in 0..1u8) {}\n        }\n    };\n}\nprops!();\n",
+        ),
+        (
+            "a property under cfg_if",
+            "cfg_if::cfg_if! {\n    if #[cfg(test)] {\n        proptest! {\n            #[test]\n            fn holds(x in 0..1u8) {}\n        }\n    }\n}\n",
+        ),
+        (
+            "a property behind a forwarding wrapper",
+            "wrap!(label => proptest! {\n    #[test]\n    fn holds(x in 0..1u8) {}\n});\n",
+        ),
+    ] {
+        assert!(!declares_property(source), "{shape} is missed");
     }
 }
 
@@ -1247,6 +1458,215 @@ fn a_directory_target_seed_without_its_module_is_rejected() {
             SeedProblem::NoProperty(seeds[0].to_owned()),
             SeedProblem::NoProperty(seeds[1].to_owned()),
         ]
+    );
+}
+
+#[test]
+fn directory_targets_with_a_module_at_one_path_are_rejected() {
+    let package = package_with(&[
+        ("tests/alpha/main.rs", "mod laws;\n"),
+        ("tests/alpha/laws.rs", PROPERTY),
+        ("tests/beta/main.rs", "mod laws;\n"),
+        ("tests/beta/laws.rs", PROPERTY),
+        ("tests/proptest-regressions/laws.txt", SEED),
+    ]);
+    assert_eq!(
+        seed_problems(package.path(), &["tests/proptest-regressions/laws.txt"]),
+        [SeedProblem::Shared {
+            seed: "tests/proptest-regressions/laws.txt".to_owned(),
+            owners: vec![
+                "tests/alpha/laws.rs".to_owned(),
+                "tests/beta/laws.rs".to_owned(),
+            ],
+        }]
+    );
+}
+
+#[test]
+fn directory_targets_with_properties_in_main_are_rejected() {
+    let package = package_with(&[
+        ("tests/alpha/main.rs", PROPERTY),
+        ("tests/beta/main.rs", PROPERTY),
+        ("tests/gamma/main.rs", "#[test]\nfn plain() {}\n"),
+        ("tests/proptest-regressions/main.txt", SEED),
+    ]);
+    assert_eq!(
+        seed_problems(package.path(), &["tests/proptest-regressions/main.txt"]),
+        [SeedProblem::Shared {
+            seed: "tests/proptest-regressions/main.txt".to_owned(),
+            owners: vec![
+                "tests/alpha/main.rs".to_owned(),
+                "tests/beta/main.rs".to_owned(),
+            ],
+        }]
+    );
+}
+
+#[test]
+fn a_module_below_its_own_main_rs_records_seeds_beside_that_directory() {
+    let package = package_with(&[
+        ("tests/suite/main.rs", "mod sub;\n"),
+        ("tests/suite/sub/main.rs", "fn main() {}\n"),
+        ("tests/suite/sub/mod.rs", "mod laws;\n"),
+        ("tests/suite/sub/laws.rs", PROPERTY),
+        ("tests/suite/proptest-regressions/laws.txt", SEED),
+    ]);
+    let seed = "tests/suite/proptest-regressions/laws.txt";
+    assert_eq!(seed_problems(package.path(), &[seed]), []);
+    assert_eq!(
+        seed_problems(package.path(), &[]),
+        [SeedProblem::Unlisted(seed.to_owned())]
+    );
+}
+
+#[test]
+fn a_module_below_its_own_main_rs_does_not_own_the_target_s_seed() {
+    let package = package_with(&[
+        ("tests/suite/main.rs", "mod sub;\n"),
+        ("tests/suite/sub/main.rs", "fn main() {}\n"),
+        ("tests/suite/sub/mod.rs", "mod laws;\n"),
+        ("tests/suite/sub/laws.rs", PROPERTY),
+        ("tests/proptest-regressions/sub/laws.txt", SEED),
+    ]);
+    assert_eq!(
+        seed_problems(package.path(), &["tests/proptest-regressions/sub/laws.txt"]),
+        no_property("tests/proptest-regressions/sub/laws.txt")
+    );
+}
+
+#[test]
+fn targets_outside_the_inventoried_directories_are_refused() {
+    let package = serde_json::json!({
+        "manifest_path": "/p/Cargo.toml",
+        "targets": [
+            { "name": "p", "kind": ["lib"], "src_path": "/p/src/lib.rs" },
+            { "name": "tool", "kind": ["bin"], "src_path": "/p/tools/main.rs" },
+            { "name": "demo", "kind": ["example"], "src_path": "/p/examples/demo.rs" },
+            { "name": "speed", "kind": ["bench"], "src_path": "/p/benches/speed.rs" },
+            { "name": "cli", "kind": ["test"], "src_path": "/p/tests/cli.rs" },
+            { "name": "suite", "kind": ["test"], "src_path": "/p/tests/suite/main.rs" },
+            { "name": "inline", "kind": ["test"], "src_path": "/p/src/inline.rs" },
+            { "name": "laws", "kind": ["test"], "src_path": "/p/checks/laws.rs" },
+            { "name": "near", "kind": ["test"], "src_path": "/p/tests-extra/near.rs" },
+        ],
+    });
+    assert_eq!(
+        uninventoried_targets(&package),
+        ["tool", "speed", "laws", "near"]
+    );
+}
+
+#[test]
+fn a_seed_beside_a_module_of_a_library_is_rejected() {
+    let package = package_with(&[
+        ("src/lib.rs", "mod laws;\n"),
+        ("src/laws.rs", PROPERTY),
+        ("src/laws.proptest-regressions", SEED),
+    ]);
+    assert_eq!(
+        seed_problems(package.path(), &["src/laws.proptest-regressions"]),
+        no_property("src/laws.proptest-regressions")
+    );
+}
+
+#[test]
+fn a_seed_beside_the_main_rs_of_a_directory_target_is_rejected() {
+    let package = package_with(&[
+        ("tests/suite/main.rs", PROPERTY),
+        ("tests/suite/main.proptest-regressions", SEED),
+    ]);
+    assert_eq!(
+        seed_problems(package.path(), &["tests/suite/main.proptest-regressions"]),
+        no_property("tests/suite/main.proptest-regressions")
+    );
+}
+
+#[test]
+fn a_seed_beside_a_module_of_a_directory_target_is_rejected() {
+    let package = package_with(&[
+        ("tests/suite/main.rs", "mod laws;\n"),
+        ("tests/suite/laws.rs", PROPERTY),
+        ("tests/suite/laws.proptest-regressions", SEED),
+    ]);
+    assert_eq!(
+        seed_problems(package.path(), &["tests/suite/laws.proptest-regressions"]),
+        no_property("tests/suite/laws.proptest-regressions")
+    );
+}
+
+#[test]
+fn a_seed_beside_a_test_below_a_lib_rs_at_the_package_root_is_rejected() {
+    let package = package_with(&[
+        ("Cargo.toml", "[package]\n"),
+        ("lib.rs", ""),
+        ("tests/cli.rs", PROPERTY),
+        ("tests/cli.proptest-regressions", SEED),
+    ]);
+    assert_eq!(
+        seed_problems(package.path(), &["tests/cli.proptest-regressions"]),
+        no_property("tests/cli.proptest-regressions")
+    );
+}
+
+#[test]
+fn a_seed_beside_a_test_below_a_lib_rs_above_the_package_is_rejected() {
+    let outer = package_with(&[
+        ("lib.rs", ""),
+        ("p/Cargo.toml", "[package]\n"),
+        ("p/tests/cli.rs", PROPERTY),
+        ("p/tests/cli.proptest-regressions", SEED),
+    ]);
+    assert_eq!(
+        seed_problems(&outer.path().join("p"), &["tests/cli.proptest-regressions"]),
+        no_property("tests/cli.proptest-regressions")
+    );
+}
+
+#[test]
+fn a_nested_package_beside_a_target_does_not_share_its_seed() {
+    let beside = package_with(&[
+        ("Cargo.toml", "[package]\n"),
+        ("tests/suite/main.rs", "mod laws;\n"),
+        ("tests/suite/laws.rs", PROPERTY),
+        ("tests/nested/Cargo.toml", "[package]\n"),
+        ("tests/nested/main.rs", "mod laws;\n"),
+        ("tests/nested/laws.rs", PROPERTY),
+        ("tests/proptest-regressions/laws.txt", SEED),
+    ]);
+    assert_eq!(
+        seed_problems(beside.path(), &["tests/proptest-regressions/laws.txt"]),
+        []
+    );
+}
+
+#[test]
+fn a_nested_package_inside_a_target_does_not_own_its_seed() {
+    let below = package_with(&[
+        ("Cargo.toml", "[package]\n"),
+        ("tests/suite/main.rs", "mod pkg;\n"),
+        ("tests/suite/pkg/Cargo.toml", "[package]\n"),
+        ("tests/suite/pkg/laws.rs", PROPERTY),
+        ("tests/proptest-regressions/pkg/laws.txt", SEED),
+    ]);
+    assert_eq!(
+        seed_problems(below.path(), &["tests/proptest-regressions/pkg/laws.txt"]),
+        no_property("tests/proptest-regressions/pkg/laws.txt")
+    );
+}
+
+#[test]
+fn a_seed_of_a_binary_under_src_is_recorded() {
+    let package = package_with(&[
+        ("src/lib.rs", ""),
+        ("src/bin/tool/main.rs", "mod x;\n"),
+        ("src/bin/tool/x.rs", PROPERTY),
+        ("src/bin/proptest-regressions/x.txt", SEED),
+    ]);
+    let seed = "src/bin/proptest-regressions/x.txt";
+    assert_eq!(seed_problems(package.path(), &[seed]), []);
+    assert_eq!(
+        seed_problems(package.path(), &[]),
+        [SeedProblem::Unlisted(seed.to_owned())]
     );
 }
 
