@@ -9,7 +9,7 @@ use crate::changed::verdict::{Edits, Inputs, Threshold, evaluate};
 use crate::coverage::{Coverage, CoverageUnit, read_coverage};
 use crate::discover::{Worktree, discover_probed};
 use crate::duplicates::Scan;
-use crate::{Discovery, DiscoveryScope, FileAnalysis, Mode};
+use crate::{Discovery, DiscoveryScope, FileAnalysis, GitLines, Mode};
 use cargo_crap_core::coverage::CoverageKind;
 use cargo_crap_core::delta::{CraptsBaseline, load_crapts_baseline};
 use cargo_crap_core::entry::{CrapEntry, MissingCoveragePolicy, ScopeDiagnostics};
@@ -221,6 +221,22 @@ fn measure(
     })
 }
 
+/// A head file whose analysis holds no row has no line translation, and no
+/// row for the hunks to meet either.
+fn file_edits<'a>(
+    edits: &'a FileEdits,
+    head: Option<&'a FileAnalysis>,
+) -> Edits<'a> {
+    static LF_ONLY: GitLines = GitLines::LF_ONLY;
+    match edits {
+        FileEdits::Added => Edits::Added,
+        FileEdits::Hunks(hunks) => Edits::Hunks {
+            hunks,
+            lines: head.map_or(&LF_ONLY, |head| &head.git_lines),
+        },
+    }
+}
+
 fn changed_section(
     selection: &Selection,
     files: &[FileAnalysis],
@@ -234,25 +250,30 @@ fn changed_section(
         .iter()
         .filter_map(|file| file.rows.first().map(|row| (row.file.as_path(), file)))
         .collect();
+    let heads: Vec<Option<&FileAnalysis>> = selection
+        .files
+        .iter()
+        .map(|file| {
+            file.head
+                .as_deref()
+                .and_then(|path| by_path.get(path))
+                .copied()
+        })
+        .collect();
     let changed: Vec<ChangedFile<'_>> = selection
         .files
         .iter()
-        .map(|file| ChangedFile {
+        .zip(&heads)
+        .map(|(file, head)| ChangedFile {
             base: file.base.as_ref().map_or(&[][..], |base| &base.rows),
-            head: file
-                .head
-                .as_deref()
-                .and_then(|path| by_path.get(path))
-                .map_or(&[][..], |head| &head.rows),
+            head: head.map_or(&[][..], |head| &head.rows),
         })
         .collect();
     let edits: Vec<Edits<'_>> = selection
         .files
         .iter()
-        .map(|file| match &file.edits {
-            FileEdits::Added => Edits::Added,
-            FileEdits::Hunks(hunks) => Edits::Hunks(hunks),
-        })
+        .zip(&heads)
+        .map(|(file, head)| file_edits(&file.edits, *head))
         .collect();
     let matching = classify(&changed);
     let judged = evaluate(&Inputs {

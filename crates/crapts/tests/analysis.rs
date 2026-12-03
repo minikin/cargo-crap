@@ -2,7 +2,7 @@ mod support;
 
 use std::path::Path;
 
-use crapts::{FileStatus, Mode, Side, analyze};
+use crapts::{FileStatus, GitLines, Mode, Side, analyze};
 
 fn complexity(
     source: &str,
@@ -1023,5 +1023,44 @@ proptest::proptest! {
         source.push('}');
         let result = analyze(Path::new("list.ts"), source.as_bytes(), Mode::Strict(Side::Head)).unwrap();
         proptest::prop_assert_eq!(&result.rows[0].statement_lines, &expected);
+    }
+}
+
+#[test]
+fn every_status_records_the_git_lines_of_its_source() {
+    for (source, status) in [
+        (
+            "const x = 1\rfunction ok() { return x }\n",
+            FileStatus::Clean,
+        ),
+        ("const x = 1\rconst y; 1 # 2\n", FileStatus::Recovered),
+        (
+            "const x = 1\rfunction partial() {",
+            FileStatus::SkippedFatal,
+        ),
+    ] {
+        let file = analyze(Path::new("status.js"), source.as_bytes(), Mode::Ordinary).unwrap();
+        assert_eq!(file.status, status, "{source:?}");
+        assert_eq!(file.git_lines, GitLines::new(source), "{source:?}");
+        assert_eq!(file.git_lines.line(2), 1, "{source:?}");
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(support::proptest_config())]
+
+    #[test]
+    fn the_recorded_git_lines_are_the_sources_whatever_the_status(
+        pieces in proptest::collection::vec(
+            proptest::sample::select(vec![
+                "function f() {", "}", "return 1", "const x = 1", "let s = 'abc",
+                "1 # 2", "@", "\n", "\r\n", "\r", "\u{2028}", "\u{2029}",
+            ]),
+            0..24,
+        ),
+    ) {
+        let source = pieces.concat();
+        let file = analyze(Path::new("any.js"), source.as_bytes(), Mode::Ordinary).unwrap();
+        proptest::prop_assert_eq!(&file.git_lines, &GitLines::new(&source), "{:?}", source);
     }
 }
