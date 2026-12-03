@@ -11,6 +11,7 @@ pub mod duplicates;
 pub mod fingerprint;
 mod lines;
 mod names;
+mod nesting;
 mod signals;
 
 pub use analyze::{FileAnalysis, FileStatus, InputError, Mode, Row, Side, analyze};

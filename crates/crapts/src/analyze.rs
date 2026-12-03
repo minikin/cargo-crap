@@ -189,26 +189,47 @@ impl HeadAnalysis {
     }
 }
 
+type Analysis = (
+    FileAnalysis,
+    Vec<cargo_crap_core::duplicates::model::FunctionPrint>,
+);
+
+/// Parses and walks on a stack sized for `bytes`, since both recurse once
+/// per nesting level.
 pub(crate) fn analyze_file(
     path: &Path,
     bytes: &[u8],
     mode: Mode,
     with_prints: bool,
-) -> Result<
-    (
-        FileAnalysis,
-        Vec<cargo_crap_core::duplicates::model::FunctionPrint>,
-    ),
-    InputError,
-> {
-    let side = match mode {
-        Mode::Ordinary => None,
-        Mode::Strict(side) => Some(side),
-    };
-    let error = |message: String| InputError {
-        side,
+) -> Result<Analysis, InputError> {
+    crate::nesting::on_stack(crate::nesting::stack_size(bytes.len()), || {
+        analyze_here(path, bytes, mode, with_prints)
+    })
+    .map_err(|e| located(path, mode, format!("cannot start the analysis thread: {e}")))?
+}
+
+fn located(
+    path: &Path,
+    mode: Mode,
+    message: String,
+) -> InputError {
+    InputError {
+        side: match mode {
+            Mode::Ordinary => None,
+            Mode::Strict(side) => Some(side),
+        },
         ..InputError::at(path, message)
-    };
+    }
+}
+
+fn analyze_here(
+    path: &Path,
+    bytes: &[u8],
+    mode: Mode,
+    with_prints: bool,
+) -> Result<Analysis, InputError> {
+    let strict = mode != Mode::Ordinary;
+    let error = |message: String| located(path, mode, message);
     let source = std::str::from_utf8(bytes)
         .map_err(|e| error(format!("invalid UTF-8 at byte {}", e.valid_up_to())))?;
     let grammar = grammar_for(path).map_err(|e| error(e.to_string()))?;
@@ -224,25 +245,13 @@ pub(crate) fn analyze_file(
         warnings: Vec::new(),
         git_lines: lines.git_lines().clone(),
     };
-    if let Some(diagnostic) = parsed.diagnostics.first() {
-        // Oxc exposes a fatal flag without tagging the responsible diagnostic.
-        // A module error can follow it and a recoverable parser error can precede it.
-        let message = if parsed.fatal_error {
-            parsed
-                .diagnostics
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(" | ")
-        } else {
-            diagnostic.to_string()
-        };
-        let problem = error(format!("parse error: {message}"));
-        if side.is_some() {
+    for (message, fatal) in problems(&parsed) {
+        let problem = error(message);
+        if strict {
             return Err(problem);
         }
         file.warnings.push(problem.to_string());
-        if parsed.fatal_error {
+        if fatal {
             file.status = FileStatus::SkippedFatal;
             return Ok((file, Vec::new()));
         }
@@ -284,6 +293,34 @@ pub(crate) fn analyze_file(
         Vec::new()
     };
     Ok((file, prints))
+}
+
+/// What rules the parse out, in order, each with whether it ends the
+/// analysis: a parse diagnostic, then nesting past the limit.
+fn problems(parsed: &oxc_parser::ParserReturn<'_>) -> Vec<(String, bool)> {
+    let mut found = Vec::new();
+    if let Some(diagnostic) = parsed.diagnostics.first() {
+        // Oxc exposes a fatal flag without tagging the responsible diagnostic.
+        // A module error can follow it and a recoverable parser error can precede it.
+        let message = if parsed.fatal_error {
+            parsed
+                .diagnostics
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" | ")
+        } else {
+            diagnostic.to_string()
+        };
+        found.push((format!("parse error: {message}"), parsed.fatal_error));
+        if parsed.fatal_error {
+            return found;
+        }
+    }
+    if crate::nesting::too_deep(&parsed.program) {
+        found.push((crate::nesting::TOO_DEEP.to_owned(), true));
+    }
+    found
 }
 
 pub(crate) fn grammar_for(path: &Path) -> Result<SourceType, oxc_span::UnknownExtension> {
@@ -872,7 +909,7 @@ pub(crate) fn link_head<'a, 'b>(expr: &'b Expression<'a>) -> Option<&'b Expressi
 }
 
 /// The wrapper or link `expr` is, split for the work stack.
-fn stack_wrapper<'a, 'b, V: Visit<'a>>(
+pub(crate) fn stack_wrapper<'a, 'b, V: Visit<'a>>(
     visitor: &V,
     expr: &'b Expression<'a>,
 ) -> Option<Wrapper<'a, 'b>> {
@@ -1393,6 +1430,101 @@ impl<'a> Visit<'a> for Collector<'_> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Analyzes on the caller's stack, which `analyze` does not use.
+    fn here(source: &str) -> FileAnalysis {
+        let (file, _) = analyze_here(
+            Path::new("chain.ts"),
+            source.as_bytes(),
+            Mode::Ordinary,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            file.status,
+            FileStatus::Clean,
+            "{}",
+            &source[..source.len().min(60)]
+        );
+        file
+    }
+
+    #[test]
+    fn long_chains_are_walked_on_a_test_thread_stack() {
+        // The callback sits at the innermost operand or head, so its row
+        // only appears when the whole chain was descended, by the scoring
+        // walks and the duplicate normalizer alike.
+        let mut sources = vec![format!(
+            "function f(x) {{ return g(() => 1){} }}",
+            " && x".repeat(200_000)
+        )];
+        for operand in [" + x", " as number + x", " satisfies number + x"] {
+            sources.push(format!(
+                "function f(x) {{ return g(() => 1){} }}",
+                operand.repeat(200_000)
+            ));
+        }
+        sources.push(format!(
+            "function f(x) {{ return a + g(() => 1){} }}",
+            "!".repeat(200_000)
+        ));
+        for run in deep_wrapper_runs(200_000)
+            .into_iter()
+            .chain(deep_link_chains(200_000))
+        {
+            sources.push(format!("function f(x) {{ return g(() => 1){run} }}"));
+        }
+        for source in sources {
+            let file = here(&source);
+            let names: Vec<_> = file.rows.iter().map(|row| row.name.as_str()).collect();
+            assert_eq!(names.len(), 2, "{}: {names:?}", &source[..60]);
+        }
+    }
+
+    #[test]
+    fn long_type_chains_are_walked_on_a_test_thread_stack() {
+        let count = 100_000;
+        let path = ".B".repeat(count);
+        for declaration in [
+            format!("type T = string{};", "[]".repeat(count)),
+            format!("type U = A{};", "['k']".repeat(count)),
+            format!("type V = A{path};"),
+            format!("type Q = typeof a{path};"),
+            format!("class C implements A{path} {{}}"),
+            format!("type I = import(\"m\").A{path};"),
+            format!("type N = string{}?;", "!".repeat(count)),
+            format!("function g(x: T{}) {{}}", "[]".repeat(count)),
+        ] {
+            let source = format!("{declaration}\nfunction f() {{ return 1 }}");
+            assert!(
+                here(&source).rows.iter().any(|row| row.name == "f"),
+                "{}",
+                &source[..40]
+            );
+        }
+    }
+
+    /// A recursive walk of `x.p.p.p...` takes one set of frames per member. On
+    /// an 8 MiB stack in a debug build on this target it reaches about 12,480
+    /// members, 6,720 with a `!` before each and 4,598 with two, and the pins sit
+    /// 12%, 9% and 9% below that. Member chains ride the work stack and pass
+    /// 199,999 links, so a pin fails only if they are walked recursively, or by a
+    /// walk that costs more per member. Frame sizes on other targets are not
+    /// measured.
+    #[cfg(all(debug_assertions, target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn a_member_chain_keeps_its_debug_build_depth() {
+        for (segment, count) in [(".p", 11_000), ("!.p", 6_100), ("!!.p", 4_200)] {
+            let source = format!("function f(x) {{ return x{} }}", segment.repeat(count));
+            let rows = std::thread::Builder::new()
+                .stack_size(8 << 20)
+                .spawn(move || here(&source).rows.len())
+                .unwrap()
+                .join()
+                .unwrap();
+            assert_eq!(rows, 1, "{segment}");
+        }
+    }
 
     #[test]
     fn the_binding_name_does_not_determine_the_arrow_flag() {

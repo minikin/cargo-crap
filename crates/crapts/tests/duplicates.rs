@@ -339,7 +339,7 @@ fn s49_meaningful_jsx_text_contributes_one_slot() {
 }
 
 #[test]
-fn long_logical_and_type_chains_keep_the_scoring_analyzers_stack_bound() {
+fn long_logical_and_type_chains_are_printed_whole() {
     let source = format!(
         "function f(x: T{}) {{ return x{} }}",
         "[]".repeat(20_000),
@@ -351,7 +351,7 @@ fn long_logical_and_type_chains_keep_the_scoring_analyzers_stack_bound() {
 }
 
 #[test]
-fn long_binary_and_wrapped_chains_keep_the_duplicate_normalizer_stack_bound() {
+fn long_binary_and_wrapped_chains_are_normalized_whole() {
     // Wrappers are erased from the shape, so every chain normalizes to the
     // same node count.
     for operand in [" + x", " as number + x", " satisfies number + x"] {
@@ -363,7 +363,7 @@ fn long_binary_and_wrapped_chains_keep_the_duplicate_normalizer_stack_bound() {
 }
 
 #[test]
-fn deep_wrapper_runs_keep_every_scoring_and_duplicate_visitor_stack_bound() {
+fn deep_wrapper_runs_are_normalized_whole() {
     // Wrappers are erased from the shape, so every run normalizes like the
     // bare call.
     let bare = shape("wrapped.ts", "function f(x) { return g(() => 1) }");
@@ -379,7 +379,7 @@ fn deep_wrapper_runs_keep_every_scoring_and_duplicate_visitor_stack_bound() {
 }
 
 #[test]
-fn deep_link_chains_keep_the_duplicate_normalizer_stack_bound() {
+fn deep_link_chains_are_normalized_whole() {
     // Every 18 links of a chain add the same nodes, wrappers being erased,
     // so two short chains fix the count of a deep one.
     let count = |chains: [String; 6]| {

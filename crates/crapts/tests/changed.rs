@@ -2943,6 +2943,30 @@ mod cli {
     }
 
     #[test]
+    fn a_too_deeply_nested_side_of_a_changed_file_exits_2() {
+        let valid = app(6, 2, 1);
+        let deep = format!(
+            "export const f = (x) => {}x{}\n",
+            "(".repeat(1_001),
+            ")".repeat(1_001)
+        );
+        for (side, repo) in [
+            ("base", bad_side(deep.as_bytes(), valid.as_bytes())),
+            ("head", bad_side(valid.as_bytes(), deep.as_bytes())),
+        ] {
+            let out = repo.run(&["--fail-changed", "--output", "out.json"]);
+            let err = refused(&out);
+            contains_all(
+                &err,
+                &[&format!(
+                    "{side} src/app.ts: nested deeper than 1,000 levels"
+                )],
+            );
+            assert!(!repo.root().join("out.json").exists());
+        }
+    }
+
+    #[test]
     fn a_recoverable_parse_in_an_unchanged_file_stays_a_warning() {
         let repo = Repo::with(&[("src/app.ts", &app(6, 2, 1)), ("src/old.ts", RECOVERABLE)]);
         repo.write(

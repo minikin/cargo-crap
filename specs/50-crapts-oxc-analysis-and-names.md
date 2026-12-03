@@ -368,6 +368,27 @@ Then only ok is returned
 And the result for broken.ts carries one warning naming broken.ts and its parse failure
 ```
 
+### Scenario Outline: Skip a file nested deeper than 1,000 levels
+
+```gherkin
+Given "deep.ts" contains "export const f = (x) => <body>" and "good.ts" contains "const ok = () => 1"
+When ordinary analysis reads both files
+Then <result>
+And the process does not abort
+
+Examples:
+  | body                                   | result                                                                                                   |
+  | x inside 990 nested parentheses        | f and ok are returned, no warning                                                                        |
+  | x inside 1,001 nested parentheses      | only ok is returned, and deep.ts carries one warning naming deep.ts and "nested deeper than 1,000 levels" |
+  | x behind 1,001 prefix "!" operators    | as the row above                                                                                         |
+  | x inside 1,001 nested array literals   | as the row above                                                                                         |
+  | x inside 100,000 nested parentheses    | as the row above                                                                                         |
+  | a 100,000-link member chain "x.a.a..." | f and ok are returned, no warning                                                                        |
+  | a 100,000-term sum "x + x + ..."       | f and ok are returned, no warning                                                                        |
+```
+
+A level is one syntax node that encloses an expression, statement or function body, counted from the top of the file, so the enclosing declaration and function count too. One left-nested chain shares a single level: member access, calls, index access, optional links, tagged templates, the operands of a left-nested binary or logical chain, and runs of postfix non-null, `as`, `satisfies` and instantiation wrappers, with or without links. A prefix type assertion `<T>x` counts as a level. Spec 61's duplicate scan reuses this parse, so a skipped file contributes no duplicate members.
+
 ### Scenario Outline: A changed-file comparison requires a clean parse on both sides
 
 ```gherkin
@@ -381,6 +402,8 @@ Examples:
   | base | fatal       |
   | head | recoverable |
   | head | fatal       |
+  | base | too deeply nested |
+  | head | too deeply nested |
 ```
 
 Spec 55 maps this input error to exit status 2 at the changed-gate CLI boundary.
@@ -837,6 +860,10 @@ Run T1 through T25 in order after the Spec 45 handoff and rebase. Each scenario 
 - [x] **T25 - Surface discovery errors with the failing path, pattern or Git command.** Needs: T24.
   Scenarios: _Report discovery failures_.
   Tests: Acceptance for a missing root, an outside-worktree root, a malformed glob on an empty scan and a corrupt disposable Git index.
+
+- [x] **T26 - Skip input nested deeper than 1,000 levels.** Needs: T6.
+  Scenarios: _Skip a file nested deeper than 1,000 levels_, _A changed-file comparison requires a clean parse on both sides_.
+  Tests: Acceptance for each example row and both strict rows, a CLI run proving there is no abort in release and debug builds, and a check that `--duplicates` skips the same file.
 
 ---
 
