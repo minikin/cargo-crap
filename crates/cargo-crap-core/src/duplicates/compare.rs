@@ -56,10 +56,27 @@ pub fn jaccard(
     a: &FunctionPrint,
     b: &FunctionPrint,
 ) -> f64 {
+    #[cfg(test)]
+    JACCARD_CALLS.with(|calls| calls.set(calls.get() + 1));
     let intersection = a.prints.intersection(&b.prints).count();
     // |A ∪ B| = |A| + |B| − |A ∩ B|, which avoids materializing the union.
     let union = a.prints.len() + b.prints.len() - intersection;
-    if union == 0 {
+    ratio(intersection, union)
+}
+
+// Per thread, because tests run in parallel and each counts only its own calls.
+#[cfg(test)]
+thread_local! {
+    static JACCARD_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `num / den` for set sizes, with `0 / 0` read as 1.0: the only way the
+/// denominator is zero is two empty sets, which are identical.
+fn ratio(
+    num: usize,
+    den: usize,
+) -> f64 {
+    if den == 0 {
         return 1.0;
     }
     #[expect(
@@ -67,8 +84,23 @@ pub fn jaccard(
         reason = "set sizes are node counts; f64 is exact far beyond any real function"
     )]
     {
-        intersection as f64 / union as f64
+        num as f64 / den as f64
     }
+}
+
+/// The highest score two functions of these sizes can reach: the smaller
+/// set wholly inside the larger, so `|A ∩ B| = min` and `|A ∪ B| = max`.
+///
+/// Skipping a pair whose ceiling is below the threshold never drops a pair
+/// [`jaccard`] would keep: its numerator is at most `min` and its denominator
+/// at least `max`, and correctly rounded division is monotone in both, so the
+/// rounded score cannot exceed the rounded ceiling. A subset pair scores the
+/// ceiling exactly, which is why the skip must be a strict `<`.
+fn score_ceiling(
+    a_len: usize,
+    b_len: usize,
+) -> f64 {
+    ratio(a_len.min(b_len), a_len.max(b_len))
 }
 
 /// Every unordered pair scoring at or above `threshold`.
@@ -84,13 +116,26 @@ pub fn find_pairs(
     let mut pairs = Vec::new();
     for (i, a) in functions.iter().enumerate() {
         for b in functions.iter().skip(i + 1) {
-            let score = jaccard(a, b);
-            if score >= threshold {
+            if let Some(score) = qualifying_score(a, b, threshold) {
                 pairs.push(ordered_pair(a, b, score));
             }
         }
     }
     pairs
+}
+
+/// The pair's score when it is at or above `threshold`, intersecting the
+/// sets only when their sizes leave that possible.
+fn qualifying_score(
+    a: &FunctionPrint,
+    b: &FunctionPrint,
+    threshold: f64,
+) -> Option<f64> {
+    if score_ceiling(a.prints.len(), b.prints.len()) < threshold {
+        return None;
+    }
+    let score = jaccard(a, b);
+    (score >= threshold).then_some(score)
 }
 
 /// Put the two sides in location order before they are reported, so a pair
@@ -117,6 +162,7 @@ mod tests {
     use super::*;
     use crate::duplicates::model::Fingerprint;
     use proptest::prelude::*;
+    use std::collections::BTreeSet;
 
     fn function(
         name: &str,
@@ -131,6 +177,185 @@ mod tests {
             },
             node_count: ids.len(),
             prints: ids.iter().copied().map(Fingerprint).collect(),
+        }
+    }
+
+    fn print_of(
+        index: usize,
+        prints: &BTreeSet<u64>,
+    ) -> FunctionPrint {
+        let ids: Vec<u64> = prints.iter().copied().collect();
+        function(&index.to_string(), &ids)
+    }
+
+    fn jaccard_calls() -> usize {
+        JACCARD_CALLS.with(std::cell::Cell::get)
+    }
+
+    /// Reference loop with no ceiling: the bounded loop must agree with it.
+    fn unbounded_pairs(
+        functions: &[FunctionPrint],
+        threshold: f64,
+    ) -> Vec<DuplicatePair> {
+        let mut pairs = Vec::new();
+        for (i, a) in functions.iter().enumerate() {
+            for b in functions.iter().skip(i + 1) {
+                let score = jaccard(a, b);
+                if score >= threshold {
+                    pairs.push(ordered_pair(a, b, score));
+                }
+            }
+        }
+        pairs
+    }
+
+    #[test]
+    fn the_ceiling_is_the_size_ratio() {
+        assert!((score_ceiling(1, 4) - 0.25).abs() < f64::EPSILON);
+        assert!((score_ceiling(4, 1) - 0.25).abs() < f64::EPSILON);
+        assert!((score_ceiling(0, 0) - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn a_pair_too_unequal_in_size_is_never_intersected() {
+        let large: Vec<u64> = (1..100).collect();
+        let f = [function("a", &[1]), function("b", &large)];
+        let before = jaccard_calls();
+        assert!(find_pairs(&f, 0.82).is_empty(), "1/99 cannot reach 0.82");
+        assert_eq!(jaccard_calls() - before, 0, "the ceiling skipped the pair");
+    }
+
+    #[test]
+    fn a_pair_that_could_qualify_is_intersected_once() {
+        let f = [function("a", &[1, 2]), function("b", &[2, 3])];
+        let before = jaccard_calls();
+        assert!(find_pairs(&f, 0.82).is_empty(), "1/3 is below 0.82");
+        assert_eq!(
+            jaccard_calls() - before,
+            1,
+            "equal sizes reach the intersection"
+        );
+    }
+
+    #[test]
+    fn thresholds_outside_the_unit_interval_behave_as_before() {
+        let f = [function("a", &[1]), function("b", &[1])];
+        assert!(find_pairs(&f, f64::NAN).is_empty(), "nothing meets NaN");
+        assert!(find_pairs(&f, 1.01).is_empty(), "nothing scores above 1");
+        assert_eq!(find_pairs(&f, -1.0).len(), 1, "everything meets -1");
+    }
+
+    #[test]
+    fn two_empty_sets_keep_their_perfect_score() {
+        let f = [function("a", &[]), function("b", &[])];
+        let pairs = find_pairs(&f, 1.0);
+        assert_eq!(pairs.len(), 1, "empty and empty are identical");
+        assert!((pairs[0].score - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn an_empty_set_never_matches_a_nonempty_one_above_zero() {
+        let f = [function("a", &[]), function("b", &[1])];
+        assert_eq!(find_pairs(&f, 0.0).len(), 1, "zero still meets zero");
+        assert!(
+            find_pairs(&f, f64::MIN_POSITIVE).is_empty(),
+            "zero falls below any positive threshold"
+        );
+    }
+
+    #[test]
+    fn a_subset_scoring_exactly_the_threshold_is_kept() {
+        let ids: Vec<u64> = (0..50).collect();
+        let f = [function("a", &ids), function("b", &ids[..41])];
+        let pairs = find_pairs(&f, 0.82);
+        assert_eq!(pairs.len(), 1, "41/50 rounds to the same f64 as 0.82");
+        assert_eq!(pairs, unbounded_pairs(&f, 0.82));
+    }
+
+    #[test]
+    fn a_subset_scoring_exactly_a_ratio_threshold_is_kept() {
+        for (small, large) in [(1u64, 3u64), (2, 3), (3, 7), (5, 9), (9, 10)] {
+            let ids: Vec<u64> = (0..large).collect();
+            let f = [
+                function("a", &ids),
+                function("b", &ids[..usize::try_from(small).unwrap()]),
+            ];
+            #[expect(clippy::cast_precision_loss, reason = "small exact integers")]
+            let threshold = small as f64 / large as f64;
+            assert_eq!(find_pairs(&f, threshold).len(), 1, "{small}/{large}");
+            assert_eq!(find_pairs(&f, threshold), unbounded_pairs(&f, threshold));
+        }
+    }
+
+    fn threshold() -> impl Strategy<Value = f64> {
+        prop_oneof![
+            Just(0.0),
+            Just(0.82),
+            Just(1.0),
+            Just(f64::NAN),
+            Just(-1.0),
+            Just(1.5),
+            0.0..=1.0f64,
+            // Exact size ratios, where a subset pair lands on the threshold.
+            (0usize..12, 1usize..12).prop_map(|(k, n)| {
+                #[expect(clippy::cast_precision_loss, reason = "small exact integers")]
+                let ratio = k.min(n) as f64 / n as f64;
+                ratio
+            }),
+        ]
+    }
+
+    proptest! {
+        /// The size ceiling only skips work: the same pairs, scores and order
+        /// as intersecting every pair.
+        #[test]
+        fn the_ceiling_never_changes_the_pairs(
+            sets in prop::collection::vec(prop::collection::btree_set(0..12u64, 0..11), 0..10),
+            threshold in threshold(),
+        ) {
+            let functions: Vec<_> = sets.iter().enumerate().map(|(i, s)| print_of(i, s)).collect();
+            prop_assert_eq!(find_pairs(&functions, threshold), unbounded_pairs(&functions, threshold));
+        }
+
+        /// The same agreement at real function sizes, where most pairs share
+        /// a common body: each function keeps a prefix of one base set and adds
+        /// its own extras, so subsets and exact-ratio ties are common.
+        #[test]
+        fn the_ceiling_never_changes_the_pairs_at_real_sizes(
+            base in prop::collection::btree_set(0..400u64, 0..200),
+            shapes in prop::collection::vec((0usize..200, prop::collection::btree_set(400..600u64, 0..20)), 0..8),
+            threshold in threshold(),
+        ) {
+            let functions: Vec<_> = shapes
+                .iter()
+                .enumerate()
+                .map(|(i, (keep, extra))| {
+                    let set: BTreeSet<u64> = base.iter().take(*keep).chain(extra).copied().collect();
+                    print_of(i, &set)
+                })
+                .collect();
+            let mut thresholds = vec![threshold];
+            if let [a, b, ..] = functions.as_slice() {
+                thresholds.push(score_ceiling(a.prints.len(), b.prints.len()));
+            }
+            for threshold in thresholds {
+                prop_assert_eq!(find_pairs(&functions, threshold), unbounded_pairs(&functions, threshold));
+            }
+        }
+
+        /// No pair scores above the ceiling, and a subset pair meets it exactly.
+        #[test]
+        fn the_ceiling_bounds_the_score(
+            a in prop::collection::btree_set(0..12u64, 0..11),
+            b in prop::collection::btree_set(0..12u64, 0..11),
+        ) {
+            let (fa, fb) = (print_of(0, &a), print_of(1, &b));
+            let ceiling = score_ceiling(a.len(), b.len());
+            let score = jaccard(&fa, &fb);
+            prop_assert!(score <= ceiling, "score {} above ceiling {}", score, ceiling);
+            if a.is_subset(&b) || b.is_subset(&a) {
+                prop_assert!(score.total_cmp(&ceiling).is_eq(), "subset score {} vs ceiling {}", score, ceiling);
+            }
         }
     }
 
