@@ -1,3 +1,5 @@
+mod common;
+
 use crapts::config::{Config, load};
 use std::{fs, process::Command};
 
@@ -9,7 +11,7 @@ fn worktree_scopes_the_nearest_file_including_its_root() {
     let cwd = pkg.join("app");
     fs::create_dir_all(&cwd).unwrap();
     assert!(
-        Command::new("git")
+        common::git()
             .args(["init", "-q"])
             .current_dir(&repo)
             .status()

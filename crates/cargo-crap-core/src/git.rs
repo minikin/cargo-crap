@@ -1085,6 +1085,7 @@ impl Repo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
     use tempfile::TempDir;
 
     const MISSING: &str = "cargo-crap-no-such-git";
@@ -1371,10 +1372,156 @@ mod tests {
         );
     }
 
+    /// Inherited variables a fixture's `git` drops: repository overrides,
+    /// config injected by the caller, an attribute source and defaults for
+    /// new repositories.
+    const FIXTURE_GIT_OVERRIDES: [&str; 13] = [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_REFERENCE_BACKEND",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_ATTR_SOURCE",
+        "GIT_DEFAULT_HASH",
+        "GIT_DEFAULT_REF_FORMAT",
+    ];
+
+    /// Makes a fixture's `git` read no user, system, template or inherited
+    /// config, no system or user attributes and no user excludes file.
+    /// `scratch` must outlive the command.
+    fn isolate_git<'a>(
+        git: &'a mut Command,
+        scratch: &Path,
+    ) -> &'a mut Command {
+        let template = scratch.join("git-isolation-template");
+        fs::create_dir_all(&template).expect("template dir");
+        // Never created, so Git reads each as empty.
+        let absent = scratch.join("git-isolation-absent");
+        for name in FIXTURE_GIT_OVERRIDES {
+            git.env_remove(name);
+        }
+        git.env("GIT_CONFIG_GLOBAL", absent.join("config"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("GIT_TEMPLATE_DIR", template)
+            .env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_KEY_0", "core.excludesFile")
+            .env("GIT_CONFIG_VALUE_0", absent.join("ignore"))
+            .env("GIT_CONFIG_KEY_1", "core.attributesFile")
+            .env("GIT_CONFIG_VALUE_1", absent.join("attributes"))
+    }
+
+    /// Every route by which a caller's environment reaches Git, each aimed at
+    /// something a fixture must not see: a marker key in every config source,
+    /// a failing signer, a `*.rs` ignore, a `hostile` attribute, repository
+    /// and attribute-source overrides that do not exist, and sha256 and
+    /// reftable defaults for new repositories.
+    fn hostile_git_env(dir: &Path) -> Vec<(&'static str, OsString)> {
+        fs::create_dir_all(dir.join("xdg/git")).expect("xdg dir");
+        fs::create_dir_all(dir.join("template")).expect("template dir");
+        for source in ["global", "system", "config", "template/config"] {
+            let config = format!(
+                "[fixture]\n\thostile = {source}\n[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = false\n"
+            );
+            fs::write(dir.join(source), config).expect("config");
+        }
+        fs::write(dir.join("xdg/git/ignore"), "*.rs\n").expect("ignore");
+        fs::write(dir.join("xdg/git/attributes"), "* hostile\n").expect("attributes");
+        let path = |name: &str| dir.join(name).into_os_string();
+        vec![
+            ("GIT_CONFIG_GLOBAL", path("global")),
+            ("GIT_CONFIG_SYSTEM", path("system")),
+            ("GIT_CONFIG", path("config")),
+            ("XDG_CONFIG_HOME", path("xdg")),
+            ("GIT_TEMPLATE_DIR", path("template")),
+            ("GIT_DIR", path("elsewhere.git")),
+            ("GIT_WORK_TREE", dir.into()),
+            ("GIT_INDEX_FILE", path("index")),
+            ("GIT_COMMON_DIR", path("common")),
+            ("GIT_OBJECT_DIRECTORY", path("objects")),
+            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", path("alternates")),
+            ("GIT_REFERENCE_BACKEND", "no-such-backend".into()),
+            ("GIT_ATTR_SOURCE", "no-such-tree".into()),
+            ("GIT_DEFAULT_HASH", "sha256".into()),
+            ("GIT_DEFAULT_REF_FORMAT", "reftable".into()),
+            (
+                "GIT_CONFIG_PARAMETERS",
+                "'fixture.hostile'='parameters' 'commit.gpgsign'='true' 'gpg.program'='false'"
+                    .into(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn fixture_git_sees_nothing_the_callers_environment_sets() {
+        let dir = TempDir::new().expect("temp dir");
+        let hostile = hostile_git_env(&dir.path().join("hostile"));
+        let probe = dir.path().join("probe");
+        fs::create_dir(&probe).expect("probe dir");
+        let git = |args: &[&str]| {
+            let mut command = Command::new("git");
+            command.envs(hostile.iter().cloned());
+            let out = isolate_git(&mut command, dir.path())
+                .current_dir(&probe)
+                .args(args)
+                .output()
+                .expect("git");
+            let mut seen = String::from_utf8_lossy(&out.stdout).into_owned();
+            seen.push_str(&String::from_utf8_lossy(&out.stderr));
+            seen.trim().to_owned()
+        };
+        let init = git(&["init", "-q"]);
+        fs::write(probe.join("x.rs"), "").expect("x.rs");
+        let seen = [
+            ("init", init),
+            ("config", git(&["config", "--get-all", "fixture.hostile"])),
+            ("hash", git(&["rev-parse", "--show-object-format"])),
+            ("reftable", probe.join(".git/reftable").exists().to_string()),
+            (
+                "repository here",
+                (probe.join(".git").is_dir() && !dir.path().join("hostile/elsewhere.git").exists())
+                    .to_string(),
+            ),
+            ("system attributes", git(&["var", "GIT_ATTR_SYSTEM"])),
+            ("ignored", git(&["check-ignore", "x.rs"])),
+            ("attribute", git(&["check-attr", "hostile", "--", "x.rs"])),
+            (
+                "commit",
+                git(&[
+                    "-c",
+                    "user.name=f",
+                    "-c",
+                    "user.email=f@e",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    "probe",
+                ]),
+            ),
+        ];
+        let expected = [
+            ("init", ""),
+            ("config", ""),
+            ("hash", "sha1"),
+            ("reftable", "false"),
+            ("repository here", "true"),
+            ("system attributes", ""),
+            ("ignored", ""),
+            ("attribute", "x.rs: hostile: unspecified"),
+            ("commit", ""),
+        ]
+        .map(|(name, value)| (name, value.to_owned()));
+        assert_eq!(seen, expected);
+    }
+
     fn committed(files: &[(&str, &[u8])]) -> (TempDir, Repo, CommitId) {
         let dir = TempDir::new().expect("temp dir");
-        let empty = dir.path().join("empty.gitconfig");
-        fs::write(&empty, "").expect("config");
         let root = dir.path().join("repo");
         fs::create_dir(&root).expect("repo dir");
         for (path, bytes) in files {
@@ -1394,15 +1541,9 @@ mod tests {
                 "B",
             ],
         ] {
-            let mut git = Command::new(GIT);
-            for name in REPOSITORY_OVERRIDES {
-                git.env_remove(name);
-            }
-            let status = git
+            let status = isolate_git(&mut Command::new(GIT), dir.path())
                 .args(args)
                 .current_dir(&root)
-                .env("GIT_CONFIG_GLOBAL", &empty)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .status()
                 .expect("git");
             assert!(status.success(), "git {args:?}");

@@ -166,7 +166,7 @@ fn the_nearest_config_wins_within_the_git_worktree() {
     let cwd = packages.join("app");
     fs::create_dir_all(&cwd).unwrap();
     assert!(
-        Command::new("git")
+        common::git()
             .current_dir(&repo)
             .args(["init", "-q"])
             .status()
@@ -829,7 +829,7 @@ fn source(
 fn git_repo() -> tempfile::TempDir {
     let repo = tempfile::tempdir().unwrap();
     assert!(
-        Command::new("git")
+        common::git()
             .args(["init", "-q"])
             .current_dir(repo.path())
             .status()
@@ -1138,7 +1138,7 @@ fn config_and_scoring_share_one_worktree_probe() {
     let dir = fixture();
     let cwd = dir.path();
     assert!(
-        Command::new("git")
+        common::git()
             .args(["init", "-q"])
             .current_dir(cwd)
             .status()
@@ -1394,7 +1394,7 @@ fn link_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
     )
     .unwrap();
     assert!(
-        Command::new("git")
+        common::git()
             .args(["init", "-q"])
             .current_dir(d.path())
             .status()
@@ -1549,7 +1549,7 @@ fn workflow_commands_escape_properties_and_already_encoded_names() {
     )
     .unwrap();
     assert!(
-        Command::new("git")
+        common::git()
             .args(["init", "-q"])
             .current_dir(d.path())
             .status()
@@ -1936,7 +1936,7 @@ fn invalid_input_is_diagnosed_before_a_report_is_opened() {
 fn discovery_and_source_decoding_errors_exit_two_at_the_native_binary() {
     let d = fixture();
     assert!(
-        Command::new("git")
+        common::git()
             .args(["init", "-q"])
             .current_dir(d.path())
             .status()

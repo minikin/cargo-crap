@@ -977,7 +977,7 @@ fn a_report_refreshed_in_place_is_read_before_the_output_is_truncated() {
 fn scoped_repo() -> tempfile::TempDir {
     let repo = tempfile::tempdir().unwrap();
     assert!(
-        std::process::Command::new("git")
+        common::git()
             .args(["init", "-q"])
             .current_dir(repo.path())
             .status()

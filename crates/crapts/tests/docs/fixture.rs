@@ -31,7 +31,6 @@ impl Run {
 /// A temporary Git repository that no developer configuration reaches.
 pub struct Repo {
     dir: TempDir,
-    empty_config: PathBuf,
 }
 
 impl Repo {
@@ -58,11 +57,9 @@ impl Repo {
     }
 
     fn in_dir(dir: TempDir) -> Repo {
-        let empty_config = dir.path().join(".git-empty-config");
-        fs::write(&empty_config, "").unwrap();
         fs::create_dir(dir.path().join("home")).unwrap();
         fs::create_dir(dir.path().join("repo")).unwrap();
-        let repo = Repo { dir, empty_config };
+        let repo = Repo { dir };
         repo.git(&["init", "--quiet", "--initial-branch=main"]);
         repo
     }
@@ -76,22 +73,11 @@ impl Repo {
         cmd: &mut Command,
     ) {
         let home = self.dir.path().join("home");
-        cmd.current_dir(self.root())
-            .env("GIT_CONFIG_GLOBAL", &self.empty_config)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
+        crate::common::isolate_git(cmd)
+            .current_dir(self.root())
             .env("HOME", &home)
             .env("USERPROFILE", &home)
             .env("XDG_CONFIG_HOME", &home);
-        for key in [
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-            "GIT_CONFIG",
-            "GIT_CONFIG_COUNT",
-            "GIT_CONFIG_PARAMETERS",
-        ] {
-            cmd.env_remove(key);
-        }
     }
 
     pub fn git(

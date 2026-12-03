@@ -603,11 +603,9 @@ mod enabled {
         p: &Project,
         args: &[&str],
     ) -> String {
-        let out = Command::new("git")
+        let out = common::git()
             .current_dir(&p.source)
             .env("HOME", p.home())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env_remove("GIT_CONFIG_GLOBAL")
             .env("GIT_AUTHOR_NAME", "fixture")
             .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
             .env("GIT_COMMITTER_NAME", "fixture")

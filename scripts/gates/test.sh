@@ -63,14 +63,72 @@ real_cargo="$(command -v cargo)"
 # colour codes that no check here matches.
 export CARGO_TERM_COLOR=never
 
-# git in the fixtures reads no user or system config, so a signing key or a
-# diff.renames setting on the machine cannot change what a case sees.
+# git in the fixtures reads no user, system, template or inherited config, no
+# system or user attributes and no user excludes file, and drops inherited
+# repository, attribute-source and new-repository overrides, so a signing
+# key, an ignore pattern, GIT_DIR, a default hash or a diff.renames setting
+# on the machine cannot change what a case sees. The Action's fixtures do the
+# same in scripts/action/isolated-git.sh, which this job's change filter does
+# not watch.
+mkdir -p "$scratch/git-template"
 fixture_git() {
-    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
-        GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.invalid \
-        GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.invalid \
-        git "$@"
+    (
+        unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
+            GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_REFERENCE_BACKEND GIT_CONFIG GIT_CONFIG_PARAMETERS \
+            GIT_ATTR_SOURCE GIT_DEFAULT_HASH GIT_DEFAULT_REF_FORMAT
+        # Nothing creates $scratch/absent, and git reads a missing file as empty.
+        GIT_CONFIG_GLOBAL="$scratch/absent/config" GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 \
+            GIT_TEMPLATE_DIR="$scratch/git-template" GIT_CONFIG_COUNT=2 \
+            GIT_CONFIG_KEY_0=core.excludesFile GIT_CONFIG_VALUE_0="$scratch/absent/ignore" \
+            GIT_CONFIG_KEY_1=core.attributesFile GIT_CONFIG_VALUE_1="$scratch/absent/attributes" \
+            GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.invalid \
+            GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.invalid \
+            git "$@"
+    )
 }
+
+# Exports every route by which a caller's environment reaches git, each aimed
+# at something a fixture must not see: a marker key in every config source,
+# a failing signer, a `*.rs` ignore, a `hostile` attribute, repository and
+# attribute-source overrides that do not exist, and sha256 and reftable
+# defaults for new repositories.
+hostile_git_env() {
+    local h="$1" source
+    mkdir -p "$h/xdg/git" "$h/template"
+    for source in global system config template/config; do
+        printf '[fixture]\n\thostile = %s\n[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = false\n' \
+            "$source" > "$h/$source"
+    done
+    echo '*.rs' > "$h/xdg/git/ignore"
+    echo '* hostile' > "$h/xdg/git/attributes"
+    export GIT_CONFIG_GLOBAL="$h/global" GIT_CONFIG_SYSTEM="$h/system" GIT_CONFIG="$h/config" \
+        XDG_CONFIG_HOME="$h/xdg" GIT_TEMPLATE_DIR="$h/template" \
+        GIT_DIR="$h/elsewhere.git" GIT_WORK_TREE="$h" GIT_INDEX_FILE="$h/index" GIT_COMMON_DIR="$h/common" \
+        GIT_OBJECT_DIRECTORY="$h/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$h/alternates" \
+        GIT_REFERENCE_BACKEND=no-such-backend GIT_ATTR_SOURCE=no-such-tree \
+        GIT_DEFAULT_HASH=sha256 GIT_DEFAULT_REF_FORMAT=reftable \
+        GIT_CONFIG_PARAMETERS="'fixture.hostile'='parameters' 'commit.gpgsign'='true' 'gpg.program'='false'"
+}
+probe="$(cd "$scratch" && pwd -P)/probe"
+check "fixture_git sees nothing the caller's environment sets" \
+    "config=
+hash=sha1
+reftable=no
+gitdir=$probe/.git
+system-attributes=
+ignored=
+attribute=x.rs: hostile: unspecified
+committed" \
+    "$( (hostile_git_env "$scratch/hostile" &&
+        fixture_git init -q "$probe" 2>&1 && : > "$probe/x.rs" &&
+        echo "config=$(fixture_git -C "$probe" config --get-all fixture.hostile 2>&1)" &&
+        echo "hash=$(fixture_git -C "$probe" rev-parse --show-object-format 2>&1)" &&
+        echo "reftable=$([ -e "$probe/.git/reftable" ] && echo yes || echo no)" &&
+        echo "gitdir=$(cd "$probe" && fixture_git rev-parse --absolute-git-dir 2>&1)" &&
+        echo "system-attributes=$(fixture_git var GIT_ATTR_SYSTEM 2>&1)" &&
+        echo "ignored=$(fixture_git -C "$probe" check-ignore x.rs 2>&1)" &&
+        echo "attribute=$(fixture_git -C "$probe" check-attr hostile -- x.rs 2>&1)" &&
+        fixture_git -C "$probe" commit -q --allow-empty -m probe 2>&1 && echo committed) )"
 
 # A workspace of a root package and a cargo-crap-core member, committed on
 # main, with this repository's gate scripts and mutants config, so a config
@@ -87,7 +145,8 @@ mutants_repo() {
             printf 'pub fn one() -> u32 {\n    1\n}\n' > "$dir/src/lib.rs" &&
             printf '//! The fixture core.\n' > "$dir/crates/cargo-crap-core/src/lib.rs" &&
             printf 'target/\n' > "$dir/.gitignore" &&
-            (cd "$dir" && fixture_git init -q -b main && fixture_git add -A && fixture_git commit -q -m init)
+            (cd "$dir" && fixture_git init -q -b main && fixture_git add -A && fixture_git commit -q -m init &&
+                fixture_git config core.excludesFile "$scratch/absent/ignore")
     } > /dev/null 2>&1 || { echo "FAIL building the mutants fixture" >&2; exit 1; }
     echo "$dir"
 }
@@ -249,7 +308,10 @@ move_x "$dir" || { echo "FAIL setting up the untracked move"; exit 1; }
 check "an untracked moved file still pairs as a rename: the moved file has mutants unfiltered" \
     "1" "$(n="$(mutants_in "$dir" "$core_x")"; [ "$n" != "listing failed" ] && [ "$n" -gt 0 ] && echo 1 || echo 0)"
 before="$(cd "$dir" && fixture_git status --porcelain)"
-with_shim "$dir" bash scripts/gates/mutants-diff.sh
+# The script keeps the caller's Git config, so only the fixture's own
+# core.excludesFile keeps a caller's `*.rs` ignore from hiding the moved file.
+mkdir -p "$scratch/ignore-rs/git" && echo '*.rs' > "$scratch/ignore-rs/git/ignore"
+XDG_CONFIG_HOME="$scratch/ignore-rs" with_shim "$dir" bash scripts/gates/mutants-diff.sh
 check "an untracked moved file still pairs as a rename: rename to the core" \
     "1" "$(grep -qx "rename to $core_x" "$copied" 2> /dev/null && echo 1 || echo 0)"
 check "an untracked moved file still pairs as a rename: no hunk for x.rs" "0" "$(section "$copied" "$core_x" | grep -c '^@@')"
