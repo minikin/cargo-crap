@@ -950,6 +950,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn computed_text_visits_deep_link_chains_without_recursing() {
+        for chain in crate::analyze::deep_link_chains(100_000) {
+            assert_eq!(
+                computed(&format!("f(()=>1){chain}")),
+                format!("f(<function>){chain}"),
+                "{}",
+                &chain[..chain.len().min(40)]
+            );
+        }
+    }
+
     proptest::proptest! {
         #[test]
         fn delimited_names_use_code_point_lengths_and_full_content_hashes(

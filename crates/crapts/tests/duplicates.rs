@@ -379,6 +379,31 @@ fn deep_wrapper_runs_keep_every_scoring_and_duplicate_visitor_stack_bound() {
 }
 
 #[test]
+fn deep_link_chains_keep_the_duplicate_normalizer_stack_bound() {
+    // Every 18 links of a chain add the same nodes, wrappers being erased,
+    // so two short chains fix the count of a deep one.
+    let count = |chains: [String; 6]| {
+        chains.map(|chain| {
+            let rows = prints(
+                "links.ts",
+                &format!("function f(x) {{ return g(() => 1){chain} }}"),
+            );
+            assert_eq!(rows.len(), 2, "{}", &chain[..chain.len().min(40)]);
+            rows[0].node_count
+        })
+    };
+    let (short, longer) = (
+        count(common::deep_link_chains(18)),
+        count(common::deep_link_chains(36)),
+    );
+    let depth = 100_008;
+    let deep = count(common::deep_link_chains(depth));
+    for ((short, longer), deep) in short.into_iter().zip(longer).zip(deep) {
+        assert_eq!(deep, short + (depth - 18) / 18 * (longer - short));
+    }
+}
+
+#[test]
 fn binary_chains_keep_their_operator_nesting_and_operand_order() {
     assert_ne!(body("return a + b"), body("return a - b"));
     assert_ne!(body("return a + f()"), body("return f() + a"));

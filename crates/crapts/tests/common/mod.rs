@@ -185,3 +185,28 @@ pub fn deep_wrapper_runs(depth: usize) -> [String; 5] {
         format!("{}{}{casts}", "!".repeat(third), "<<T>()=>T>".repeat(third)),
     ]
 }
+
+pub const MIXED_CHAIN: usize = 5;
+
+/// Member, call, index, optional and tagged-template chains of `depth`
+/// links, which the parser builds in a loop, and at `MIXED_CHAIN` a mixed
+/// chain. The mixed chain puts its tagged templates first, since a template
+/// after `?.` does not parse, and interleaves `!` with every other link.
+/// `analyze::tests` builds the same chains, pinned by
+/// `analysis::a_mixed_link_chain_has_the_checked_shape`.
+pub fn deep_link_chains(depth: usize) -> [String; 6] {
+    let pairs = depth / 6;
+    let links: String = [".p", "!", "()", "[0]", "!", "?.p"]
+        .into_iter()
+        .cycle()
+        .take(depth - 2 * pairs)
+        .collect();
+    [
+        ".p".repeat(depth),
+        "()".repeat(depth),
+        "[0]".repeat(depth),
+        "?.p".repeat(depth),
+        "`a`".repeat(depth),
+        format!("{}{links}", "`a`!".repeat(pairs)),
+    ]
+}

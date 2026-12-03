@@ -1,4 +1,5 @@
 use super::{tags, tree::Tree};
+use crate::analyze::{Slot, Wrapper, chain_link, link_head};
 use crate::{Position, Row, SourceSpan, lines::LineIndex};
 use cargo_crap_core::duplicates::model::{FunctionPrint, Location};
 use oxc_allocator::Allocator;
@@ -30,7 +31,19 @@ pub(crate) fn collect(
     arena: &Allocator,
     tokens: &[Token],
 ) -> Vec<FunctionPrint> {
-    let mut visitor = Shapes {
+    collect_with::<true>(program, rows, lines, arena, tokens)
+}
+
+/// `RUNS` false walks every link recursively, as the reference the stack
+/// walk is tested against.
+fn collect_with<const RUNS: bool>(
+    program: &Program<'_>,
+    rows: &[Row],
+    lines: &LineIndex,
+    arena: &Allocator,
+    tokens: &[Token],
+) -> Vec<FunctionPrint> {
+    let mut visitor = Shapes::<RUNS> {
         arena,
         tokens,
         lines,
@@ -71,7 +84,7 @@ pub(crate) fn last_line(span: SourceSpan) -> u32 {
     }
 }
 
-struct Shapes<'s> {
+struct Shapes<'s, const RUNS: bool> {
     arena: &'s Allocator,
     tokens: &'s [Token],
     lines: &'s LineIndex,
@@ -81,7 +94,7 @@ struct Shapes<'s> {
     nested: BTreeSet<(usize, usize)>,
 }
 
-impl Shapes<'_> {
+impl<const RUNS: bool> Shapes<'_, RUNS> {
     fn region(
         &self,
         span: Span,
@@ -237,7 +250,85 @@ macro_rules! runtime_nodes {
     )*};
 }
 
-impl<'a> Visit<'a> for Shapes<'_> {
+/// Whether a link whose object, callee or tag is `head` starts a run of at
+/// least three links, seen through the wrappers the normalizer erases. A
+/// shorter run keeps the default walk, whose frames cost less in a debug
+/// build.
+fn starts_link_run(head: &Expression<'_>) -> bool {
+    link_head(head.get_inner_expression())
+        .is_some_and(|next| link_head(next.get_inner_expression()).is_some())
+}
+
+/// The tag `runtime_nodes!` gives a link. Of the links only a tagged
+/// template falls through to its type name.
+fn link_tag(kind: AstKind<'_>) -> tags::Tag {
+    tags::node(kind, "TaggedTemplateExpression")
+}
+
+/// One entry of the stack that walks a run of links.
+enum LinkStep<'a, 'b> {
+    /// The object, callee or tag of a link, still to walk.
+    Head(&'b Expression<'a>),
+    /// A link whose head has been walked.
+    Leave(Slot<'a, 'b>),
+}
+
+impl<'a, const RUNS: bool> Shapes<'_, RUNS> {
+    /// Walks a run of links as `runtime_nodes!` would, one tree node per
+    /// link, without a recursive call per link. Oxc builds a member, call
+    /// or tagged-template chain in a loop, so it can nest deeper than a
+    /// recursive walk survives.
+    fn walk_links<'b>(
+        &mut self,
+        first: Wrapper<'a, 'b>,
+    ) {
+        let mut work = Vec::new();
+        self.enter_link(first, &mut work);
+        while let Some(step) = work.pop() {
+            match step {
+                LinkStep::Head(head) => match chain_link(self, head.get_inner_expression()) {
+                    Some(link) => self.enter_link(link, &mut work),
+                    None => self.visit_expression(head),
+                },
+                LinkStep::Leave(slot) => {
+                    slot.visit_after(self);
+                    self.close();
+                },
+            }
+        }
+    }
+
+    fn enter_link<'b>(
+        &mut self,
+        link: Wrapper<'a, 'b>,
+        work: &mut Vec<LinkStep<'a, 'b>>,
+    ) {
+        self.open(link_tag(link.kind));
+        work.push(LinkStep::Leave(link.slot));
+        work.push(LinkStep::Head(link.inner));
+    }
+}
+
+// The links nest one node per member access, call or tagged template, so a
+// long run of them is walked by `walk_links`. Expanded with the rows of
+// `link_kinds!`.
+macro_rules! link_nodes {
+    ([] $($visit:ident, $walk:ident, $node:ident, $head:ident, $new:ident, $n:ident => $slot:expr;)*) => {$(
+        fn $visit(&mut self, node: &ast::$node<'a>) {
+            if RUNS && starts_link_run(&node.$head) {
+                self.walk_links(Wrapper::$new(self, node));
+            } else {
+                self.open(tags::node(AstKind::$node(self.alloc(node)), stringify!($node)));
+                walk::$walk(self, node);
+                self.close();
+            }
+        }
+    )*};
+}
+
+impl<'a, const RUNS: bool> Visit<'a> for Shapes<'_, RUNS> {
+    crate::analyze::link_kinds!((link_nodes));
+
     runtime_nodes! {
         visit_program, walk_program, Program<'a>;
         visit_identifier_name, walk_identifier_name, IdentifierName<'a>;
@@ -249,12 +340,7 @@ impl<'a> Visit<'a> for Shapes<'_> {
         visit_elision, walk_elision, Elision;
         visit_object_expression, walk_object_expression, ObjectExpression<'a>;
         visit_template_literal, walk_template_literal, TemplateLiteral<'a>;
-        visit_tagged_template_expression, walk_tagged_template_expression, TaggedTemplateExpression<'a>;
         visit_template_element, walk_template_element, TemplateElement<'a>;
-        visit_computed_member_expression, walk_computed_member_expression, ComputedMemberExpression<'a>;
-        visit_static_member_expression, walk_static_member_expression, StaticMemberExpression<'a>;
-        visit_private_field_expression, walk_private_field_expression, PrivateFieldExpression<'a>;
-        visit_call_expression, walk_call_expression, CallExpression<'a>;
         visit_new_expression, walk_new_expression, NewExpression<'a>;
         visit_import_meta, walk_import_meta, ImportMeta;
         visit_new_target, walk_new_target, NewTarget;
@@ -812,6 +898,124 @@ impl<'a> Visit<'a> for Shapes<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analyze::tests::{LINK_ENTRIES, in_method, wrapper_sources};
+    use cargo_crap_core::duplicates::model::Fingerprint;
+    use oxc_parser::{Parser, config::TokensParserConfig};
+    use oxc_span::SourceType;
+
+    fn shapes<const RUNS: bool>(source: &str) -> Vec<(usize, BTreeSet<Fingerprint>)> {
+        let rows = crate::analyze(
+            std::path::Path::new("links.ts"),
+            source.as_bytes(),
+            crate::Mode::Ordinary,
+        )
+        .unwrap()
+        .rows;
+        let arena = Allocator::default();
+        let parsed = Parser::new(&arena, source, SourceType::ts())
+            .with_config(TokensParserConfig)
+            .parse();
+        assert!(parsed.diagnostics.is_empty(), "{source}");
+        let lines = LineIndex::new(source);
+        collect_with::<RUNS>(&parsed.program, &rows, &lines, &arena, &parsed.tokens)
+            .into_iter()
+            .map(|print| (print.node_count, print.prints))
+            .collect()
+    }
+
+    #[test]
+    fn a_link_run_normalizes_as_the_recursive_walk_does() {
+        let runs = [
+            "x.a.b.c.d.e",
+            "x.#a.#b.#c.#d.#e",
+            "x(a)(b)(c)(d)(e)",
+            "x[a][b][c][d][e]",
+            "x?.a?.b?.c?.d?.e",
+            "x`a``b``c``d``e`",
+            "x.a!(b)![c]!`d`.#e",
+        ];
+        for expression in runs.into_iter().chain(LINK_ENTRIES) {
+            let source = in_method(expression);
+            let stacked = shapes::<true>(&source);
+            assert_eq!(stacked, shapes::<false>(&source), "{source}");
+            assert!(stacked[0].0 > 10, "{source}");
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn the_link_walk_normalizes_as_the_recursive_one(run in wrapper_sources()) {
+            let source = in_method(&run);
+            proptest::prop_assert_eq!(shapes::<true>(&source), shapes::<false>(&source), "{}", source);
+        }
+    }
+
+    fn expression<'a>(
+        arena: &'a Allocator,
+        source: &str,
+    ) -> &'a Expression<'a> {
+        let source = arena.alloc_str(source);
+        let parsed = Parser::new(arena, source, SourceType::ts()).parse();
+        assert!(parsed.diagnostics.is_empty(), "{source}");
+        let program = arena.alloc(parsed.program);
+        let [ast::Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
+            panic!("{source}");
+        };
+        &statement.expression
+    }
+
+    #[test]
+    fn only_a_run_of_three_links_takes_the_stack() {
+        let arena = Allocator::default();
+        let heads = |source: &str| starts_link_run(link_head(expression(&arena, source)).unwrap());
+        for (two, three) in [
+            ("x.p.p", "x.p.p.p"),
+            ("x()()", "x()()()"),
+            ("x[0][0]", "x[0][0][0]"),
+            ("x`a``a`", "x`a``a``a`"),
+            ("x.p!.p", "x.p!.p!.p"),
+            ("(x.p).p", "((x.p).p).p"),
+        ] {
+            assert!(!heads(two), "{two}");
+            assert!(heads(three), "{three}");
+        }
+        assert!(!heads("x.p"));
+        assert!(!heads("f(x.p.p).p"));
+    }
+
+    #[test]
+    fn link_tags_match_the_tags_of_their_runtime_nodes() {
+        #[derive(Default)]
+        struct Kinds<'a>(Vec<AstKind<'a>>);
+        impl<'a> Visit<'a> for Kinds<'a> {
+            fn enter_node(
+                &mut self,
+                kind: AstKind<'a>,
+            ) {
+                self.0.push(kind);
+            }
+        }
+        let arena = Allocator::default();
+        let source = in_method("[x.p, x?.p, x[0], x?.[0], x.#p, x?.#p, x(), x?.(), x`a`]");
+        let parsed = Parser::new(&arena, &source, SourceType::ts()).parse();
+        assert!(parsed.diagnostics.is_empty());
+        let mut kinds = Kinds::default();
+        kinds.visit_program(&parsed.program);
+        let mut links = 0;
+        for kind in kinds.0 {
+            let name = match kind {
+                AstKind::StaticMemberExpression(_) => "StaticMemberExpression",
+                AstKind::ComputedMemberExpression(_) => "ComputedMemberExpression",
+                AstKind::PrivateFieldExpression(_) => "PrivateFieldExpression",
+                AstKind::CallExpression(_) => "CallExpression",
+                AstKind::TaggedTemplateExpression(_) => "TaggedTemplateExpression",
+                _ => continue,
+            };
+            links += 1;
+            assert_eq!(link_tag(kind), tags::node(kind, name), "{name}");
+        }
+        assert_eq!(links, 9);
+    }
 
     #[test]
     fn inclusive_lines_use_the_last_occupied_position_and_preserve_an_empty_span() {

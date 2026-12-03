@@ -6,13 +6,15 @@ use cargo_crap_core::signals::Measured;
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    AccessorProperty, ArrowFunctionExpression, BinaryExpression, Class, ClassBody, ClassElement,
-    ClassType, Declaration, Decorator, ExportDeclaration, ExportDefaultDeclaration,
-    ExportDefaultDeclarationKind, Expression, Function, FunctionType, LogicalExpression,
-    MethodDefinition, MethodDefinitionKind, ObjectProperty, ParenthesizedExpression,
-    PropertyDefinition, PropertyKey, PropertyKind, Statement, StaticBlock, TSAsExpression,
-    TSClassImplements, TSInstantiationExpression, TSInterfaceDeclaration, TSNonNullExpression,
-    TSSatisfiesExpression, TSType, TSTypeAssertion, TSTypeParameterInstantiation,
+    AccessorProperty, Argument, ArrowFunctionExpression, BinaryExpression, CallExpression, Class,
+    ClassBody, ClassElement, ClassType, ComputedMemberExpression, Declaration, Decorator,
+    ExportDeclaration, ExportDefaultDeclaration, ExportDefaultDeclarationKind, Expression,
+    Function, FunctionType, IdentifierName, LogicalExpression, MethodDefinition,
+    MethodDefinitionKind, ObjectProperty, ParenthesizedExpression, PrivateFieldExpression,
+    PrivateIdentifier, PropertyDefinition, PropertyKey, PropertyKind, Statement, StaticBlock,
+    StaticMemberExpression, TSAsExpression, TSClassImplements, TSInstantiationExpression,
+    TSInterfaceDeclaration, TSNonNullExpression, TSSatisfiesExpression, TSType, TSTypeAssertion,
+    TSTypeParameterInstantiation, TaggedTemplateExpression, TemplateLiteral,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::{Kind, Parser, Token, config::TokensParserConfig};
@@ -691,25 +693,76 @@ pub(crate) fn visit_logical_operands<'a>(
     }
 }
 
-/// What a split wrapper's `walk_*` visits beside its inner expression.
+/// What a split wrapper's or link's `walk_*` visits beside its inner
+/// expression. Every part but a `Lead` is visited after it.
 #[derive(Clone, Copy)]
 pub(crate) enum Slot<'a, 'b> {
     None,
     /// The type of a `<T>expr` assertion, visited before the inner
     /// expression.
     Lead(&'b TSType<'a>),
-    /// The type of an `as` or `satisfies` cast, visited after it.
+    /// The type of an `as` or `satisfies` cast.
     Tail(&'b TSType<'a>),
-    /// The type arguments of an instantiation, visited after it.
+    /// The type arguments of an instantiation.
     TypeArguments(&'b TSTypeParameterInstantiation<'a>),
+    Property(&'b IdentifierName<'a>),
+    Field(&'b PrivateIdentifier<'a>),
+    Subscript(&'b Expression<'a>),
+    Arguments(
+        Option<&'b TSTypeParameterInstantiation<'a>>,
+        &'b oxc_allocator::Vec<'a, Argument<'a>>,
+    ),
+    Quasi(
+        Option<&'b TSTypeParameterInstantiation<'a>>,
+        &'b TemplateLiteral<'a>,
+    ),
 }
 
-/// One expression wrapper, split so that its inner expression can be walked
-/// from a work stack instead of a recursive call.
+impl<'a> Slot<'a, '_> {
+    /// Visits the parts a `walk_*` visits after the inner expression.
+    pub(crate) fn visit_after<V: Visit<'a>>(
+        self,
+        visitor: &mut V,
+    ) {
+        match self {
+            Self::None | Self::Lead(_) => {},
+            Self::Tail(annotation) => visitor.visit_ts_type(annotation),
+            Self::TypeArguments(arguments) => {
+                visitor.visit_ts_type_parameter_instantiation(arguments);
+            },
+            Self::Property(property) => visitor.visit_identifier_name(property),
+            Self::Field(field) => visitor.visit_private_identifier(field),
+            Self::Subscript(subscript) => visitor.visit_expression(subscript),
+            Self::Arguments(types, arguments) => {
+                visit_type_arguments(visitor, types);
+                visitor.visit_arguments(arguments);
+            },
+            Self::Quasi(types, quasi) => {
+                visit_type_arguments(visitor, types);
+                visitor.visit_template_literal(quasi);
+            },
+        }
+    }
+}
+
+fn visit_type_arguments<'a, V: Visit<'a>>(
+    visitor: &mut V,
+    types: Option<&TSTypeParameterInstantiation<'a>>,
+) {
+    if let Some(types) = types {
+        visitor.visit_ts_type_parameter_instantiation(types);
+    }
+}
+
+/// One expression wrapper or chain link, split so that its inner
+/// expression can be walked from a work stack instead of a recursive call.
+/// A link's inner expression is the object, callee or tag its `walk_*`
+/// visits first.
+#[derive(Clone, Copy)]
 pub(crate) struct Wrapper<'a, 'b> {
-    kind: AstKind<'a>,
-    inner: &'b Expression<'a>,
-    slot: Slot<'a, 'b>,
+    pub(crate) kind: AstKind<'a>,
+    pub(crate) inner: &'b Expression<'a>,
+    pub(crate) slot: Slot<'a, 'b>,
 }
 
 /// The wrappers the work stack splits, one row each: the `visit_*` and
@@ -745,8 +798,33 @@ macro_rules! wrapper_kinds {
 }
 pub(crate) use wrapper_kinds;
 
-/// The consumer of `wrapper_kinds!` for this module: the constructors, and
-/// the two matches over every kind, chosen by the first context token.
+/// The member, call and tagged-template links the parser builds in a loop,
+/// as in `x.p().q[0]`, which nest one node per link. The rows have the shape
+/// of `wrapper_kinds!`, with the object, callee or tag as the inner
+/// expression.
+macro_rules! link_kinds {
+    (($($consumer:tt)+) $($context:tt)*) => {
+        $($consumer)+! { [$($context)*]
+            visit_static_member_expression, walk_static_member_expression,
+                StaticMemberExpression, object, static_member, n => Slot::Property(&n.property);
+            visit_computed_member_expression, walk_computed_member_expression,
+                ComputedMemberExpression, object, computed_member, n => Slot::Subscript(&n.expression);
+            visit_private_field_expression, walk_private_field_expression,
+                PrivateFieldExpression, object, private_field, n => Slot::Field(&n.field);
+            visit_call_expression, walk_call_expression,
+                CallExpression, callee, call,
+                n => Slot::Arguments(n.type_arguments.as_deref(), &n.arguments);
+            visit_tagged_template_expression, walk_tagged_template_expression,
+                TaggedTemplateExpression, tag, tagged_template,
+                n => Slot::Quasi(n.type_arguments.as_deref(), &n.quasi);
+        }
+    };
+}
+pub(crate) use link_kinds;
+
+/// The consumer of `wrapper_kinds!` and `link_kinds!` for this module: the
+/// constructors, and the two matches over every kind, chosen by the first
+/// context token.
 macro_rules! wrapper_parts {
     ([constructors] $($visit:ident, $walk:ident, $node:ident, $inner:ident, $new:ident, $n:ident => $slot:expr;)*) => {
         impl<'a, 'b> Wrapper<'a, 'b> {$(
@@ -777,19 +855,34 @@ macro_rules! wrapper_parts {
 }
 
 wrapper_kinds!((wrapper_parts) constructors);
+link_kinds!((wrapper_parts) constructors);
 
-/// The wrapper `expr` is, split for the work stack.
+/// The link `expr` is, split for the work stack.
+pub(crate) fn chain_link<'a, 'b, V: Visit<'a>>(
+    visitor: &V,
+    expr: &'b Expression<'a>,
+) -> Option<Wrapper<'a, 'b>> {
+    link_kinds!((wrapper_parts) split visitor expr)
+}
+
+/// The object, callee or tag of `expr` when `expr` is one of the links
+/// `chain_link` splits.
+pub(crate) fn link_head<'a, 'b>(expr: &'b Expression<'a>) -> Option<&'b Expression<'a>> {
+    link_kinds!((wrapper_parts) inner expr)
+}
+
+/// The wrapper or link `expr` is, split for the work stack.
 fn stack_wrapper<'a, 'b, V: Visit<'a>>(
     visitor: &V,
     expr: &'b Expression<'a>,
 ) -> Option<Wrapper<'a, 'b>> {
-    wrapper_kinds!((wrapper_parts) split visitor expr)
+    wrapper_kinds!((wrapper_parts) split visitor expr).or_else(|| chain_link(visitor, expr))
 }
 
-/// The expression inside `expr` when `expr` is one of the wrappers
+/// The expression inside `expr` when `expr` is one of the wrappers or links
 /// `stack_wrapper` splits.
 fn stack_wrapper_inner<'a, 'b>(expr: &'b Expression<'a>) -> Option<&'b Expression<'a>> {
-    wrapper_kinds!((wrapper_parts) inner expr)
+    wrapper_kinds!((wrapper_parts) inner expr).or_else(|| link_head(expr))
 }
 
 /// One entry of the work stack that `visit_binary_chain` and
@@ -824,13 +917,7 @@ fn leave_wrapper<'a, V: Visit<'a>>(
     visitor: &mut V,
     wrapper: &Wrapper<'a, '_>,
 ) {
-    match wrapper.slot {
-        Slot::Tail(annotation) => visitor.visit_ts_type(annotation),
-        Slot::TypeArguments(arguments) => {
-            visitor.visit_ts_type_parameter_instantiation(arguments);
-        },
-        Slot::None | Slot::Lead(_) => {},
-    }
+    wrapper.slot.visit_after(visitor);
     visitor.leave_node(wrapper.kind);
 }
 
@@ -883,18 +970,18 @@ pub(crate) fn visit_binary_chain<'a, V: Visit<'a>>(
     );
 }
 
-/// Whether a wrapper around `inner` starts a run of at least three wrappers.
-/// In a debug build the stack path's frames cost more than two wrappers'
-/// recursion and less than three's, so a shorter run, such as each `!` in
-/// `x!.p!.p...` or `x!!.p!!.p...`, takes the default walk.
+/// Whether a wrapper or link around `inner` starts a run of at least three
+/// wrappers and links. In a debug build the stack path's frames cost more
+/// than two wrappers' recursion and less than three's, so a shorter run,
+/// such as `x.p!` inside each level of `f(f(x.p!))`, takes the default walk.
 pub(crate) fn starts_wrapper_run(inner: &Expression<'_>) -> bool {
     stack_wrapper_inner(inner).is_some_and(|next| stack_wrapper_inner(next).is_some())
 }
 
-/// Walks `node` as its `walk_*` would, with the run of wrappers below it and
-/// any binary chain inside that run on the chain stack. The split is built
-/// here rather than by the caller, so that the caller's frame stays as small
-/// as the default walk's.
+/// Walks `node` as its `walk_*` would, with the run of wrappers and links
+/// below it and any binary chain inside that run on the chain stack. The
+/// split is built here rather than by the caller, so that the caller's frame
+/// stays as small as the default walk's.
 pub(crate) fn walk_wrapper_run<'a: 'b, 'b, V: Visit<'a>, N>(
     visitor: &mut V,
     node: &'b N,
@@ -906,21 +993,22 @@ pub(crate) fn walk_wrapper_run<'a: 'b, 'b, V: Visit<'a>, N>(
     drain_steps(visitor, &mut work);
 }
 
-/// The `visit_*` methods of the wrappers in `wrapper_kinds!` and
-/// `visit_binary_expression`, for a visitor that walks binary chains on the
-/// work stack. Oxc parses a postfix `!`, `as`, `satisfies` and an
-/// instantiation in a loop, so `x!!!...` can nest deeper than a recursive
-/// walk survives. The outermost wrapper of a run dispatches here, and the
-/// wrappers below it ride the chain stack: they get `enter_node`,
-/// `leave_node` and the visits of their types, but not their own `visit_*`.
-/// A visitor that expands this macro cannot also override one of these
-/// methods, since the compiler rejects the second definition.
+/// The `visit_*` methods of the nodes in `wrapper_kinds!` and `link_kinds!`
+/// and `visit_binary_expression`, for a visitor that walks binary chains on
+/// the work stack. Oxc parses a postfix `!`, `as`, `satisfies`, an
+/// instantiation, a member access, a call and a tagged template in a loop,
+/// so `x!!!...` or `x.p.p.p...` can nest deeper than a recursive walk
+/// survives. The outermost node of a run dispatches here, and the nodes
+/// below it ride the chain stack: they get `enter_node`, `leave_node` and
+/// the visits of their other parts, but not their own `visit_*`. A visitor
+/// that expands this macro cannot also override one of these methods, since
+/// the compiler rejects the second definition.
 ///
-/// Hooking the wrapper nodes rather than `visit_expression` keeps every
-/// other expression's frame as small as the default walk's. A debug build
-/// recurses through `x.p.p.p...` one frame set per member, so any check added
-/// to `visit_expression` lowers the depth it can handle. For the same reason
-/// a short run takes the default walk, as `starts_wrapper_run` explains.
+/// Hooking these nodes rather than `visit_expression` keeps every other
+/// expression's frame as small as the default walk's, so any check added to
+/// `visit_expression` would lower the depth that a recursion through other
+/// expressions can reach. For the same reason a short run takes the default
+/// walk, as `starts_wrapper_run` explains.
 macro_rules! walk_wrapper_runs {
     ([visits $lt:lifetime] $($visit:ident, $walk:ident, $node:ident, $inner:ident, $new:ident, $n:ident => $slot:expr;)*) => {$(
         fn $visit(
@@ -936,6 +1024,7 @@ macro_rules! walk_wrapper_runs {
     )*};
     ($lt:lifetime) => {
         $crate::analyze::wrapper_kinds!(($crate::analyze::walk_wrapper_runs) visits $lt);
+        $crate::analyze::link_kinds!(($crate::analyze::walk_wrapper_runs) visits $lt);
 
         fn visit_binary_expression(
             &mut self,
@@ -969,6 +1058,32 @@ pub(crate) fn deep_wrapper_runs(depth: usize) -> [String; 5] {
         " satisfies number".repeat(depth),
         "<<T>()=>T>".repeat(depth),
         format!("{}{}{casts}", "!".repeat(third), "<<T>()=>T>".repeat(third)),
+    ]
+}
+
+#[cfg(test)]
+pub(crate) const MIXED_CHAIN: usize = 5;
+
+/// Member, call, index, optional and tagged-template chains of `depth`
+/// links, and at `MIXED_CHAIN` a mixed chain that puts its tagged templates
+/// first, since a template after `?.` does not parse.
+/// `tests::a_mixed_link_chain_has_the_checked_shape` pins it to the copy in
+/// `tests/common`.
+#[cfg(test)]
+pub(crate) fn deep_link_chains(depth: usize) -> [String; 6] {
+    let pairs = depth / 6;
+    let links: String = [".p", "!", "()", "[0]", "!", "?.p"]
+        .into_iter()
+        .cycle()
+        .take(depth - 2 * pairs)
+        .collect();
+    [
+        ".p".repeat(depth),
+        "()".repeat(depth),
+        "[0]".repeat(depth),
+        "?.p".repeat(depth),
+        "`a`".repeat(depth),
+        format!("{}{links}", "`a`!".repeat(pairs)),
     ]
 }
 
@@ -1276,7 +1391,7 @@ impl<'a> Visit<'a> for Collector<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1692,13 +1807,56 @@ mod tests {
             "(((((x)))))",
             "((x! as A)! satisfies B)!",
             "(a + b)!!!!!",
+            "x.a.b.c.d.e",
+            "x.#a.#b.#c.#d.#e",
+            "x(a)(b)(c)(d)(e)",
+            "x[a][b][c][d][e]",
+            "x?.a?.b?.c?.d?.e",
+            "x`a``b``c``d``e`",
+            "x.a!(b)![c]!`d`.#e",
         ] {
-            let source = format!("function f(x) {{ return {run} }}");
+            let source = in_method(run);
             let recursive = traced(&source, false);
             let iterative = traced(&source, true);
             assert_eq!(recursive.events, iterative.events, "{source}");
             assert!(recursive.deepest_expression > 5, "{source}");
             assert_eq!(iterative.deepest_expression, 2, "{source}");
+        }
+    }
+
+    /// A class method, so that a private field such as `x.#a` parses.
+    pub(crate) fn in_method(expression: &str) -> String {
+        format!("class C {{ #a; #b; #c; #d; #e; #p; m(x) {{ return {expression} }} }}")
+    }
+
+    /// Each kind of link with every part its walk visits after the head,
+    /// reached through each way into a member, call or tagged template.
+    pub(crate) const LINK_ENTRIES: [&str; 14] = [
+        "x.a<T>(b, ...c).g<V>`h${i}j`.d?.<U>(e)?.[f + 1].#p",
+        "x.a.a.a.a = 1",
+        "x.a.a.a.a++",
+        "delete x.a.a.a.a",
+        "x?.a.a.a.a!",
+        "x?.a()?.().b",
+        "new x.a.a.a.a(b)",
+        "new (x.a.a.a())()",
+        "({ [x.a.a.a]: x.b.b.b })",
+        "x.a.a.a`t${y.b.b.b}`",
+        "x.a.a.a[y.b.b.b]",
+        "a + x.a.a.a.b + y()()()",
+        "(x.a.a.a)!.b.c",
+        "[x.a.a.a] = [y.b.b.b]",
+    ];
+
+    #[test]
+    fn a_link_run_matches_the_recursive_walk_from_every_entry() {
+        for expression in LINK_ENTRIES {
+            let source = in_method(expression);
+            assert_eq!(
+                traced(&source, false).events,
+                traced(&source, true).events,
+                "{source}"
+            );
         }
     }
 
@@ -1725,6 +1883,11 @@ mod tests {
             starts_wrapper_run(inner)
         };
         for (two, three) in [
+            ("x.p.p", "x.p.p.p"),
+            ("x()()", "x()()()"),
+            ("x[0][0]", "x[0][0][0]"),
+            ("x`a``a`", "x`a``a``a`"),
+            ("x.p!", "x.p!.p"),
             ("x!!", "x!!!"),
             ("((x))", "(((x)))"),
             ("x as A as A", "x as A as A as A"),
@@ -1739,7 +1902,8 @@ mod tests {
             assert!(heads(three), "{three}");
         }
         assert!(!heads("x!"));
-        assert!(!heads("x!!.p!"));
+        assert!(!heads("x.p"));
+        assert!(!heads("f(x.p.p).p"));
         assert!(heads("x.p!!!"));
     }
 
@@ -1754,8 +1918,13 @@ mod tests {
             "x satisfies A",
             "<A>x",
             "x<<T>()=>T>",
-            "x",
             "x.p",
+            "x[0]",
+            "x()",
+            "x`a`",
+            "x",
+            "x?.p",
+            "new x()",
             "a + b",
         ] {
             let expr = parsed_expression(&arena, source);
@@ -1766,6 +1935,15 @@ mod tests {
                 assert!(std::ptr::eq(split, inner), "{source}");
             }
         }
+    }
+
+    #[test]
+    fn a_mixed_link_chain_has_the_checked_shape() {
+        // `tests/common` builds the same chains for the integration tests.
+        assert_eq!(
+            deep_link_chains(14)[MIXED_CHAIN],
+            "`a`!`a`!.p!()[0]!?.p.p!()[0]"
+        );
     }
 
     fn wrapper_kinds(source: &str) -> Vec<&'static str> {
@@ -1808,30 +1986,58 @@ mod tests {
         );
     }
 
-    fn wrapper_sources() -> impl proptest::strategy::Strategy<Value = String> {
+    pub(crate) fn wrapper_sources() -> impl proptest::strategy::Strategy<Value = String> {
         use proptest::strategy::Strategy as _;
         let leaf = proptest::sample::select(vec![
-            "a",
-            "f()",
-            "1",
-            "\"s\"",
-            "g(() => 1)",
-            "(a + b)",
-            "(a && b)",
-            "(f<number>)",
+            ("a", true),
+            ("f()", true),
+            ("1", false),
+            ("\"s\"", true),
+            ("g(() => 1)", true),
+            ("(a + b)", true),
+            ("(a && b)", true),
+            ("(f<number>)", true),
         ])
-        .prop_map(String::from);
-        let wrap = proptest::sample::select(vec![0_u8, 1, 2, 3, 4, 5]);
-        (leaf, proptest::collection::vec(wrap, 1..12)).prop_map(|(leaf, wraps)| {
-            wraps.into_iter().fold(leaf, |inner, wrap| match wrap {
-                0 => format!("({inner})!"),
-                1 => format!("{inner} as A"),
-                2 => format!("{inner} satisfies B"),
-                3 => format!("<C>({inner})"),
-                4 => format!("({inner})<<T>()=>T>"),
-                _ => format!("({inner})"),
-            })
-        })
+        .prop_map(|(leaf, postfix)| (String::from(leaf), postfix, false));
+        let wrap = proptest::sample::select((0_u8..=15).collect::<Vec<_>>());
+        (leaf, proptest::collection::vec(wrap, 1..16))
+            .prop_map(|(leaf, wraps)| wraps.into_iter().fold(leaf, wrapped).0)
+    }
+
+    /// Wraps an expression, kept as `(source, postfix, optional)`: whether a
+    /// link can follow without parentheses, and whether it ends an optional
+    /// chain, which a tagged template cannot follow.
+    fn wrapped(
+        (inner, postfix, optional): (String, bool, bool),
+        wrap: u8,
+    ) -> (String, bool, bool) {
+        let chained = postfix && !(optional && wrap >= 12);
+        let head = if chained {
+            inner.clone()
+        } else {
+            format!("({inner})")
+        };
+        let link = |tail: &str, starts: bool| {
+            (format!("{head}{tail}"), true, starts || chained && optional)
+        };
+        match wrap {
+            0 => (format!("({inner})!"), true, false),
+            1 => (format!("{inner} as A"), false, false),
+            2 => (format!("{inner} satisfies B"), false, false),
+            3 => (format!("<C>({inner})"), false, false),
+            4 => (format!("({inner})<<T>()=>T>"), false, false),
+            5 => (format!("({inner})"), true, false),
+            6 => link(".p", false),
+            7 => link("[i + 1]", false),
+            8 => link("(a, ...b)", false),
+            9 => link("<T>(a)", false),
+            10 => link("?.p", true),
+            11 => link("?.(a)", true),
+            12 => link("`t${a}u`", false),
+            13 => link("<T>`t`", false),
+            14 => link(".#p", false),
+            _ => link("?.[a]", true),
+        }
     }
 
     proptest::proptest! {
@@ -1839,7 +2045,7 @@ mod tests {
         fn the_iterative_wrapper_walk_matches_the_recursive_one(
             run in wrapper_sources()
         ) {
-            let source = format!("function f(x) {{ return {run} }}");
+            let source = in_method(&run);
             proptest::prop_assert_eq!(
                 &traced(&source, false).events,
                 &traced(&source, true).events,

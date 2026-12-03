@@ -339,6 +339,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn literals_under_deep_link_chains_are_decoded_without_recursion() {
+        for chain in crate::analyze::deep_link_chains(100_000) {
+            let source = format!("const v = \"\\u0061\"{chain};");
+            let allocator = oxc_allocator::Allocator::default();
+            let parsed =
+                oxc_parser::Parser::new(&allocator, &source, oxc_span::SourceType::ts()).parse();
+            let label = &chain[..chain.len().min(40)];
+            assert!(parsed.diagnostics.is_empty(), "{label}");
+            let values = literal_values(&parsed.program);
+            assert_eq!(
+                values.get(&10).map(String::as_str),
+                Some("\"a\""),
+                "{label}"
+            );
+        }
+    }
+
     /// The parser itself recurses on a prefix `?`, so only a depth count, not
     /// a stack overflow, can show that the visitor unwraps it in a loop.
     #[test]

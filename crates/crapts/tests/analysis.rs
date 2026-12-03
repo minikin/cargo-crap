@@ -141,6 +141,44 @@ fn deep_wrapper_runs_outside_a_chain_fit_on_a_test_thread_stack() {
     }
 }
 
+fn chain_rows(source: &str) -> Vec<(String, u32)> {
+    let file = analyze(Path::new("links.ts"), source.as_bytes(), Mode::Ordinary).unwrap();
+    assert_eq!(file.status, FileStatus::Clean);
+    file.rows
+        .into_iter()
+        .map(|row| (row.name, row.cyclomatic))
+        .collect()
+}
+
+#[test]
+fn deep_link_chains_fit_on_a_test_thread_stack() {
+    // The callback sits at the innermost head, so its row only appears when
+    // the whole chain was descended, and it must keep the name a short chain
+    // gives it.
+    let short = common::deep_link_chains(12);
+    for (chain, short) in common::deep_link_chains(200_000).iter().zip(&short) {
+        let source = |chain: &str| format!("function f(x) {{ return g(() => 1){chain} }}");
+        let rows = chain_rows(&source(chain));
+        assert_eq!(rows, chain_rows(&source(short)), "{short}");
+        assert_eq!(rows.len(), 2, "{short}");
+    }
+    let private = |depth| {
+        format!(
+            "class C {{ #p; m(x) {{ return g(() => 1){} }} }}",
+            ".#p".repeat(depth)
+        )
+    };
+    assert_eq!(chain_rows(&private(200_000)), chain_rows(&private(12)));
+}
+
+#[test]
+fn a_mixed_link_chain_has_the_checked_shape() {
+    assert_eq!(
+        common::deep_link_chains(14)[common::MIXED_CHAIN],
+        "`a`!`a`!.p!()[0]!?.p.p!()[0]"
+    );
+}
+
 #[test]
 fn a_mixed_wrapper_run_has_the_checked_shape() {
     assert_eq!(
@@ -149,13 +187,13 @@ fn a_mixed_wrapper_run_has_the_checked_shape() {
     );
 }
 
-/// A debug build recurses through `x.p.p.p...` one set of frames per
-/// member, so a check added to every expression's visit lowers the depth it
-/// reaches, and so does a wrapper walk that costs more than the recursion it
-/// replaces. On an 8 MiB stack in a debug build on this target, the walk
-/// reaches about 12,480 members, 6,720 with a `!` before each and 4,598 with
-/// two. The pins keep 12%, 9% and 9% of headroom, and frame sizes on other
-/// targets are not measured.
+/// A recursive walk of `x.p.p.p...` takes one set of frames per member. On
+/// an 8 MiB stack in a debug build on this target it reaches about 12,480
+/// members, 6,720 with a `!` before each and 4,598 with two, and the pins sit
+/// 12%, 9% and 9% below that. Member chains ride the work stack and pass
+/// 199,999 links, so a pin fails only if they are walked recursively, or by a
+/// walk that costs more per member. Frame sizes on other targets are not
+/// measured.
 #[cfg(all(debug_assertions, target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn a_member_chain_keeps_its_debug_build_depth() {
@@ -173,6 +211,43 @@ fn a_member_chain_keeps_its_debug_build_depth() {
             .join()
             .unwrap();
         assert_eq!(rows, 1, "{segment}");
+    }
+}
+
+/// A run of links inside each level of a nesting the parser recurses on.
+/// The parser stops these shapes first, at about 1,200 nested calls, 2,000
+/// subscripts or arrays, 1,550 template substitutions and 2,400 parentheses
+/// in a debug build on this target, and each pin keeps about 10% of
+/// headroom below that.
+#[cfg(all(debug_assertions, target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn nested_link_runs_keep_their_debug_build_depth() {
+    for (open, close, count) in [
+        ("x(", ")", 1_080),
+        ("x.p.p.p(", ")", 1_080),
+        ("x!!!(", ")", 1_080),
+        ("x.p.p.p[", "]", 1_830),
+        ("x.p.p`${", "}`", 1_400),
+        ("(", ").p.p.p", 2_150),
+        ("[", "].p.p.p", 1_750),
+    ] {
+        let source = format!(
+            "function f(x) {{ return {}x{} }}",
+            open.repeat(count),
+            close.repeat(count)
+        );
+        let rows = std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(move || {
+                analyze(Path::new("nested.ts"), source.as_bytes(), Mode::Ordinary)
+                    .unwrap()
+                    .rows
+                    .len()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(rows, 1, "{open}");
     }
 }
 
