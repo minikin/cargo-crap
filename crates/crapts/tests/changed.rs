@@ -24,7 +24,7 @@ use crapts::changed::section::{ChangedSection, Comparison, Presentation, SkipRea
 use crapts::changed::verdict::{
     Change, Counts, Edits, Inputs, Judged, Threshold, Verdict, evaluate,
 };
-use crapts::{Mode, Row, Side, analyze};
+use crapts::{GitLines, Mode, Row, Side, analyze};
 use proptest::prelude::*;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::value::RawValue;
@@ -91,7 +91,10 @@ impl Pair {
         let files = [(
             self.base.as_slice(),
             self.head.as_slice(),
-            Edits::Hunks(&self.hunks),
+            Edits::Hunks {
+                hunks: &self.hunks,
+                lines: &GitLines::LF_ONLY,
+            },
         )];
         judge_files(&files, scores, allow)
     }
@@ -926,7 +929,10 @@ fn a_file_pair_without_hunks_touches_nothing() {
     let files = [(
         pair.base.as_slice(),
         pair.head.as_slice(),
-        Edits::Hunks(&[]),
+        Edits::Hunks {
+            hunks: &[],
+            lines: &GitLines::LF_ONLY,
+        },
     )];
     let judged = judge_files(&files, &pair.uncovered(), &[]);
     assert_eq!(seen(&judged), []);
@@ -1500,7 +1506,14 @@ fn a_moved_or_ambiguous_entry_names_its_base_file_or_candidates() {
     );
     let hooks_head = analyzed("src/h.ts", &callback(12, "c"), Side::Head);
     let files = [
-        (base.as_slice(), &[][..], Edits::Hunks(&[])),
+        (
+            base.as_slice(),
+            &[][..],
+            Edits::Hunks {
+                hunks: &[],
+                lines: &GitLines::LF_ONLY,
+            },
+        ),
         (&[][..], head.as_slice(), Edits::Added),
         (hooks_base.as_slice(), hooks_head.as_slice(), Edits::Added),
     ];
@@ -1839,6 +1852,56 @@ mod cli {
                 format!("warning: {notice}\n")
             );
         }
+    }
+
+    #[test]
+    fn a_line_terminator_git_does_not_split_on_keeps_the_hunk_over_the_new_function() {
+        const ADDED: &str =
+            "function added(x){if(x)a();if(x)b();if(x)c();if(x)d();if(x)e();return x}\n";
+        for separator in ["\n", "\r\n", "\r", "\u{2028}", "\u{2029}"] {
+            let base = format!("const s = 1{separator}export function keep(x) {{ return x }}\n");
+            let repo = Repo::with(&[(".gitattributes", "*.ts -text\n"), ("src/app.ts", &base)]);
+            repo.write("src/app.ts", format!("{base}{ADDED}"));
+            let out = repo.run_in(
+                &repo.root(),
+                &[
+                    "--duplicates",
+                    "--base",
+                    "main",
+                    "--fail-changed",
+                    "--format",
+                    "json",
+                    "--missing",
+                    "pessimistic",
+                ],
+            );
+            common::check(&out, 1);
+            let changed = &report_of(&out.stdout)["changed"];
+            assert_eq!(
+                names(&changed["entries"]),
+                ["src/app.ts::added"],
+                "{separator:?}"
+            );
+            let added = &changed["entries"][0];
+            assert_eq!(
+                (&added["change"], &added["verdict"], &added["line"]),
+                (&json!("new"), &json!("fail"), &json!(3)),
+                "{separator:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_edited_file_holding_no_function_reports_no_row_and_no_skip() {
+        let repo = Repo::with(&[
+            ("src/app.ts", &app(6, 2, 1)),
+            ("src/data.ts", "export const x = 1\n"),
+        ]);
+        repo.write("src/data.ts", "export const x = 2\n");
+        let changed = repo.changed(&[]);
+        assert_eq!(names(&changed["entries"]), [] as [String; 0]);
+        assert_eq!(changed["skipped"], json!([]));
+        assert_eq!(changed["counts"]["touched"], 0);
     }
 
     const SIDE_FILES: &str =

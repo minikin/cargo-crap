@@ -6,8 +6,8 @@ use cargo_crap_core::signals::Measured;
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    AccessorProperty, ArrowFunctionExpression, Class, ClassBody, ClassElement, ClassType,
-    Declaration, Decorator, ExportDeclaration, ExportDefaultDeclaration,
+    AccessorProperty, ArrowFunctionExpression, BinaryExpression, Class, ClassBody, ClassElement,
+    ClassType, Declaration, Decorator, ExportDeclaration, ExportDefaultDeclaration,
     ExportDefaultDeclarationKind, Expression, Function, FunctionType, LogicalExpression,
     MethodDefinition, MethodDefinitionKind, ObjectProperty, PropertyDefinition, PropertyKey,
     PropertyKind, Statement, StaticBlock, TSClassImplements, TSInterfaceDeclaration, TSType,
@@ -19,7 +19,7 @@ use oxc_syntax::operator::LogicalOperator;
 use oxc_syntax::scope::ScopeFlags;
 
 use crate::fingerprint::{self, Fingerprint, Regions};
-use crate::lines::{LineIndex, SourceSpan};
+use crate::lines::{GitLines, LineIndex, SourceSpan};
 use crate::names::{Names, Source, Unit, direct_value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,10 +42,13 @@ pub enum FileStatus {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct FileAnalysis {
     pub status: FileStatus,
     pub rows: Vec<Row>,
     pub warnings: Vec<String>,
+    /// Row lines are ECMA-262 lines. This translates them into Git's.
+    pub git_lines: GitLines,
 }
 
 #[derive(Debug)]
@@ -209,10 +212,13 @@ pub(crate) fn analyze_file(
     let parsed = Parser::new(&allocator, source, grammar)
         .with_config(TokensParserConfig)
         .parse();
+    // Indexed once, so the recorded translation is the source's on every exit.
+    let lines = LineIndex::new(source);
     let mut file = FileAnalysis {
         status: FileStatus::Clean,
         rows: Vec::new(),
         warnings: Vec::new(),
+        git_lines: lines.git_lines().clone(),
     };
     if let Some(diagnostic) = parsed.diagnostics.first() {
         // Oxc exposes a fatal flag without tagging the responsible diagnostic.
@@ -238,7 +244,7 @@ pub(crate) fn analyze_file(
         }
         file.status = FileStatus::Recovered;
     }
-    let mut collector = Collector::new(path, source, &parsed.tokens);
+    let mut collector = Collector::new(path, source, &parsed.tokens, lines);
     collector.visit_program(&parsed.program);
     let prints = fingerprint::compute(source, &parsed.tokens, &parsed.program, &collector.regions);
     for ((row, print), body) in collector.rows.iter_mut().zip(prints).zip(collector.bodies) {
@@ -348,6 +354,7 @@ impl<'s> Collector<'s> {
         path: &'s Path,
         source: &'s str,
         tokens: &'s [Token],
+        lines: LineIndex,
     ) -> Self {
         Self {
             path,
@@ -355,7 +362,7 @@ impl<'s> Collector<'s> {
                 text: source,
                 tokens,
             },
-            lines: LineIndex::new(source),
+            lines,
             rows: Vec::new(),
             regions: Vec::new(),
             bodies: Vec::new(),
@@ -657,6 +664,8 @@ pub(crate) struct Spine {
     bool_ops: u32,
 }
 
+/// Kept in step with `visit_binary_chain`, which documents why only this one
+/// reports a `Spine` and only that one unwraps expression wrappers.
 pub(crate) fn visit_logical_operands<'a>(
     root: &LogicalExpression<'a>,
     mut visit: impl FnMut(&Expression<'a>),
@@ -677,6 +686,119 @@ pub(crate) fn visit_logical_operands<'a>(
     Spine {
         decisions,
         bool_ops,
+    }
+}
+
+/// One expression wrapper, split so that its inner expression can be walked
+/// from a work stack instead of a recursive call.
+struct Wrapper<'a, 'b> {
+    kind: AstKind<'a>,
+    inner: &'b Expression<'a>,
+    /// A `<T>expr` assertion visits its type before the inner expression.
+    lead: Option<&'b TSType<'a>>,
+    /// An `as` or `satisfies` cast visits its type after it.
+    tail: Option<&'b TSType<'a>>,
+}
+
+/// The wrappers that can carry a chain: the ones
+/// `Expression::get_inner_expression` unwraps, less
+/// `TSInstantiationExpression`. An instantiation applies to a reference, so
+/// no binary node can sit inside one (`(a + b)<T>` parses as comparisons),
+/// which leaves it an ordinary leaf operand for the recursive walk.
+fn chain_wrapper<'a, 'b, V: Visit<'a>>(
+    visitor: &V,
+    expr: &'b Expression<'a>,
+) -> Option<Wrapper<'a, 'b>> {
+    let (kind, inner, lead, tail) = match expr {
+        Expression::ParenthesizedExpression(n) => (
+            AstKind::ParenthesizedExpression(visitor.alloc(n)),
+            &n.expression,
+            None,
+            None,
+        ),
+        Expression::TSNonNullExpression(n) => (
+            AstKind::TSNonNullExpression(visitor.alloc(n)),
+            &n.expression,
+            None,
+            None,
+        ),
+        Expression::TSAsExpression(n) => (
+            AstKind::TSAsExpression(visitor.alloc(n)),
+            &n.expression,
+            None,
+            Some(&n.type_annotation),
+        ),
+        Expression::TSSatisfiesExpression(n) => (
+            AstKind::TSSatisfiesExpression(visitor.alloc(n)),
+            &n.expression,
+            None,
+            Some(&n.type_annotation),
+        ),
+        Expression::TSTypeAssertion(n) => (
+            AstKind::TSTypeAssertion(visitor.alloc(n)),
+            &n.expression,
+            Some(&n.type_annotation),
+            None,
+        ),
+        _ => return None,
+    };
+    Some(Wrapper {
+        kind,
+        inner,
+        lead,
+        tail,
+    })
+}
+
+/// Oxc nests one node per operator, so a recursive walk of a generated
+/// `a + b + c + ...` chain can exhaust the stack on valid input. A wrapper
+/// would hand the chain back to the recursive walk, both between two binary
+/// nodes, as in `x as number + x as number + x`, and nested on one operand,
+/// as in `a + x!!!`, so wrappers ride the same stack and are walked here
+/// exactly as their `walk_*` would.
+///
+/// The chain nodes themselves bypass `enter_node`, which no complexity,
+/// signal or naming rule keys on. Keep this in step with
+/// `visit_logical_operands`: that one reports a `Spine` and does not unwrap
+/// wrappers, because only parentheses can sit between two logical nodes and
+/// the parser bounds their depth first. The duplicate normalizer tags each
+/// chain node, so it walks chains itself.
+pub(crate) fn visit_binary_chain<'a, V: Visit<'a>>(
+    visitor: &mut V,
+    root: &BinaryExpression<'a>,
+) {
+    enum Step<'a, 'b> {
+        Operand(&'b Expression<'a>),
+        Leave(Wrapper<'a, 'b>),
+    }
+    // A stack pops in reverse, so the left operand is pushed last.
+    let mut work = vec![Step::Operand(&root.right), Step::Operand(&root.left)];
+    while let Some(step) = work.pop() {
+        match step {
+            Step::Operand(expr) => {
+                if let Expression::BinaryExpression(child) = expr {
+                    work.push(Step::Operand(&child.right));
+                    work.push(Step::Operand(&child.left));
+                } else if let Some(wrapper) = chain_wrapper(visitor, expr) {
+                    visitor.enter_node(wrapper.kind);
+                    visitor.visit_span(&wrapper.kind.span());
+                    if let Some(annotation) = wrapper.lead {
+                        visitor.visit_ts_type(annotation);
+                    }
+                    let inner = wrapper.inner;
+                    work.push(Step::Leave(wrapper));
+                    work.push(Step::Operand(inner));
+                } else {
+                    visitor.visit_expression(expr);
+                }
+            },
+            Step::Leave(wrapper) => {
+                if let Some(annotation) = wrapper.tail {
+                    visitor.visit_ts_type(annotation);
+                }
+                visitor.leave_node(wrapper.kind);
+            },
+        }
     }
 }
 
@@ -859,6 +981,13 @@ impl<'a> Visit<'a> for Collector<'_> {
         );
     }
 
+    fn visit_binary_expression(
+        &mut self,
+        root: &BinaryExpression<'a>,
+    ) {
+        visit_binary_chain(self, root);
+    }
+
     fn visit_logical_expression(
         &mut self,
         root: &LogicalExpression<'a>,
@@ -983,6 +1112,8 @@ impl<'a> Visit<'a> for Collector<'_> {
 
 #[cfg(test)]
 mod tests {
+    use oxc_ast::ast::TSTypeParameterInstantiation;
+
     use super::*;
 
     #[test]
@@ -1025,7 +1156,12 @@ mod tests {
         let parsed = Parser::new(&arena, source, SourceType::ts())
             .with_config(TokensParserConfig)
             .parse();
-        let mut collector = Collector::new(Path::new("scopes.ts"), source, &parsed.tokens);
+        let mut collector = Collector::new(
+            Path::new("scopes.ts"),
+            source,
+            &parsed.tokens,
+            LineIndex::new(source),
+        );
         for statement in &parsed.program.body {
             collector.visit_statement(statement);
             assert_eq!(collector.names.retained_frames(), (0, 0));
@@ -1081,7 +1217,12 @@ mod tests {
                 "{body}: {:?}",
                 parsed.diagnostics
             );
-            let mut collector = Collector::new(Path::new("table.ts"), &source, &parsed.tokens);
+            let mut collector = Collector::new(
+                Path::new("table.ts"),
+                &source,
+                &parsed.tokens,
+                LineIndex::new(&source),
+            );
             collector.visit_program(&parsed.program);
             assert_eq!(collector.rows[0].cyclomatic, expected, "{body}");
             let file = analyze(
@@ -1091,6 +1232,239 @@ mod tests {
             )
             .unwrap();
             assert_eq!(file.rows[0].cyclomatic, expected, "{body}");
+        }
+    }
+
+    /// Records the walk so the iterative chain traversal can be compared with
+    /// oxc's recursive one. Chain nodes are left out because bypassing their
+    /// `enter_node` is the one intended difference.
+    #[derive(Default)]
+    struct Trace {
+        events: Vec<(&'static str, u32, u32)>,
+        iterative: bool,
+        chains: usize,
+        depth: usize,
+        /// Deepest nesting of the chain walk. Wrappers that ride the stack
+        /// keep it at 1; one handed back to the recursive walk raises it.
+        deepest: usize,
+    }
+
+    impl Trace {
+        fn record(
+            &mut self,
+            label: &'static str,
+            span: Span,
+        ) {
+            self.events.push((label, span.start, span.end));
+        }
+    }
+
+    impl<'a> Visit<'a> for Trace {
+        fn enter_node(
+            &mut self,
+            kind: AstKind<'a>,
+        ) {
+            if !matches!(kind, AstKind::BinaryExpression(_)) {
+                self.record("enter", kind.span());
+            }
+        }
+
+        fn leave_node(
+            &mut self,
+            kind: AstKind<'a>,
+        ) {
+            if !matches!(kind, AstKind::BinaryExpression(_)) {
+                self.record("leave", kind.span());
+            }
+        }
+
+        fn visit_ts_type(
+            &mut self,
+            ty: &TSType<'a>,
+        ) {
+            self.record("type", ty.span());
+            walk::walk_ts_type(self, ty);
+        }
+
+        fn visit_ts_type_parameter_instantiation(
+            &mut self,
+            arguments: &TSTypeParameterInstantiation<'a>,
+        ) {
+            self.record("arguments", arguments.span);
+            walk::walk_ts_type_parameter_instantiation(self, arguments);
+        }
+
+        fn visit_binary_expression(
+            &mut self,
+            root: &BinaryExpression<'a>,
+        ) {
+            self.chains += 1;
+            self.depth += 1;
+            self.deepest = self.deepest.max(self.depth);
+            if self.iterative {
+                visit_binary_chain(self, root);
+            } else {
+                walk::walk_binary_expression(self, root);
+            }
+            self.depth -= 1;
+        }
+    }
+
+    fn traced(
+        source: &str,
+        iterative: bool,
+    ) -> Trace {
+        let arena = Allocator::default();
+        let parsed = Parser::new(&arena, source, SourceType::ts())
+            .with_config(TokensParserConfig)
+            .parse();
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{source}: {:?}",
+            parsed.diagnostics
+        );
+        let mut trace = Trace {
+            iterative,
+            ..Trace::default()
+        };
+        trace.visit_program(&parsed.program);
+        trace
+    }
+
+    fn operators() -> impl proptest::strategy::Strategy<Value = &'static str> {
+        proptest::sample::select(vec![
+            "+", "-", "*", "/", "%", "**", "===", "!=", "&", "|", "^", ">>",
+        ])
+    }
+
+    /// Always joins two subtrees, so every generated source holds a chain.
+    /// The wrappers are the ones that can sit between two binary nodes.
+    fn binary_sources() -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::strategy::Strategy as _;
+        let leaf = proptest::sample::select(vec![
+            "a",
+            "f()",
+            "1",
+            "d.e",
+            "g(() => 1)",
+            "j!",
+            "(f<number>)",
+            "(m)",
+            // A bare cast cannot carry a tighter operator, so these stay
+            // parenthesized; the unparenthesized form has its own test.
+            "(h as number)",
+            "(i satisfies number)",
+            "(<number>k)",
+        ])
+        .prop_map(String::from);
+        let tree = leaf.prop_recursive(5, 48, 2, |inner| {
+            (inner.clone(), operators(), inner)
+                .prop_map(|(left, op, right)| format!("{left} {op} {right}"))
+        });
+        (tree.clone(), operators(), tree)
+            .prop_map(|(left, op, right)| format!("{left} {op} {right}"))
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn the_iterative_binary_walk_matches_the_recursive_one(
+            expression in binary_sources()
+        ) {
+            let source = format!("function f(x) {{ return {expression} }}");
+            let recursive = traced(&source, false);
+            let iterative = traced(&source, true);
+            proptest::prop_assert!(recursive.chains > 0, "{source}");
+            proptest::prop_assert_eq!(&recursive.events, &iterative.events, "{}", source);
+        }
+    }
+
+    #[derive(Default)]
+    struct BinaryKinds<'a> {
+        kinds: Vec<AstKind<'a>>,
+    }
+
+    impl<'a> Visit<'a> for BinaryKinds<'a> {
+        fn enter_node(
+            &mut self,
+            kind: AstKind<'a>,
+        ) {
+            if matches!(kind, AstKind::BinaryExpression(_)) {
+                self.kinds.push(kind);
+            }
+        }
+    }
+
+    #[test]
+    fn no_scoring_rule_keys_on_a_binary_expression() {
+        // The chain walk bypasses enter_node and leave_node for its own
+        // nodes, so a rule that began keying on a BinaryExpression would
+        // never fire and no end-to-end score could show it. Pin the rules.
+        let source = "function f(x, y) { return x + y * y }";
+        let arena = Allocator::default();
+        let parsed = Parser::new(&arena, source, SourceType::ts())
+            .with_config(TokensParserConfig)
+            .parse();
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let mut found = BinaryKinds::default();
+        found.visit_program(&parsed.program);
+        assert_eq!(found.kinds.len(), 2);
+        for &kind in &found.kinds {
+            assert!(!is_decision(kind), "{:?}", kind.span());
+            assert!(
+                crate::signals::test_span(kind).is_none(),
+                "{:?}",
+                kind.span()
+            );
+        }
+        let lines = LineIndex::new(source);
+        let whole = Span::new(0, u32::try_from(source.len()).unwrap());
+        let measure = |observed: &[AstKind<'_>]| {
+            let mut body = crate::signals::Body::default();
+            body.add_chunk(whole);
+            for &kind in observed {
+                body.observe(kind);
+            }
+            body.finish(lines.span(whole), &lines)
+        };
+        assert_eq!(measure(&found.kinds), measure(&[]));
+    }
+
+    /// Dropping any wrapper arm hands the rest of the chain back to the
+    /// recursive walk, which shows up here as a second entry into the chain
+    /// walk. Parentheses and a `<T>` assertion nest no deeper than the
+    /// parser allows, so this is the only test that can require their arm.
+    #[test]
+    fn a_wrapper_between_two_binary_nodes_rides_the_chain_stack() {
+        for wrapper in [
+            "(a + b) as number",
+            "(a + b) satisfies number",
+            "(a + b)!",
+            "<number>(a + b)",
+            "(a + b)",
+        ] {
+            let source = format!("function f(x) {{ return x + {wrapper} + x }}");
+            assert_eq!(traced(&source, true).deepest, 1, "{source}");
+            assert!(traced(&source, false).deepest > 1, "{source}");
+        }
+    }
+
+    /// Every wrapper kind a chain can carry, plus an instantiation operand,
+    /// which is a leaf whose visit order must still match.
+    #[test]
+    fn the_iterative_binary_walk_matches_the_recursive_one_through_every_wrapper() {
+        for wrapper in [
+            "(a + b) as number",
+            "(a + b) satisfies number",
+            "(a + b)!",
+            "<number>(a + b)",
+            "(a + b)",
+            "(f<number>)",
+            "((a + b) as number)! satisfies number",
+        ] {
+            let source = format!("function f(x) {{ return x + {wrapper} + x }}");
+            let recursive = traced(&source, false);
+            assert!(recursive.chains > 0, "{source}");
+            assert_eq!(recursive.events, traced(&source, true).events, "{source}");
         }
     }
 }

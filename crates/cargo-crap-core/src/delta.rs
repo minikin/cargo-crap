@@ -1306,8 +1306,9 @@ fn validate_common_outer(
     {
         bail!("baseline {}: invalid $schema", path.display());
     }
-    let minimum_threshold = if is_delta { 0.0 } else { f64::MIN };
-    ensure_finite_min(&outer.threshold, minimum_threshold, path, "threshold")?;
+    // Unlike the scores and counts below, a threshold has no floor: a run may
+    // set it anywhere, and the report records what it was given.
+    ensure_finite(&outer.threshold, path, "threshold")?;
     let _: Vec<String> = serde_json::from_str(outer.notices.get())
         .with_context(|| format!("baseline {}: invalid notices", path.display()))?;
     if let Some(changed) = outer.changed
@@ -1792,6 +1793,14 @@ fn require_pos_u32(
     draft07_pos_u64(v)
         .and_then(|n| u32::try_from(n).ok())
         .ok_or_else(|| anyhow::anyhow!("baseline {}: invalid {field}", path.display()))
+}
+
+fn ensure_finite(
+    v: &RawValue,
+    path: &Path,
+    field: &str,
+) -> Result<f64> {
+    raw_f64(v).with_context(|| format!("baseline {}: invalid {field}", path.display()))
 }
 
 fn ensure_finite_min(
@@ -4420,11 +4429,9 @@ mod crapts_admission_tests {
         assert!(load_crapts_baseline(&no_schema_path, &tool_same, CoverageKind::Lines).is_ok());
 
         let delta_path = dir.path().join("delta.json");
-        std::fs::write(
-            &delta_path,
-            serde_json::to_string(&valid_delta_doc()).unwrap(),
-        )
-        .unwrap();
+        let mut delta_doc = valid_delta_doc();
+        delta_doc["threshold"] = json!(-1);
+        std::fs::write(&delta_path, serde_json::to_string(&delta_doc).unwrap()).unwrap();
         let loaded_delta =
             load_crapts_baseline(&delta_path, &tool_same, CoverageKind::Lines).unwrap();
         assert_eq!(loaded_delta.entries.len(), 2);
@@ -4706,7 +4713,6 @@ mod crapts_admission_tests {
                 d["entries"][0]["status"] = json!("unknown");
                 d["entries"][0]["baseline_signals"] = json!(signal_vector());
             }),
-            ("threshold", |d| d["threshold"] = json!(-1)),
             ("regression_gate", |d| {
                 d["regression_gate"] = json!([false, "0.2.0", "0.2.3"]);
             }),
