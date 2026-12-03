@@ -9,13 +9,19 @@ use cargo_crap_core::git::Hunk;
 
 use super::matching::{Ancestry, ChangedFile, Matching, RowId};
 use crate::Row;
-use crate::lines::SourceSpan;
+use crate::lines::{GitLines, SourceSpan};
 
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub enum Edits<'h> {
     /// Every line is added: an added or untracked file.
     Added,
-    Hunks(&'h [Hunk]),
+    Hunks {
+        hunks: &'h [Hunk],
+        /// The hunks number the head side's lines the way Git does, so the
+        /// rows' ECMA-262 lines have to be translated before they meet.
+        lines: &'h GitLines,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,7 +191,7 @@ pub fn evaluate<'r>(inputs: &Inputs<'_, 'r>) -> Judged<'r> {
     let mut entries = Vec::new();
     for (file, changed) in inputs.files.iter().enumerate() {
         let edits = inputs.edits[file];
-        if matches!(edits, Edits::Hunks([])) {
+        if matches!(edits, Edits::Hunks { hunks: [], .. }) {
             continue;
         }
         let nesting = Nesting::new(changed.head);
@@ -260,10 +266,10 @@ fn lines_touched(
     index: usize,
     edits: Edits<'_>,
 ) -> bool {
-    let Edits::Hunks(hunks) = edits else {
+    let Edits::Hunks { hunks, lines } = edits else {
         return true;
     };
-    let own = nesting.own_lines(index);
+    let own = nesting.own_lines(index, lines);
     hunks.iter().any(|hunk| {
         if hunk.head_count == 0 {
             own.contains(&hunk.head_start)
@@ -333,10 +339,12 @@ impl<'r> Nesting<'r> {
     }
 
     /// The row's span and owned regions, minus the open interior of every
-    /// region of each row inside them.
+    /// region of each row inside them. Nesting is settled in ECMA-262 lines,
+    /// where no two rows share one, and `lines` numbers the answer.
     fn own_lines(
         &self,
         index: usize,
+        lines: &GitLines,
     ) -> BTreeSet<u32> {
         let row = &self.rows[index];
         let regions: Vec<_> = std::iter::once(row.span)
@@ -364,7 +372,10 @@ impl<'r> Nesting<'r> {
                 .map(|region| (region.start.line, region.end.line))
                 .collect(),
         );
-        outside(&spans, &merged(interiors)).into_iter().collect()
+        outside(&spans, &merged(interiors))
+            .into_iter()
+            .map(|line| lines.line(line))
+            .collect()
     }
 }
 
@@ -592,17 +603,20 @@ mod tests {
         rows: &[Row],
         index: usize,
     ) -> BTreeSet<u32> {
-        Nesting::new(rows).own_lines(index)
+        Nesting::new(rows).own_lines(index, &GitLines::LF_ONLY)
     }
 
-    fn rows(source: &str) -> Vec<Row> {
+    fn analyzed(source: &str) -> crate::FileAnalysis {
         analyze(
             Path::new("o.ts"),
             source.as_bytes(),
             Mode::Strict(Side::Head),
         )
         .unwrap()
-        .rows
+    }
+
+    fn rows(source: &str) -> Vec<Row> {
+        analyzed(source).rows
     }
 
     fn hunk(
@@ -699,7 +713,10 @@ mod tests {
             .collect();
         let judged = evaluate(&Inputs {
             files: &files,
-            edits: &[Edits::Hunks(hunks)],
+            edits: &[Edits::Hunks {
+                hunks,
+                lines: &GitLines::LF_ONLY,
+            }],
             matching: &matching,
             scores: &scores,
             allow: &AllowSet::compile(&[]).unwrap(),
@@ -758,8 +775,9 @@ mod tests {
         let nesting = Nesting::new(&pair);
         assert!(nesting.outranks(0, 1));
         assert!(!nesting.outranks(1, 0));
-        assert_eq!(nesting.own_lines(0), BTreeSet::from([1, 3]));
-        assert_eq!(nesting.own_lines(1), BTreeSet::from([1, 2, 3]));
+        let lf = &GitLines::LF_ONLY;
+        assert_eq!(nesting.own_lines(0, lf), BTreeSet::from([1, 3]));
+        assert_eq!(nesting.own_lines(1, lf), BTreeSet::from([1, 2, 3]));
         let twins = [named("a"), named("a")];
         let nesting = Nesting::new(&twins);
         assert!(!nesting.outranks(0, 1) && !nesting.outranks(1, 0));
@@ -925,7 +943,16 @@ mod tests {
     fn a_deletion_point_touches_only_between_two_own_lines() {
         let rows = rows("function a() {\n  go()\n}\nfunction b() {\n  go()\n}\n");
         let nesting = Nesting::new(&rows);
-        let touched = |hunks: &[Hunk], row| lines_touched(&nesting, row, Edits::Hunks(hunks));
+        let touched = |hunks: &[Hunk], row| {
+            lines_touched(
+                &nesting,
+                row,
+                Edits::Hunks {
+                    hunks,
+                    lines: &GitLines::LF_ONLY,
+                },
+            )
+        };
         assert!(touched(&[hunk(1, 0)], 0));
         assert!(touched(&[hunk(2, 0)], 0));
         assert!(!touched(&[hunk(3, 0)], 0));
@@ -938,5 +965,37 @@ mod tests {
         assert!(!touched(&[hunk(u32::MAX, 0), hunk(u32::MAX, 2)], 1));
         assert!(!touched(&[], 0));
         assert!(lines_touched(&nesting, 1, Edits::Added));
+    }
+
+    #[test]
+    fn own_lines_meet_hunks_in_git_line_numbers() {
+        for separator in ["\r", "\u{2028}", "\u{2029}"] {
+            let file = analyzed(&format!(
+                "const s = 1{separator}function f() {{\n  go()\n}}\nfunction g() {{\n  go()\n}}\n"
+            ));
+            // f owns the ECMA-262 lines 2 to 4, which Git numbers 1 to 3.
+            assert_eq!(own_lines(&file.rows, 0), BTreeSet::from([2, 3, 4]));
+            let nesting = Nesting::new(&file.rows);
+            let touched = |hunks: &[Hunk], row| {
+                lines_touched(
+                    &nesting,
+                    row,
+                    Edits::Hunks {
+                        hunks,
+                        lines: &file.git_lines,
+                    },
+                )
+            };
+            for (hunks, expected) in [
+                (hunk(1, 1), true),
+                (hunk(3, 1), true),
+                (hunk(4, 1), false),
+                (hunk(1, 0), true),
+                (hunk(3, 0), false),
+            ] {
+                assert_eq!(touched(&[hunks], 0), expected, "{separator:?} {hunks:?}");
+            }
+            assert!(touched(&[hunk(4, 1)], 1), "{separator:?}");
+        }
     }
 }

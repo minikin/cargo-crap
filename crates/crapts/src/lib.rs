@@ -17,4 +17,4 @@ pub use analyze::{FileAnalysis, FileStatus, InputError, Mode, Row, Side, analyze
 pub use discover::{
     Discovery, DiscoveryOptions, DiscoveryScope, ExcludePattern, GlobOrigin, discover,
 };
-pub use lines::{Position, SourceSpan};
+pub use lines::{GitLines, Position, SourceSpan};

@@ -19,7 +19,7 @@ use oxc_syntax::operator::LogicalOperator;
 use oxc_syntax::scope::ScopeFlags;
 
 use crate::fingerprint::{self, Fingerprint, Regions};
-use crate::lines::{LineIndex, SourceSpan};
+use crate::lines::{GitLines, LineIndex, SourceSpan};
 use crate::names::{Names, Source, Unit, direct_value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,10 +42,13 @@ pub enum FileStatus {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct FileAnalysis {
     pub status: FileStatus,
     pub rows: Vec<Row>,
     pub warnings: Vec<String>,
+    /// Row lines are ECMA-262 lines. This translates them into Git's.
+    pub git_lines: GitLines,
 }
 
 #[derive(Debug)]
@@ -209,10 +212,13 @@ pub(crate) fn analyze_file(
     let parsed = Parser::new(&allocator, source, grammar)
         .with_config(TokensParserConfig)
         .parse();
+    // Indexed once, so the recorded translation is the source's on every exit.
+    let lines = LineIndex::new(source);
     let mut file = FileAnalysis {
         status: FileStatus::Clean,
         rows: Vec::new(),
         warnings: Vec::new(),
+        git_lines: lines.git_lines().clone(),
     };
     if let Some(diagnostic) = parsed.diagnostics.first() {
         // Oxc exposes a fatal flag without tagging the responsible diagnostic.
@@ -238,7 +244,7 @@ pub(crate) fn analyze_file(
         }
         file.status = FileStatus::Recovered;
     }
-    let mut collector = Collector::new(path, source, &parsed.tokens);
+    let mut collector = Collector::new(path, source, &parsed.tokens, lines);
     collector.visit_program(&parsed.program);
     let prints = fingerprint::compute(source, &parsed.tokens, &parsed.program, &collector.regions);
     for ((row, print), body) in collector.rows.iter_mut().zip(prints).zip(collector.bodies) {
@@ -348,6 +354,7 @@ impl<'s> Collector<'s> {
         path: &'s Path,
         source: &'s str,
         tokens: &'s [Token],
+        lines: LineIndex,
     ) -> Self {
         Self {
             path,
@@ -355,7 +362,7 @@ impl<'s> Collector<'s> {
                 text: source,
                 tokens,
             },
-            lines: LineIndex::new(source),
+            lines,
             rows: Vec::new(),
             regions: Vec::new(),
             bodies: Vec::new(),
@@ -1025,7 +1032,12 @@ mod tests {
         let parsed = Parser::new(&arena, source, SourceType::ts())
             .with_config(TokensParserConfig)
             .parse();
-        let mut collector = Collector::new(Path::new("scopes.ts"), source, &parsed.tokens);
+        let mut collector = Collector::new(
+            Path::new("scopes.ts"),
+            source,
+            &parsed.tokens,
+            LineIndex::new(source),
+        );
         for statement in &parsed.program.body {
             collector.visit_statement(statement);
             assert_eq!(collector.names.retained_frames(), (0, 0));
@@ -1081,7 +1093,12 @@ mod tests {
                 "{body}: {:?}",
                 parsed.diagnostics
             );
-            let mut collector = Collector::new(Path::new("table.ts"), &source, &parsed.tokens);
+            let mut collector = Collector::new(
+                Path::new("table.ts"),
+                &source,
+                &parsed.tokens,
+                LineIndex::new(&source),
+            );
             collector.visit_program(&parsed.program);
             assert_eq!(collector.rows[0].cyclomatic, expected, "{body}");
             let file = analyze(
