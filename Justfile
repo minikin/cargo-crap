@@ -16,6 +16,15 @@ test:
     env -u GOLDEN_RECORD -u INSTA_FORCE_UPDATE -u INSTA_FORCE_UPDATE_SNAPSHOTS -u INSTA_PENDING_DIR INSTA_UPDATE=no cargo nextest run --workspace --all-targets --all-features
     cargo test --doc --workspace --all-features
 
+# `dev` runs these two of `test`'s three runs and leaves the all-features
+# suite to `crap`, which runs it once, instrumented, and scores its LCOV.
+# Keep them in step with `test`.
+_test-default:
+    env -u GOLDEN_RECORD -u INSTA_FORCE_UPDATE -u INSTA_FORCE_UPDATE_SNAPSHOTS -u INSTA_PENDING_DIR INSTA_UPDATE=no cargo nextest run --workspace --all-targets
+
+_test-doc:
+    cargo test --doc --workspace --all-features
+
 # Apply formatting
 fmt:
     cargo fmt --all
@@ -49,9 +58,13 @@ crap_scope := "--workspace --exclude 'tests/fixtures/**'"
 cov:
     cargo llvm-cov nextest --workspace --all-targets --all-features --summary-only --fail-under-lines 90
 
+# The suite runs under nextest with `test`'s target selection and verify-only
+# environment, so this one run is also `dev`'s all-features test run. The
+# other crap recipes keep the `cargo test` runner of CI's Self-score job, so
+# their deltas measure the way CI's baseline was measured.
 # Dogfood: coverage + CRAP gate, fails if any function scores above threshold 15
 crap:
-    cargo llvm-cov --lcov --output-path lcov.info --workspace --all-features
+    env -u GOLDEN_RECORD -u INSTA_FORCE_UPDATE -u INSTA_FORCE_UPDATE_SNAPSHOTS -u INSTA_PENDING_DIR INSTA_UPDATE=no cargo llvm-cov nextest --lcov --output-path lcov.info --workspace --all-targets --all-features
     {{crap_bin}} --lcov lcov.info {{crap_scope}} --threshold 15 --fail-above
 
 # Record a CRAP baseline (run before starting a feature)
@@ -103,10 +116,12 @@ crap-delta-main:
     cargo llvm-cov --lcov --output-path lcov.info --workspace --all-features
     {{crap_bin}} --lcov lcov.info {{crap_scope}} --baseline "$dir/crap-current.json" --fail-regression
 
-# Full local gate: format, lint, tests, CRAP. Note `cov` is NOT part of it —
-# the `crap` recipe runs llvm-cov to produce lcov.info but never applies the
-# 90% line bar; run `just cov` for that.
-dev: fmt lint test action-test release-test gates-test parser-guard crap
+# Full local gate: format, lint, tests, CRAP. It runs `test`'s default and
+# doc runs, and `crap` runs the all-features suite once, under coverage,
+# instead of a plain nextest run followed by an instrumented one. Note `cov`
+# is NOT part of it: the `crap` recipe runs llvm-cov to produce lcov.info
+# but never applies the 90% line bar; run `just cov` for that.
+dev: fmt lint _test-default _test-doc crap action-test release-test gates-test parser-guard
 
 # The GitHub Action's shell pieces: their tests, and shellcheck when it is
 # installed.
