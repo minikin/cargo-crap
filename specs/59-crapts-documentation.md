@@ -289,7 +289,7 @@ And   a page that adds a row for code 3 fails the check naming 3
 Given the first toml block in docs/crapts/reference/config.md written as .crapts.toml in an empty Git repository
 When  I run crapts --print-config there
 Then  it exits 0, and every setting the example names has origin "config"
-And   the keys the example sets are exactly Spec 53's fourteen config keys: threshold, fail-above, missing, exclude, default-excludes, allow, min, top, sort, epsilon, fail-regression, show-unchanged, fail-changed and uncovered-hints
+And   the keys the example sets are every key in the config table
 And   with epsilon removed from the example the check fails naming epsilon
 ```
 
