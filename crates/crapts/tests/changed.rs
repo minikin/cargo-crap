@@ -1912,6 +1912,213 @@ mod cli {
         }
     }
 
+    #[cfg(unix)]
+    const CR_TO_LF: &str = "tr '\\015' '\\012'";
+
+    /// The standard repository with `attributes` at B and `filter.<driver>.clean`
+    /// set to `clean`.
+    #[cfg(unix)]
+    fn filtered(
+        attributes: &str,
+        driver: &str,
+        clean: &str,
+    ) -> Repo {
+        let repo = Repo::with(&[
+            (".gitattributes", attributes),
+            ("src/app.ts", &app(6, 2, 1)),
+        ]);
+        repo.git(&["config", &format!("filter.{driver}.clean"), clean]);
+        repo
+    }
+
+    // Filter commands run through the shell, which Windows runners lack.
+    #[cfg(unix)]
+    #[test]
+    fn a_clean_filter_that_splits_a_line_keeps_the_hunk_over_the_new_function() {
+        const FRESH: &str = "export function fresh(x: number) { if (x === 1) return 1; \
+            if (x === 2) return 2; if (x === 3) return 3; if (x === 4) return 4; \
+            if (x === 5) return 5; return 0 }\n";
+        let states: [(_, fn(&Repo)); 3] = [
+            ("unstaged", |_| {}),
+            ("committed on feat", |r| r.commit("H")),
+            ("left untracked", |r| {
+                r.git(&["rm", "-q", "--cached", "src/app.ts"]);
+            }),
+        ];
+        for (state, reach) in states {
+            let repo = filtered("*.ts -text filter=cr\n", "cr", CR_TO_LF);
+            // The filter turns this CR back into the LF the base has, so Git
+            // counts one more line before `fresh` than the file holds.
+            let head = format!("{}{FRESH}", app(6, 2, 1).replacen('\n', "\r", 1));
+            repo.write("src/app.ts", head);
+            reach(&repo);
+            let report = repo.report(&["--fail-changed"], 1);
+            let changed = &report["changed"];
+            assert_eq!(names(&changed["entries"]), ["src/app.ts::fresh"], "{state}");
+            let fresh = &changed["entries"][0];
+            assert_eq!(
+                (
+                    &fresh["change"],
+                    &fresh["line"],
+                    &fresh["verdict"],
+                    &fresh["reason"]
+                ),
+                (
+                    &json!("new"),
+                    &json!(19),
+                    &json!("fail"),
+                    &json!("new function, CRAP 42.0 above 30")
+                ),
+                "{state}"
+            );
+        }
+    }
+
+    fn renamed_class_under(
+        repo: &Repo,
+        working: &str,
+    ) {
+        repo.write("src/k.ts", working);
+        let report = repo.report(&["--fail-changed"], 0);
+        let changed = &report["changed"];
+        assert_eq!(changed["entries"], json!([]), "{working:?}");
+        assert_eq!(changed["counts"]["touched"], 0, "{working:?}");
+        assert_eq!(
+            names(&changed["removed"]),
+            ["src/k.ts::A::m", "src/k.ts::A::n"],
+            "{working:?}"
+        );
+    }
+
+    #[test]
+    fn a_class_rename_under_a_line_ending_or_content_conversion_leaves_unchanged_methods_out_of_the_gate()
+     {
+        let lf = "class A {\n  m() { return 1 }\n  n() { return 1 }\n}\n";
+        let crlf = lf.replace('\n', "\r\n");
+        // The index holds CR, so autocrlf keeps the endings it would
+        // otherwise convert.
+        let repo = Repo::with(&[("src/k.ts", &crlf)]);
+        repo.git(&["config", "core.autocrlf", "true"]);
+        renamed_class_under(&repo, &crlf.replacen("class A", "class B", 1));
+
+        // Filter commands run through the shell, which Windows runners lack.
+        #[cfg(unix)]
+        {
+            let repo = Repo::with(&[
+                (".gitattributes", "*.ts -text filter=tab\n"),
+                ("src/k.ts", lf),
+            ]);
+            repo.git(&["config", "filter.tab.clean", "tr '\\011' ' '"]);
+            renamed_class_under(
+                &repo,
+                "class B {\n\t\tm() { return 1 }\n\t\tn() { return 1 }\n}\n",
+            );
+
+            // The filter splits the declaration at the vertical tab and
+            // `text` drops every CR, so only the CR differs on the
+            // other lines.
+            let repo = Repo::with(&[
+                (".gitattributes", "*.ts text filter=vt\n"),
+                ("src/k.ts", lf),
+            ]);
+            repo.git(&["config", "filter.vt.clean", "tr '\\013' '\\012'"]);
+            renamed_class_under(&repo, &crlf.replacen("class A ", "class B\u{b}", 1));
+        }
+    }
+
+    #[test]
+    fn line_endings_that_differ_only_in_cr_keep_the_hunk_over_the_new_function() {
+        const FRESH: &str = "export function fresh(x: number) { if (x === 1) return 1; \
+            if (x === 2) return 2; if (x === 3) return 3; if (x === 4) return 4; \
+            if (x === 5) return 5; return 0 }";
+        const KEEP: &str = "export function keep(x: number) { return x }";
+        let repo = Repo::with(&[
+            (".gitattributes", "*.ts text\n"),
+            ("src/app.ts", &format!("// c\n// c\n// c\n{KEEP}\n")),
+        ]);
+        repo.write(
+            "src/app.ts",
+            format!("// c\r\n{FRESH}\r\n// c\n// c\r\n{KEEP}\n"),
+        );
+        let report = repo.report(&["--fail-changed"], 1);
+        let changed = &report["changed"];
+        assert_eq!(names(&changed["entries"]), ["src/app.ts::fresh"]);
+        let fresh = &changed["entries"][0];
+        assert_eq!(
+            (
+                &fresh["change"],
+                &fresh["line"],
+                &fresh["verdict"],
+                &fresh["reason"]
+            ),
+            (
+                &json!("new"),
+                &json!(2),
+                &json!("fail"),
+                &json!("new function, CRAP 42.0 above 30")
+            )
+        );
+    }
+
+    /// `std::env::temp_dir` takes `TMPDIR` as given, and Git runs from the
+    /// worktree root, not from the command's directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_tmpdir_works_from_a_subdirectory() {
+        const FRESH: &str = "export function fresh(x: number) { if (x === 1) return 1; \
+            if (x === 2) return 2; if (x === 3) return 3; if (x === 4) return 4; \
+            if (x === 5) return 5; return 0 }\n";
+        let repo = filtered("*.ts -text filter=cr\n", "cr", CR_TO_LF);
+        repo.write(
+            "src/app.ts",
+            format!("{}{FRESH}", app(6, 2, 1).replacen('\n', "\r", 1)),
+        );
+        repo.uncovered();
+        fs::create_dir(repo.root().join("../tmp")).unwrap();
+        let out = repo
+            .crapts(&repo.root().join("src"))
+            .env("TMPDIR", "../../tmp")
+            .args([
+                "--coverage",
+                "../cov.info",
+                "--base",
+                "main",
+                "--format",
+                "json",
+                "--fail-changed",
+            ])
+            .output()
+            .unwrap();
+        common::check(&out, 1);
+        let changed = &report_of(&out.stdout)["changed"];
+        // Rows stay relative to the invocation directory.
+        assert_eq!(names(&changed["entries"]), ["app.ts::fresh"]);
+        assert_eq!(changed["entries"][0]["line"], json!(19));
+        let tmp: Vec<_> = fs::read_dir(repo.root().join("../tmp")).unwrap().collect();
+        assert!(tmp.is_empty(), "{tmp:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_that_the_clean_filter_removes_selects_nothing() {
+        let repo = filtered("*.ts -text filter=dbg\n", "dbg", "sed '/DEBUG/d'");
+        let head = app(6, 2, 1).replacen("{\n", "{\n  if (x === 99) return 99 // DEBUG\n", 1);
+        repo.write("src/app.ts", head);
+        let report = repo.report(&["--fail-changed"], 0);
+        let changed = &report["changed"];
+        assert_eq!(changed["entries"], json!([]));
+        assert_eq!(changed["removed"], json!([]));
+        assert_eq!(changed["skipped"], json!([]));
+        assert_eq!(changed["counts"]["touched"], 0);
+        let hot = report["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["function"] == "hot")
+            .expect("a hot row");
+        assert_eq!(hot["cyclomatic"], 7);
+    }
+
     #[test]
     fn an_edited_file_holding_no_function_reports_no_row_and_no_skip() {
         let repo = Repo::with(&[
@@ -2929,6 +3136,19 @@ mod cli {
         let unborn = Repo::init();
         unborn.write("src/app.ts", app(6, 2, 1));
         git_failure(&unborn, "main", None, &["HEAD has no commit"]);
+        // Filter commands run through the shell, which Windows runners lack.
+        #[cfg(unix)]
+        {
+            let required = filtered("*.ts -text filter=req\n", "req", "exit 1");
+            required.git(&["config", "filter.req.required", "true"]);
+            required.write("src/app.ts", app(7, 2, 1));
+            git_failure(
+                &required,
+                "main",
+                None,
+                &["src/app.ts", "clean filter 'req' failed"],
+            );
+        }
     }
 
     const RECOVERABLE: &str = "const x; let [a]; function kept() { if (x) go() }";

@@ -13,6 +13,20 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   8,000 relative paths now takes about 7 ms instead of 300 ms or more (best of
   7 runs). Bindings, tie groups and their order are unchanged.
 
+### Fixed
+
+- `git::Repo::hunks` numbers the head side of a change with a regular new side
+  on the lines on disk. A tracked change keeps Git's own diff of the base with
+  the working tree and aligns the working tree with the head that diff
+  compared, rebuilt from the base blob and the patch. A reconciled pair
+  compares the stored base blob with its working-tree bytes converted at the
+  new path. Any hashing goes to a temporary object directory, so the
+  repository's object store is unchanged, no smudge command runs and a failing
+  required filter is an error. A reconciled file that vanished before its hunks
+  are read is now `GitError::Io` naming the file, not `GitError::Failed`. The
+  signature is unchanged
+  ([#186](https://github.com/minikin/cargo-crap/issues/186)).
+
 ## [0.3.0] - 2026-12-02
 
 ### Changed

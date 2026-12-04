@@ -21,6 +21,18 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   `fail_changed_over`. Struct literals must set the field or use
   `..Default::default()`, and exhaustive patterns must use `..`.
 
+### Fixed
+
+- `--base` now numbers the edited lines of a file under a clean filter or a
+  line-ending conversion on the bytes on disk. A filter that turns one line
+  into two no longer moves the hunk past a function appended at the end of the
+  file, which used to leave a new function above the threshold out of
+  `--fail-changed`
+  ([#186](https://github.com/minikin/cargo-crap/issues/186)). An edit that the
+  clean filter removes is no change, as `git diff` shows it. A file whose
+  converted lines differ from the lines on disk, or one taken out of the index
+  with `git rm --cached`, now needs a writable temporary directory.
+
 ## [0.1.1] - 2026-12-02
 
 ### Fixed
