@@ -48,6 +48,7 @@ pub struct Config {
     #[serde(alias = "show_unchanged")]
     pub show_unchanged: Option<bool>,
     pub fail_changed: Option<bool>,
+    pub fail_changed_over: Option<bool>,
     #[serde(alias = "uncovered_hints")]
     pub uncovered_hints: Option<bool>,
     #[serde(default)]
@@ -180,6 +181,7 @@ epsilon = 1e-3
 fail-regression = true
 show-unchanged = true
 fail-changed = false
+fail-changed-over = true
 uncovered-hints = false
 "#;
         let config = read(source).unwrap();
@@ -201,6 +203,7 @@ uncovered-hints = false
         assert_eq!(config.fail_regression, Some(true));
         assert_eq!(config.show_unchanged, Some(true));
         assert_eq!(config.fail_changed, Some(false));
+        assert_eq!(config.fail_changed_over, Some(true));
         assert_eq!(config.uncovered_hints, Some(false));
     }
 
@@ -211,6 +214,7 @@ uncovered-hints = false
             "fail_above",
             "fail_regression",
             "fail_changed",
+            "fail_changed_over",
             "coverage",
             "format",
             "output",
@@ -233,6 +237,7 @@ uncovered-hints = false
         for (source, detail) in [
             ("allow = [3]", "allow"),
             ("fail-above = 1", "fail-above"),
+            ("fail-changed-over = 'yes'", "fail-changed-over"),
             ("threshold = '15'", "threshold"),
             ("top = 1.0", "top"),
             ("top = -1", "top"),

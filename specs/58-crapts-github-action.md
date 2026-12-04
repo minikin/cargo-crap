@@ -39,7 +39,7 @@ The reviewer gets the report before a failing gate ends the step. A mixed Rust a
 |---|---|
 | `crappy` | Decimal `summary.crappy`, the number of eligible head functions strictly above the threshold. |
 | `regressed` | Decimal `summary.regressed`, empty if no baseline was compared. |
-| `changed` | Decimal `summary.changed_failures`, empty if no Git base was compared. |
+| `changed` | Decimal `summary.changed_failures`, empty if no Git base was compared. With `fail-changed-over = true` in `.crapts.toml` it counts `over` rows too, and the default `--fail-changed` fails on them. |
 | `signal-regressions` | Decimal `summary.signal_regressions`, empty when signals are off or no baseline was compared. |
 | `report` | Path to the rendered Markdown file, readable by later steps in the job. |
 

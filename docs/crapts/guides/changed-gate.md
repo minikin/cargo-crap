@@ -24,7 +24,9 @@ Each touched function that is scored and not exempted by an `--allow` pattern ge
 | `ambiguous` | its CRAP is above the threshold | never |
 | `modified` | its CRAP is above the threshold and its CC rose | its CRAP is above the threshold and its CC did not rise |
 
-Every other judged function passes. Without base coverage the base CRAP of a function is unknown, so a `modified` function fails on rising complexity rather than on a rising score. `--fail-changed` exits 1 when any verdict is `fail`. An `over` verdict is reported and does not fail the run.
+Every other judged function passes. Without base coverage the base CRAP of a function is unknown, so a `modified` function fails on rising complexity rather than on a rising score. `--fail-changed` exits 1 when any verdict is `fail`. An `over` verdict is reported and does not fail the run unless `.crapts.toml` sets `fail-changed-over = true`.
+
+With `fail-changed-over = true` the verdicts and counts stay the same, and `summary.changed_failures` adds the `over` rows to `counts.fail`. Under the default `--missing pessimistic`, an edited function in a file absent from the coverage report scores as uncovered, so with this key it fails when that score is above the threshold. A Git filter that rewrites tokens in the working tree, such as `ident` expanding `$Id$` inside a string, can make a function compare as `modified` although nobody edited it. When the file is part of the Git diff and the gate is on, such a function above the threshold fails the run under this key.
 
 `--base` needs the history down to the merge base. In a CI checkout, fetch it with `fetch-depth: 0`.
 

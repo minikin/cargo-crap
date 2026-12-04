@@ -20,6 +20,7 @@ epsilon = 0.01
 fail-regression = true
 show-unchanged = false
 fail-changed = true
+fail-changed-over = true
 uncovered-hints = true
 
 [signals]
@@ -64,6 +65,7 @@ An unknown key, a key written twice through its alias, or a value of the wrong t
 | `fail-regression` | none | `--fail-regression` | boolean | false |
 | `show-unchanged` | `show_unchanged` | `--show-unchanged` | boolean | false |
 | `fail-changed` | none | `--fail-changed` | boolean | false |
+| `fail-changed-over` | none | config only | boolean | false |
 | `uncovered-hints` | `uncovered_hints` | config only | boolean | false |
 | `signals.enabled` | none | config only | boolean | false |
 | `signals.gate` | none | config only | list of signal names | nesting, bumps, bool_ops, stubs |
@@ -96,6 +98,8 @@ An unknown key, a key written twice through its alias, or a value of the wrong t
 ```
 
 Patterns in `exclude`, `default-excludes` and `allow` are relative to the directory that holds `.crapts.toml`. Patterns given as flags are relative to the working directory. An `allow` pattern matches a source path or a function name.
+
+`fail-changed-over = true` makes [the changed-function gate](../guides/changed-gate.md) count an `over` verdict as a failure, so the gate then fails on every edited function above the threshold. It turns no gate on by itself: `fail-changed` or `--fail-changed` still decides whether failures exit 1, and both need `--base`.
 
 `uncovered-hints = true` adds an Uncovered column to the text, markdown and pr-comment tables. Each displayed row lists up to three of its uncovered line ranges and counts the rest. The text table leaves the column out when the terminal is too narrow for it.
 

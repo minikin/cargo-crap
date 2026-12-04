@@ -5,7 +5,7 @@
 | Code | Meaning |
 |---|---|
 | `0` | The report was written and no requested gate failed. |
-| `1` | The report was written and a requested gate failed: `--fail-above`, `--fail-regression` or `--fail-changed`. |
+| `1` | The report was written and a requested gate failed: `--fail-above`, `--fail-regression` or `--fail-changed`. With `fail-changed-over = true` in `.crapts.toml`, `--fail-changed` also fails on an `over` verdict. |
 | `2` | The run failed, from a usage error, an unreadable input, a Git failure under `--base`, a `pr-comment` body too long for GitHub, or a failed write, and the report may be missing or incomplete. The reason goes to stderr. |
 
 Scores above the threshold alone do not fail a run. With no gate requested, by flag or in `.crapts.toml`, the run exits 0:

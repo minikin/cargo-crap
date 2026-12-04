@@ -31,6 +31,18 @@ pub enum Verdict {
     Pass,
 }
 
+impl Verdict {
+    /// Whether the changed gate counts this verdict as a failure, where
+    /// `over_fails` is the effective `fail-changed-over`.
+    #[must_use]
+    pub fn fails(
+        self,
+        over_fails: bool,
+    ) -> bool {
+        matches!((self, over_fails), (Self::Fail, _) | (Self::Over, true))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChangeClass {
     New,
@@ -125,6 +137,18 @@ pub struct Counts {
     pub allowed: usize,
     pub missing_skipped: usize,
     pub coverage_null: usize,
+}
+
+impl Counts {
+    /// The rows the changed gate counts as failures, where `over_fails` is the
+    /// effective `fail-changed-over`.
+    #[must_use]
+    pub fn failures(
+        &self,
+        over_fails: bool,
+    ) -> usize {
+        self.fail + self.over * usize::from(over_fails)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -582,6 +606,28 @@ mod tests {
             ),
         ]
     };
+
+    #[test]
+    fn fail_always_fails_and_over_fails_only_under_fail_changed_over() {
+        for (verdict, lenient, strict) in [
+            (Verdict::Fail, true, true),
+            (Verdict::Over, false, true),
+            (Verdict::Pass, false, false),
+        ] {
+            assert_eq!(
+                (verdict.fails(false), verdict.fails(true)),
+                (lenient, strict),
+                "{verdict:?}"
+            );
+        }
+        let counts = Counts {
+            touched: 9,
+            fail: 1,
+            over: 2,
+            ..Counts::default()
+        };
+        assert_eq!((counts.failures(false), counts.failures(true)), (1, 3));
+    }
 
     #[test]
     fn the_verdict_compares_head_crap_with_the_threshold_and_head_cc_with_base_cc() {

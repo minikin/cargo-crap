@@ -32,9 +32,10 @@ The table gives the accepted TOML keys, corresponding options and built-in value
 | `fail-regression` | `--fail-regression` | boolean, false |
 | `show-unchanged` | `--show-unchanged` | boolean, false |
 | `fail-changed` | `--fail-changed` | boolean, false |
+| `fail-changed-over` | config only | boolean, false |
 | `uncovered-hints` | config only | boolean, false |
 
-The three aliases are `default_excludes`, `show_unchanged` and `uncovered_hints`. Each refers to the same key as its hyphenated spelling. The three `fail-*` keys have only their hyphenated spelling.
+The three aliases are `default_excludes`, `show_unchanged` and `uncovered_hints`. Each refers to the same key as its hyphenated spelling. The four `fail-*` keys have only their hyphenated spelling.
 
 The default excludes, in order, are `**/node_modules/**`, `**/dist/**`, `**/build/**`, `**/coverage/**`, `**/*.test.*`, `**/*.spec.*`, `**/*.stories.*`, `**/*.min.js`, `**/__tests__/**` and `**/__mocks__/**`. The Spec 50 discovery rules still govern eligible extensions, Git ignores, traversal outside Git and symbolic links.
 
@@ -708,7 +709,7 @@ Given the option and config-key tables above
 When  I capture --help, --version and the default --print-config from the package's built binary
 Then  help lists every public option once in its option list, the text/human alias and the required scoring input
 And   the package version matches --version, and print-config exposes the documented settings and defaults
-And   all fourteen canonical config keys and all three aliases parse with representative valid values
+And   all fifteen canonical config keys and all three aliases parse with representative valid values
 ```
 
 ## Tasks
@@ -788,10 +789,10 @@ Spec 53 builds after Specs 51 and 52 land. Use Rust 1.99.0 (`RUSTUP_TOOLCHAIN=1.
   Needs: T1, T3. Implement `crates/crapts/src/config.rs` using
   `cargo_crap_core::config::find_upwards` stopped inclusively at the
   worktree root (or filesystem root outside Git). Parse strict TOML with
-  `deny_unknown_fields` for all 14 canonical keys (`threshold`,
+  `deny_unknown_fields` for all 15 canonical keys (`threshold`,
   `fail-above`, `missing`, `exclude`, `default-excludes`, `allow`, `min`,
   `top`, `sort`, `epsilon`, `fail-regression`, `show-unchanged`,
-  `fail-changed`, `uncovered-hints`) and the 3 aliases (`default_excludes`,
+  `fail-changed`, `fail-changed-over`, `uncovered-hints`) and the 3 aliases (`default_excludes`,
   `show_unchanged`, `uncovered_hints`), rejecting duplicate aliases,
   flag-only keys, underscore `fail_*` keys, wrong types, non-finite numbers,
   negative `epsilon`, and out-of-range `top` (`1..=9007199254740991`), while
@@ -809,7 +810,7 @@ Spec 53 builds after Specs 51 and 52 land. Use Rust 1.99.0 (`RUSTUP_TOOLCHAIN=1.
   scalars, repeatable `--exclude`/`--allow`, `--no-default-excludes`,
   `--all-rows` clearing `min`/`top` after validation while keeping origin),
   merge defaults -> config -> flags -> environment link fallbacks, and emit
-  two-space-indented `--print-config` JSON (`config_path` and 24 snake_case
+  two-space-indented `--print-config` JSON (`config_path` and 25 snake_case
   `settings` with `value` and `origin`) without opening scoring inputs or
   output files. Scenarios:
   _Help and version have priority over scoring and config_,
@@ -950,7 +951,7 @@ Resolve the absolute lexically normalized base directories before compiling the 
 - Use a dedicated clap command and strict TOML config in `crates/crapts`. Add the package binary and preserve the workspace's exact pin to `cargo-crap-core`. For a scoring invocation, select the nearest config and validate its keys, values, options and globs before opening scoring inputs or report output.
 - Query Git from the invocation directory for the worktree root (`git rev-parse --show-toplevel`) and cwd's repository prefix (`git rev-parse --is-inside-work-tree --show-prefix`). Use the root as the inclusive config-search stop and the prefix for report destinations. Normalize separators and collapse lexical dot components when joining the prefix and a display path, including `../shared.ts`. Do not prepend the prefix to JSON rows or visible cwd-relative labels. Only one layer applies it to link URLs, GitHub file properties and SARIF artifact URIs. Git errors after a successful worktree probe, including a failed prefix lookup or `ls-files`, identify the command and return 2.
 - With no Git executable the discovery fallback walks ordinary files and skips `.git` and `node_modules`. It cannot use Git's index or ignore rules. For config and destination paths, recognize the nearest ancestor with a `.git` directory or gitfile as the worktree root and derive the prefix from cwd relative to it. Outside a worktree use the filesystem root for the config walk and an empty prefix. Relative source, coverage and output arguments always start at cwd.
-- Merge defaults, then the selected config, then flags in argv order. Print-config emits one JSON object with `config_path` (absolute path or null) and `settings`. Use snake_case uniformly. The 24 settings are `paths`, `coverage`, `threshold`, `fail_above`, `baseline`, `fail_regression`, `epsilon`, `show_unchanged`, `base`, `fail_changed`, `missing`, `allow`, `exclude`, `default_excludes`, `min`, `top`, `sort`, `summary`, `format`, `output`, `repo_url`, `commit_ref`, `comment_marker` and `uncovered_hints`. Each has `value` and `origin` (`default`, `config` or `flag`). Use null for absent scalars and e.g. `{"pattern":"gen/**","origin":"config"}` for an element of a glob list. Preserve glob order and record the highest-precedence contributor as the list origin. Environment link fallbacks have default origin. `--no-default-excludes` produces an empty list with flag origin. `--all-rows` clears min and top after validation and preserves their source fields. Dormant gate settings retain the supplied value and origin.
+- Merge defaults, then the selected config, then flags in argv order. Print-config emits one JSON object with `config_path` (absolute path or null) and `settings`. Use snake_case uniformly. The 25 settings are `paths`, `coverage`, `threshold`, `fail_above`, `baseline`, `fail_regression`, `epsilon`, `show_unchanged`, `base`, `fail_changed`, `fail_changed_over`, `missing`, `allow`, `exclude`, `default_excludes`, `min`, `top`, `sort`, `summary`, `format`, `output`, `repo_url`, `commit_ref`, `comment_marker` and `uncovered_hints`. Each has `value` and `origin` (`default`, `config` or `flag`). Use null for absent scalars and e.g. `{"pattern":"gen/**","origin":"config"}` for an element of a glob list. Preserve glob order and record the highest-precedence contributor as the list origin. Environment link fallbacks have default origin. `--no-default-excludes` produces an empty list with flag origin. `--all-rows` clears min and top after validation and preserves their source fields. Dormant gate settings retain the supplied value and origin.
 - For links, an absent URL uses `GITHUB_SERVER_URL` plus "/" plus `GITHUB_REPOSITORY` when both are present. An absent ref uses `GITHUB_SHA`. Only a complete pair enables links. In the crapts binary, resolve the sink and colour variables once and use the core's `report::set_color_enabled` and `report::output_width`. Human width uses the core's `unicode-width` and column fitting.
 - Select help, version, then print-config in that order. Print-config checks its settings and skips scoring prerequisites. Emit informational results through a checked stdout writer. In scoring mode open the chosen report writer, render and flush, then use `GateOutcome::exit_code()`. Map usage, input, render, write and flush errors to 2 in the runner.
 

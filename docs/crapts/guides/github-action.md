@@ -101,7 +101,7 @@ Set `coverage` or `coverage-command`, unless `args` holds `--duplicates` (see [D
 
 ## Gates set in `.crapts.toml`
 
-`fail-above`, `fail-regression` and `fail-changed` in `.crapts.toml` apply whenever the comparison each needs exists: a baseline for the regression gate and a base for the changed gate. A `false` gate input only leaves its flag out and never switches a config gate off. With `[signals] enabled = true`, a gated structural signal that rose against the baseline fails the regression gate as a score regression does.
+`fail-above`, `fail-regression` and `fail-changed` in `.crapts.toml` apply whenever the comparison each needs exists: a baseline for the regression gate and a base for the changed gate. A `false` gate input only leaves its flag out and never switches a config gate off. `fail-changed-over = true` makes the changed gate fail on an `over` verdict as well, and the `changed` output then counts those functions. With `[signals] enabled = true`, a gated structural signal that rose against the baseline fails the regression gate as a score regression does.
 
 ## Outputs
 

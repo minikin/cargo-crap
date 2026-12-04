@@ -37,7 +37,7 @@ The thresholds, filters, row limits and gate switches can also come from [`.crap
 | `--fail-above` | off | Exit 1 when any eligible function scores above the threshold. |
 | `--fail-regression` | off | Exit 1 when a function regressed against `--baseline`. |
 | `--show-unchanged` | off | List unchanged functions in a baseline comparison. |
-| `--fail-changed` | off | Exit 1 when a function changed since `--base` fails the changed gate. |
+| `--fail-changed` | off | Exit 1 when a function changed since `--base` fails the changed gate. `fail-changed-over = true` in `.crapts.toml` also fails an `over` verdict. |
 | `--no-default-excludes` | off | Clear the default exclude patterns. |
 | `--summary` | off | Print one summary line instead of the table in text, markdown and pr-comment. |
 | `--all-rows` | off | Clear `--top` and `--min`, from the flags and from `.crapts.toml`. |

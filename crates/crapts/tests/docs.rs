@@ -159,6 +159,7 @@ fn assert_default_settings(config: &Value) {
         ("show_unchanged", json!(false)),
         ("base", Value::Null),
         ("fail_changed", json!(false)),
+        ("fail_changed_over", json!(false)),
         ("missing", json!("pessimistic")),
         ("allow", json!([])),
         ("exclude", json!([])),
@@ -224,10 +225,10 @@ fn assert_default_settings(config: &Value) {
 }
 
 #[test]
-fn fourteen_config_keys_and_the_documented_aliases_reach_print_config() {
+fn fifteen_config_keys_and_the_documented_aliases_reach_print_config() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join(".crapts.toml");
-    let input = "threshold=21\nfail-above=true\nmissing='skip'\nexclude=['cache/**']\ndefault-excludes=[]\nallow=['get?']\nmin=-1\ntop=1\nsort='file'\nepsilon=0\nfail-regression=true\nshow-unchanged=true\nfail-changed=true\nuncovered-hints=true\n";
+    let input = "threshold=21\nfail-above=true\nmissing='skip'\nexclude=['cache/**']\ndefault-excludes=[]\nallow=['get?']\nmin=-1\ntop=1\nsort='file'\nepsilon=0\nfail-regression=true\nshow-unchanged=true\nfail-changed=true\nfail-changed-over=true\nuncovered-hints=true\n";
     let aliases = input
         .replace("default-excludes", "default_excludes")
         .replace("show-unchanged", "show_unchanged")
@@ -266,6 +267,7 @@ fn fourteen_config_keys_and_the_documented_aliases_reach_print_config() {
             "fail_regression",
             "show_unchanged",
             "fail_changed",
+            "fail_changed_over",
             "uncovered_hints"
         ])
     );

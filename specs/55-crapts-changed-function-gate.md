@@ -22,6 +22,8 @@ Decisions settled before this draft (architecture decisions 1, 3, 4 and 8):
 - A parse or decoding error on either side of a changed file exits 2.
 - `--base` together with `--baseline` writes both comparisons into one report, and each requested gate trips on its own.
 
+An `over` verdict passes the gate by default. `fail-changed-over = true` in `.crapts.toml` also counts it as a failure, so the gate then requires every touched, judged function to score at or below the threshold. The key has no flag, changes no verdict and, like `fail-changed`, is dormant without `--base`.
+
 **Effect on library and CLI users.** `crapts::Row` gains `pub fingerprint: crapts::fingerprint::Fingerprint`. Callers that build a row must set it, and exhaustive struct patterns must bind it or use `..`. `crapts` JSON rows now carry `fingerprint`. Spec 51 reserved that optional field in both crapts v1 schemas, so the schema IDs stay the same and a pre-fingerprint baseline is still admitted. The core gains a public `git` module. cargo-crap's CLI, library behavior and recorded bytes stay the same. In `crapts`, `--base <rev>` is active and the temporary `--base is not implemented yet` refusal from Spec 53 is removed.
 
 ---
@@ -873,6 +875,7 @@ Examples:
 | no gate key          | --base main --fail-changed  | 1    | changed.counts.fail is 1 |
 | fail-changed = true  | --base main                 | 1    | changed.counts.fail is 1 |
 | fail-changed = true  | (none)                      | 0    | changed is absent and summary.changed_failures is null |
+| fail-changed = true and fail-changed-over = true | (none) | 0 | changed is absent and summary.changed_failures is null |
 | fail-changed = true  | --threshold 50 --base main  | 0    | fresh has verdict pass |
 | no gate key          | --base main --fail-above    | 1    | summary.crappy is 2 and changed.counts.fail is 1 |
 ```
@@ -983,6 +986,60 @@ Examples:
 ```
 
 In the last row `out.json` is a directory, so the scenario checks it is still a directory instead of absent.
+
+### Scenario Outline: fail-changed-over counts an over verdict as a changed failure
+
+```gherkin
+Given src/l.ts at B with fn legacy(12), a working tree that edits two of its lines without adding a branch,
+      and <config> in .crapts.toml
+When  I run the command with <flags>
+Then  legacy is modified with verdict over and reason "complexity did not rise (12 to 12), CRAP 156.0 above 30"
+And   counts.over is 1, counts.fail is 0, summary.changed_failures is <failures> and the process exits <code>
+
+Examples:
+| config                                              | flags          | failures | code |
+| no gate key                                         | --fail-changed | 0        | 0    |
+| fail-changed-over = false                           | --fail-changed | 0        | 0    |
+| fail-changed-over = true                            | --fail-changed | 1        | 1    |
+| fail-changed-over = true                            | (none)         | 1        | 0    |
+| fail-changed = true and fail-changed-over = true    | (none)         | 1        | 1    |
+```
+
+### Scenario: An edit that lowers a score that stays above the threshold fails under fail-changed-over
+
+```gherkin
+Given src/q.ts at B with fn legacy(6), CRAP 42, and .crapts.toml holding fail-changed-over = true
+And   a working tree that removes one branch from legacy, leaving CC 5 and CRAP 30
+When  I run the command with --threshold 15 --fail-changed
+Then  legacy is modified with cyclomatic_delta -1, verdict over
+      and reason "complexity did not rise (6 to 5), CRAP 30.0 above 15"
+And   summary.changed_failures is 1 and the process exits 1
+```
+
+### Scenario: Under fail-changed-over the changed gate is the threshold over every judged touched row
+
+```gherkin
+Given any generated pair of base and head trees, any threshold, and fail-changed-over = true
+When  I run the command with --fail-changed
+Then  the process exits 1 exactly when some touched row that is neither allowed nor skipped has head CRAP above the threshold
+And   summary.changed_failures equals counts.fail plus counts.over
+And   every entry's verdict and every count equal those of the same run without fail-changed-over
+```
+
+### Scenario Outline: fail-changed-over is a config-only boolean
+
+```gherkin
+Given the repository and <setup>
+When  I run crapts --coverage cov.info --base main <args>
+Then  <outcome>
+
+Examples:
+| setup                                      | args                | outcome |
+| fail-changed-over = "yes" in .crapts.toml  | --format json       | exit 2, stderr names the wrongly typed key fail-changed-over |
+| fail_changed_over = true in .crapts.toml   | --format json       | exit 2, stderr names the unknown underscore spelling fail_changed_over |
+| no config                                  | --fail-changed-over | exit 2, stderr names the unexpected argument --fail-changed-over |
+| fail-changed-over = true in .crapts.toml   | --print-config      | exit 0, settings.fail_changed_over is {"value":true,"origin":"config"} |
+```
 
 ### Rendering
 
@@ -1133,18 +1190,48 @@ When  I run it with --min 10 instead
 Then  changed.entries are hot and fresh, and counts are unchanged
 ```
 
+### Scenario: Text formats say that over counts as a failure
+
+```gherkin
+Given .crapts.toml holding fail-changed-over = true, src/l.ts at B with fn legacy(12),
+      and a working tree that edits two of legacy's lines without adding a branch and appends fn fresh(2)
+When  I run the command with --format pr-comment
+Then  the counts line "0 fail, 1 over, 1 pass among 2 touched functions against main." is followed by
+      the line "Over counts as a failure: fail-changed-over is set."
+And   text and markdown write the same line after their counts line
+When  I add --summary
+Then  the changed section is the single line "Changed functions: 2 touched, 1 failing (0 fail, 1 over)."
+```
+
+The extra line and the longer summary line appear only when the key is set and `counts.over` is above 0. Otherwise both keep their current text.
+
+### Scenario Outline: GitHub annotates over rows that count as failures
+
+```gherkin
+Given the working tree and config of "Text formats say that over counts as a failure"
+When  I run the command with --format github <flags>
+Then  the output starts with exactly one changed annotation,
+      "<level> file=src/l.ts,line=1,title=Changed function::legacy: complexity did not rise (12 to 12), CRAP 156.0 above 30"
+And   no changed annotation names fresh
+
+Examples:
+| flags          | level     |
+| (none)         | ::warning |
+| --fail-changed | ::error   |
+```
+
 ### Scenario: The changed verdict and counts are invariant under presentation
 
 ```gherkin
 Given any generated pair of base and head trees, any --top, --min, --sort and --summary choice,
-      and a --fail-changed setting
+      a --fail-changed setting and a fail-changed-over setting, which the oracle shares
 When  the changed gate runs once with --format json and no presentation flag, the oracle,
       and again with those choices in json, text, markdown, pr-comment, github and shields
 Then  every JSON run has the oracle's changed.counts and summary.changed_failures,
       and its entries are a subset of the oracle's entries
 And   every run exits with the oracle's exit code
 And   each text, markdown and pr-comment counts or summary line states the oracle's touched and fail counts
-And   every changed annotation in a github run names an oracle entry whose verdict is fail
+And   every changed annotation in a github run names an oracle entry whose verdict is fail, or over when fail-changed-over is set
 ```
 
 SARIF is outside this property: it refuses `--base` with exit 2, as "SARIF refuses --base before any Git or output work" specifies.
@@ -1207,6 +1294,15 @@ Each scenario's assertions are proved at the layer that implements them. T5 prov
   Scenarios: _A PR comment leads with the changed section directly after the marker_, _The text report shows failures first, then the removed and skipped summary_, _A run with no touched rows says so in every text format_, _The PR comment caps the changed table at 25 rows_, _The whole PR comment fits the 65,536-unit comment limit_, _A PR comment that cannot fit even without changed rows exits 2_, _GitHub annotates failing changed rows by gate setting_, _Summary mode keeps a one-line changed result_, _Text formats show the touched rows the gate did not judge_, _The Shields badge shows current scores while the changed gate still trips_.
   Tests: acceptance in `crates/crapts/tests/changed.rs`, unit tests for row order, pluralization and UTF-16 counting in `section.rs`.
 
+- [x] **T13 - The fail-changed-over setting and the section's failure count.** Needs: T9.
+  Add the config key to `cli/settings.rs` and `--print-config`, capture it in `ChangedSection`, and count `over` in `failures()` when set.
+  Scenarios: _fail-changed-over counts an over verdict as a changed failure_, _An edit that lowers a score that stays above the threshold fails under fail-changed-over_, _Under fail-changed-over the changed gate is the threshold over every judged touched row_, _fail-changed-over is a config-only boolean_, the new row of _The changed gate trips only when it is requested_.
+  Tests: acceptance in `crates/crapts/tests/{changed,config}.rs`, the property in `crates/crapts/tests/changed.rs`, the Spec 53 print-config test updated to 25 settings.
+
+- [x] **T14 - Text and GitHub output for over failures, then document it.** Needs: T13, T10.
+  Scenarios: _Text formats say that over counts as a failure_, _GitHub annotates over rows that count as failures_, the amended _The changed verdict and counts are invariant under presentation_.
+  Tests: acceptance in `crates/crapts/tests/changed.rs`, unit tests for the extra line and the summary line in `section/text.rs`. Update the docs pages listed under Records and the crapts CHANGELOG.
+
 ---
 
 ## Implementation Notes
@@ -1258,9 +1354,9 @@ After stage 4 an unpaired head row whose stem still has unpaired base rows in it
 | `modified` | `CC_h <= CC_b` and `CRAP_h > T` | `over` |
 | `modified` | `CRAP_h <= T` | `pass` |
 
-`worse` counts modified rows with `CC_h > CC_b`. `touched` equals `new + ambiguous + modified`, counted after allow and skip removal. `coverage_null` counts touched, judged rows whose coverage is null, before display selection. A row of a matched coverage record with no evidence for it has coverage 0, as Spec 52 specifies, and is not counted. Only `fail` adds to `failures()`.
+`worse` counts modified rows with `CC_h > CC_b`. `touched` equals `new + ambiguous + modified`, counted after allow and skip removal. `coverage_null` counts touched, judged rows whose coverage is null, before display selection. A row of a matched coverage record with no evidence for it has coverage 0, as Spec 52 specifies, and is not counted. Only `fail` adds to `failures()`, and `over` too when `fail-changed-over` is set.
 
-`section.rs` holds `ChangedSection`, which implements `report::Section` with `json_key() == "changed"`, `placement() == Placement::Lead` and `failures() == Some(counts.fail)`. It serializes the changed object with serde in schema order into a `RawValue`. It captures the repository prefix, the effective `fail-changed`, summary mode, the effective `--top` and `--min`, the PR-comment row limit, the revision and the link settings at construction, because `Section::write` receives only the format and writer. `write` renders the text forms specified above for Human, Markdown and PrComment, the summary line when `--summary` is set, and one workflow command per failing entry for GitHub. Sarif never reaches it and Shields consumes only the count.
+`section.rs` holds `ChangedSection`, which implements `report::Section` with `json_key() == "changed"`, `placement() == Placement::Lead` and `failures() == Some(counts.fail)`, or `Some(counts.fail + counts.over)` when `fail-changed-over` is set. It serializes the changed object with serde in schema order into a `RawValue`. It captures the repository prefix, the effective `fail-changed`, summary mode, the effective `--top` and `--min`, the PR-comment row limit, the revision and the link settings at construction, because `Section::write` receives only the format and writer. `write` renders the text forms specified above for Human, Markdown and PrComment, the summary line when `--summary` is set, and one workflow command per entry that counts as a failure for GitHub. Sarif never reaches it and Shields consumes only the count. The section captures the effective `fail-changed-over` at construction, beside `fail-changed`.
 
 ### PR-comment budget
 
@@ -1307,6 +1403,8 @@ Any failure before the write in step 10 exits 2 without creating or changing `--
 
 The core's `CraptsV1` row writer emits `fingerprint` when `CrapEntry.fingerprint` is `Some`, after `uncovered` or after `crap` when `uncovered` is omitted. `CargoCrapV1` keeps omitting it. Baseline admission keeps accepting rows with and without the field, and delta pairing never reads it.
 
+`fail-changed-over` makes no schema change. `summary.changed_failures` is the section's failure count, so it exceeds `changed.counts.fail` exactly when the key counted `over` rows. Baseline admission only checks that `changed` is an object.
+
 `crapts::fingerprint::Fingerprint` wraps the 32 digest bytes and prints as 64 lowercase hex digits. SHA-256 comes from the `sha2` crate already pinned at `=0.10.9` in the workspace and used by crapts, so `Cargo.lock` gains no package. Tokens come from the Oxc lexer that Spec 50's analyzer already runs. The appendix fixtures, not the token source, are the compatibility contract.
 
 ### Amendments to approved specs
@@ -1318,6 +1416,9 @@ Spec 55 changes assertions that earlier approved specs make for their own stage.
 - Spec 53, _An absolute report identifies the tool, inputs and scores_: the absolute envelope now carries row fingerprints. _Git-base comparison is reserved until Spec 55_ is replaced by _The --base reservation is gone_. Spec 53's known difference that a total PR-body size limit is follow-up work ends with the PR-comment budget above.
 - Spec 54, T3 kept the `--base is not implemented yet` refusal and its known differences say rows omit `fingerprint`. Both end here.
 - Architecture Step 12 lists `crates/crapts/src/changed/git.rs`. Decision 4 and this spec put the reader in `crates/cargo-crap-core/src/git.rs`.
+- Spec 53's config table gains `fail-changed-over`, config only, boolean, false. `--print-config` lists 25 settings, adding `fail_changed_over` after `fail_changed`, and `fail_changed_over` is rejected as an unknown underscore spelling like the other gate keys.
+- Spec 59: the configuration example sets every key in the config table, `fail-changed-over` included.
+- Spec 58: `scripts/action/crapts/score.mjs` reports `summary.changed_failures` as the Action's `changed` output, and the Action passes `--fail-changed` by default. With the key in `.crapts.toml`, that output counts `over` rows and the Action fails on them. The Action gains no input.
 
 ### Library migration and records
 

@@ -4,6 +4,23 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ## [Unreleased]
 
+### Added
+
+- `fail-changed-over = true` in `.crapts.toml` counts an `over` verdict as a
+  changed failure, so `--fail-changed` fails on every edited function above
+  the threshold. Verdicts, counts and the `changed` object stay the same, and
+  the text and GitHub formats mark the extra failures. With the key set,
+  `summary.changed_failures` and the Action's `changed` output can exceed
+  `changed.counts.fail`
+  ([#204](https://github.com/minikin/cargo-crap/issues/204)).
+
+### Changed
+
+- **Breaking (crapts library):** `crapts::config::Config` gains
+  `fail_changed_over` and `crapts::changed::section::Presentation` gains
+  `fail_changed_over`. Struct literals must set the field or use
+  `..Default::default()`, and exhaustive patterns must use `..`.
+
 ## [0.1.1] - 2026-12-02
 
 ### Fixed
