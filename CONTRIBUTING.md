@@ -54,7 +54,8 @@ just dev-mutants-diff   # the same, then mutation tests on the lines you changed
 (with and without the optional `triage` feature), runs the tests in both
 builds and the doc tests with every feature on, runs the Action, release
 and gate scripts' tests and the parser guard, and then scores cargo-crap
-with itself: any function above 15 fails it.
+with itself: any function above 15 fails it. The all-features tests run
+once, under coverage, and that run also produces the LCOV the score reads.
 
 `just dev-mutants-diff` runs `cargo mutants` on the lines you changed under
 `src/` and `crates/*/src/`. A surviving mutant means a test would still pass with that line

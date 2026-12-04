@@ -701,6 +701,78 @@ fn just_dev_and_ci_both_run_the_parser_guard() {
     }
 }
 
+const DEV_STEPS: [&str; 3] = ["_test-default", "_test-doc", "crap"];
+const DEV_DEFAULT_RUN: &[&str] = &["nextest", "run", "--workspace", "--all-targets"];
+const DEV_DOC_RUN: &[&str] = &["test", "--doc", "--workspace", "--all-features"];
+const DEV_COVERED_RUN: &[&str] = &[
+    "llvm-cov",
+    "nextest",
+    "--lcov",
+    "--output-path",
+    "lcov.info",
+    "--workspace",
+    "--all-targets",
+    "--all-features",
+];
+
+/// `dev` replaces `test` with its default and doc runs and leaves the
+/// all-features suite to `crap`'s coverage run. A second all-features run
+/// would undo the saving, and a missing one would leave that build untested.
+fn dev_problems(justfile: &str) -> Vec<String> {
+    let justfile = lines(justfile);
+    let Some(steps) = justfile.iter().find_map(|l| l.strip_prefix("dev:")) else {
+        return vec!["no dev recipe".to_owned()];
+    };
+    let steps: Vec<&str> = steps.split_whitespace().collect();
+    let mut problems: Vec<String> = DEV_STEPS
+        .iter()
+        .filter(|step| !steps.contains(step))
+        .map(|step| format!("dev does not run {step}"))
+        .collect();
+    let commands: Vec<Vec<&str>> = steps
+        .iter()
+        .flat_map(|step| recipe_commands(&block(&justfile, &format!("{step}:"))))
+        .collect();
+    let runs: Vec<(&[&str], bool)> = commands
+        .iter()
+        .flat_map(|c| segments(c))
+        .filter_map(|run| cargo_args(run).map(|args| (args, run.starts_with(&VERIFY_PREFIX))))
+        .collect();
+    let verified = |want: &[&str]| runs.iter().any(|(args, v)| *v && matches(args, want));
+    if !verified(DEV_DEFAULT_RUN) {
+        problems.push(format!(
+            "dev: no verify-only `cargo {}`",
+            DEV_DEFAULT_RUN.join(" ")
+        ));
+    }
+    if !runs.iter().any(|(args, _)| matches(args, DEV_DOC_RUN)) {
+        problems.push(format!("dev: missing `cargo {}`", DEV_DOC_RUN.join(" ")));
+    }
+    if !verified(DEV_COVERED_RUN) {
+        problems.push(format!(
+            "dev: no verify-only `cargo {}`",
+            DEV_COVERED_RUN.join(" ")
+        ));
+    }
+    let suites = runs
+        .iter()
+        .filter(|(args, _)| {
+            matches!(args.first(), Some(&("nextest" | "llvm-cov")))
+                && args.contains(&"--all-features")
+        })
+        .count();
+    if suites != 1 {
+        problems.push(format!("dev: {suites} all-features suite runs, want 1"));
+    }
+    problems
+}
+
+#[test]
+fn just_dev_runs_the_all_features_suite_once_under_coverage() {
+    let found = dev_problems(&read("Justfile"));
+    assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
 #[test]
 fn a_change_only_to_a_gate_script_runs_the_gate_script_tests() {
     let ci = read(CI);
@@ -848,6 +920,67 @@ mod tests {
             "--all-features",
         ],
     ];
+
+    /// The real Justfile with one exact edit, so a probe fails for that
+    /// edit alone.
+    fn edited_justfile(
+        from: &str,
+        to: &str,
+    ) -> String {
+        let justfile = read("Justfile");
+        assert!(justfile.contains(from), "the Justfile has no {from:?}");
+        justfile.replace(from, to)
+    }
+
+    #[test]
+    fn a_dev_default_run_without_workspace_fails_the_dev_check() {
+        let justfile = edited_justfile(
+            "INSTA_UPDATE=no cargo nextest run --workspace --all-targets\n",
+            "INSTA_UPDATE=no cargo nextest run --all-targets\n",
+        );
+        assert_eq!(
+            dev_problems(&justfile),
+            ["dev: no verify-only `cargo nextest run --workspace --all-targets`"]
+        );
+    }
+
+    #[test]
+    fn a_coverage_run_without_the_verify_prefix_fails_the_dev_check() {
+        let prefix = VERIFY_PREFIX.join(" ");
+        let justfile = edited_justfile(
+            &format!("{prefix} cargo llvm-cov nextest"),
+            "cargo llvm-cov nextest",
+        );
+        assert_eq!(
+            dev_problems(&justfile),
+            [
+                "dev: no verify-only `cargo llvm-cov nextest --lcov --output-path lcov.info --workspace --all-targets --all-features`"
+            ]
+        );
+    }
+
+    #[test]
+    fn running_the_test_recipe_again_in_dev_fails_the_dev_check() {
+        let justfile = edited_justfile("dev: fmt lint ", "dev: fmt lint test ");
+        assert_eq!(
+            dev_problems(&justfile),
+            ["dev: 2 all-features suite runs, want 1"]
+        );
+    }
+
+    #[test]
+    fn a_dev_without_its_test_steps_fails_the_dev_check() {
+        let justfile = edited_justfile(" _test-default _test-doc ", " ");
+        assert_eq!(
+            dev_problems(&justfile),
+            [
+                "dev does not run _test-default",
+                "dev does not run _test-doc",
+                "dev: no verify-only `cargo nextest run --workspace --all-targets`",
+                "dev: missing `cargo test --doc --workspace --all-features`",
+            ]
+        );
+    }
 
     fn problems(
         recipe: &[&str],
