@@ -4,7 +4,7 @@
 //! arbitrary span. Nested items are visited so that a `fn` declared inside
 //! another function's body is a candidate in its own right.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use syn::visit::{self, Visit};
 use syn::{Block, File, ImplItemFn, ItemFn, ItemMod, Signature, TraitItemFn};
@@ -21,46 +21,107 @@ pub fn functions_in_file(
     file: &File,
     path: &Path,
 ) -> Vec<FunctionPrint> {
+    collect(file, path, print)
+}
+
+/// Where one function's text starts and ends: its location plus the
+/// columns of its `fn` token on the first line and of the end of its
+/// closing brace on the last. Columns count characters, as `proc-macro2`
+/// does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionSpan {
+    pub location: Location,
+    pub start_column: usize,
+    pub end_column: usize,
+}
+
+/// The span of every function [`functions_in_file`] would fingerprint, in
+/// the same order, without fingerprinting any.
+#[must_use]
+pub fn function_spans(
+    file: &File,
+    path: &Path,
+) -> Vec<FunctionSpan> {
+    collect(file, path, span)
+}
+
+/// One `each` result per function in scope, in visiting order, so
+/// fingerprinting and span collection agree on which functions exist.
+fn collect<T>(
+    file: &File,
+    path: &Path,
+    each: fn(&Path, &Signature, &Block) -> T,
+) -> Vec<T> {
     let mut collector = Collector {
-        file: path.to_path_buf(),
+        path,
+        each,
         out: Vec::new(),
     };
     collector.visit_file(file);
     collector.out
 }
 
-struct Collector {
-    file: PathBuf,
-    out: Vec<FunctionPrint>,
+fn print(
+    path: &Path,
+    sig: &Signature,
+    block: &Block,
+) -> FunctionPrint {
+    let tree = normalize(sig, block);
+    FunctionPrint {
+        location: location(path, sig, block),
+        node_count: tree.node_count(),
+        prints: fingerprints(&tree),
+    }
 }
 
-impl Collector {
-    /// Fingerprint one function and file it under its location.
-    ///
-    /// A free `fn`, a method in an `impl` and a trait's default method are
-    /// different syntax for the same thing here, and all reach this through
-    /// their signature and block — so the span arithmetic that locates a
-    /// function is written once and the forms cannot drift apart.
+fn span(
+    path: &Path,
+    sig: &Signature,
+    block: &Block,
+) -> FunctionSpan {
+    FunctionSpan {
+        location: location(path, sig, block),
+        start_column: sig.fn_token.span.start().column,
+        end_column: block.brace_token.span.close().end().column,
+    }
+}
+
+/// A free `fn`, a method in an `impl` and a trait's default method are
+/// different syntax for the same thing here, and all reach this through
+/// their signature and block, so the span arithmetic that locates a
+/// function is written once and the forms cannot drift apart.
+fn location(
+    path: &Path,
+    sig: &Signature,
+    block: &Block,
+) -> Location {
+    Location {
+        file: path.to_path_buf(),
+        start_line: sig.fn_token.span.start().line,
+        end_line: block.brace_token.span.close().end().line,
+        name: sig.ident.to_string(),
+    }
+}
+
+/// Walks a file and keeps `each` of every function in scope.
+struct Collector<'p, T> {
+    path: &'p Path,
+    each: fn(&Path, &Signature, &Block) -> T,
+    out: Vec<T>,
+}
+
+impl<T> Collector<'_, T> {
     fn record(
         &mut self,
         sig: &Signature,
         block: &Block,
     ) {
-        let tree = normalize(sig, block);
-        self.out.push(FunctionPrint {
-            location: Location {
-                file: self.file.clone(),
-                start_line: sig.fn_token.span.start().line,
-                end_line: block.brace_token.span.close().end().line,
-                name: sig.ident.to_string(),
-            },
-            node_count: tree.node_count(),
-            prints: fingerprints(&tree),
-        });
+        let item = (self.each)(self.path, sig, block);
+        self.out.push(item);
     }
 }
 
-impl<'ast> Visit<'ast> for Collector {
+impl<'ast, T> Visit<'ast> for Collector<'_, T> {
     fn visit_item_fn(
         &mut self,
         node: &'ast ItemFn,

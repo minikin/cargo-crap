@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `duplicates::triage::run_with` takes a prebuilt `SharedLines` index, and
+  `duplicates::extract::function_spans` returns each function's lines and
+  columns. `triage::run` keeps its two-argument form and builds the index
+  from the files the pairs reference.
+
+### Fixed
+
+- `--duplicates` triage no longer reuses one cached verdict for different
+  pairs whose functions share lines with other functions. A function's
+  source is sent as whole lines, so pairs `(a, b)` and `(x, y)` defined on
+  the same lines of two files sent identical excerpts and got one cache key,
+  though the requests named different functions. When either side shares a
+  line with another function in its file, the key now also covers both
+  names and the columns where each function starts and ends in its excerpt.
+  Pairs that still match in all of these send the model the same code and
+  share a verdict. Every other key is unchanged, so existing cached verdicts
+  stay valid (spec 30,
+  [#180](https://github.com/minikin/cargo-crap/issues/180)).
 
 ## [0.11.0] - 2026-12-02
 

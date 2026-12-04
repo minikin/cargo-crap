@@ -4,6 +4,14 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ## [Unreleased]
 
+### Added
+
+- `CacheKey::with_identity` builds a triage cache key that also covers
+  front-end identity fields, such as function names and positions, for
+  excerpts that do not identify the functions they were taken from. An empty
+  identity gives the `CacheKey::new` key, and `CacheKey::new` keys are
+  unchanged ([#180](https://github.com/minikin/cargo-crap/issues/180)).
+
 ### Changed
 
 - `paths::assign` and `paths::assign_by_key` index sources by their trailing

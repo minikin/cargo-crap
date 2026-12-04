@@ -7,6 +7,7 @@ use oxc_ast::ast::{
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::analyze::{Slot, stack_wrapper, walk_type_suffixes};
 
@@ -57,9 +58,29 @@ fn stack_size(source_len: usize) -> usize {
 /// Runs `work` on a new thread with a `stack`-byte stack, so the analysis
 /// depth does not depend on the caller's stack. A panic in `work` resumes on
 /// the caller.
+///
+/// Files are analyzed on several threads at once. [`GATE`] retries a thread
+/// that cannot start once with no other analysis thread alive, so a file a
+/// serial run could analyze still gets its full stack. After the first such
+/// failure the host is short of address space or commit, and the gate keeps
+/// the live reservations within `STACK_BUDGET` from then on.
 pub(crate) fn on_stack<T: Send>(
     stack: usize,
     work: impl FnOnce() -> T + Send,
+) -> std::io::Result<T> {
+    // A thread that fails to start drops the closure it was given, so the
+    // work waits here for the attempt that starts.
+    let work = Mutex::new(Some(work));
+    let once = || {
+        let work = work.lock().unwrap_or_else(PoisonError::into_inner).take();
+        work.expect("only a started analysis thread takes the work")()
+    };
+    GATE.run(stack, |stack| start(stack, &once))
+}
+
+fn start<T: Send>(
+    stack: usize,
+    work: &(impl Fn() -> T + Sync),
 ) -> std::io::Result<T> {
     std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
@@ -70,6 +91,133 @@ pub(crate) fn on_stack<T: Send>(
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
     })
+}
+
+/// Twice the largest single stack, so a serial run's reservation fits with
+/// room to spare. It is not applied from the start because the largest
+/// sources ask for the largest stacks and carry most of the work, so a
+/// budget would serialize most of it on a host with room for all of them.
+const STACK_BUDGET: usize = 2 * MAX_STACK;
+
+static GATE: Gate = Gate::new();
+
+/// Admits analysis threads in this process.
+struct Gate {
+    state: Mutex<Admitted>,
+    changed: Condvar,
+}
+
+struct Admitted {
+    live: usize,
+    reserved: usize,
+    isolating: bool,
+    constrained: bool,
+}
+
+impl Gate {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(Admitted {
+                live: 0,
+                reserved: 0,
+                isolating: false,
+                constrained: false,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// Runs `attempt` once admitted, and once more alone when it fails.
+    fn run<T>(
+        &self,
+        stack: usize,
+        attempt: impl Fn(usize) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let first = {
+            let _pass = self.enter(stack, false);
+            attempt(stack)
+        };
+        first.or_else(|_| {
+            self.lock().constrained = true;
+            let _pass = self.enter(stack, true);
+            attempt(stack)
+        })
+    }
+
+    /// Waits until no other thread is isolating and, once the host is
+    /// constrained, until `stack` fits the budget beside the live ones or
+    /// none is live. An `alone` pass also
+    /// waits for every live thread to finish and holds new ones back until
+    /// it drops.
+    fn enter(
+        &self,
+        stack: usize,
+        alone: bool,
+    ) -> Pass<'_> {
+        let mut state = self.lock();
+        while state.isolating
+            || (state.constrained
+                && state.live > 0
+                && state.reserved.saturating_add(stack) > STACK_BUDGET)
+        {
+            state = self.wait(state);
+        }
+        if alone {
+            state.isolating = true;
+            while state.live > 0 {
+                state = self.wait(state);
+            }
+        }
+        state.live += 1;
+        state.reserved = state.reserved.saturating_add(stack);
+        Pass {
+            gate: self,
+            stack,
+            alone,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Admitted> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait<'g>(
+        &self,
+        state: MutexGuard<'g, Admitted>,
+    ) -> MutexGuard<'g, Admitted> {
+        // A gate that never opens fails a test instead of hanging the run.
+        #[cfg(test)]
+        {
+            let (state, waited) = self
+                .changed
+                .wait_timeout(state, std::time::Duration::from_secs(60))
+                .unwrap_or_else(PoisonError::into_inner);
+            assert!(!waited.timed_out(), "the analysis gate stayed shut");
+            state
+        }
+        #[cfg(not(test))]
+        self.changed
+            .wait(state)
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+struct Pass<'g> {
+    gate: &'g Gate,
+    stack: usize,
+    alone: bool,
+}
+
+impl Drop for Pass<'_> {
+    fn drop(&mut self) {
+        let mut state = self.gate.lock();
+        state.live -= 1;
+        state.reserved = state.reserved.saturating_sub(self.stack);
+        if self.alone {
+            state.isolating = false;
+        }
+        self.gate.changed.notify_all();
+    }
 }
 
 /// The chain nodes whose head shares their level. A parenthesis and a
@@ -304,6 +452,7 @@ mod tests {
     use oxc_allocator::Allocator;
     use oxc_parser::Parser;
     use oxc_span::SourceType;
+    use std::time::Duration;
 
     fn levels(source: &str) -> usize {
         let allocator = Allocator::default();
@@ -566,6 +715,159 @@ mod tests {
     #[test]
     fn a_stack_that_cannot_be_reserved_is_an_error() {
         assert!(on_stack(usize::MAX >> 2, || ()).is_err());
+    }
+
+    const LARGE: usize = MIN_STACK + 1;
+
+    /// Whether a thread entering `gate` with `stack` gets in while `held`
+    /// is live, then once it is dropped.
+    fn admitted_while(
+        gate: &Gate,
+        held: Pass<'_>,
+        stack: usize,
+        alone: bool,
+    ) -> (bool, bool) {
+        let (entered, admitted) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _pass = gate.enter(stack, alone);
+                entered.send(()).unwrap();
+            });
+            let during = admitted.recv_timeout(Duration::from_millis(100)).is_ok();
+            drop(held);
+            let after = during || admitted.recv_timeout(Duration::from_secs(5)).is_ok();
+            (during, after)
+        })
+    }
+
+    fn settled(gate: &Gate) -> (usize, usize, bool) {
+        let state = gate.lock();
+        (state.live, state.reserved, state.isolating)
+    }
+
+    fn constrained() -> Gate {
+        let gate = Gate::new();
+        gate.lock().constrained = true;
+        gate
+    }
+
+    #[test]
+    fn before_a_thread_fails_to_start_no_budget_holds_stacks_back() {
+        let gate = Gate::new();
+        let pass = gate.enter(usize::MAX, false);
+        assert_eq!(admitted_while(&gate, pass, MAX_STACK, false), (true, true));
+        assert_eq!(settled(&gate), (0, 0, false));
+        assert!(!gate.lock().constrained);
+    }
+
+    #[test]
+    fn a_constrained_host_shares_the_gate_up_to_the_budget() {
+        let gate = constrained();
+        for (held, stack, expected) in [
+            (MIN_STACK, MIN_STACK, (true, true)),
+            (MAX_STACK, MAX_STACK, (true, true)),
+            (STACK_BUDGET - MIN_STACK, MIN_STACK, (true, true)),
+            (STACK_BUDGET - MIN_STACK + 1, MIN_STACK, (false, true)),
+            (STACK_BUDGET, 1, (false, true)),
+            (usize::MAX, MIN_STACK, (false, true)),
+        ] {
+            let pass = gate.enter(held, false);
+            assert_eq!(
+                admitted_while(&gate, pass, stack, false),
+                expected,
+                "{held} {stack}"
+            );
+            assert_eq!(settled(&gate), (0, 0, false));
+        }
+        assert_eq!(STACK_BUDGET, 2 << 30);
+    }
+
+    #[test]
+    fn a_stack_over_the_budget_runs_when_nothing_else_is_live() {
+        let gate = constrained();
+        let pass = gate.enter(STACK_BUDGET + 1, false);
+        assert_eq!(settled(&gate), (1, STACK_BUDGET + 1, false));
+        drop(pass);
+        assert_eq!(settled(&gate), (0, 0, false));
+    }
+
+    #[test]
+    fn an_isolated_thread_waits_for_the_live_ones_and_holds_back_new_ones() {
+        let gate = Gate::new();
+        let live = gate.enter(MIN_STACK, false);
+        assert_eq!(admitted_while(&gate, live, MIN_STACK, true), (false, true));
+        let alone = gate.enter(MIN_STACK, true);
+        assert_eq!(
+            admitted_while(&gate, alone, MIN_STACK, false),
+            (false, true)
+        );
+        assert_eq!(settled(&gate), (0, 0, false));
+    }
+
+    #[test]
+    fn a_thread_that_cannot_start_is_retried_once_with_nothing_else_live() {
+        let gate = Gate::new();
+        let events = Mutex::new(Vec::new());
+        let (release, released) = std::sync::mpsc::channel();
+        let released = Mutex::new(released);
+        let (holding, held) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                gate.run(MIN_STACK, |_| {
+                    holding.send(()).unwrap();
+                    let released = released.lock().unwrap();
+                    released.recv_timeout(Duration::from_secs(5)).unwrap();
+                    std::thread::sleep(Duration::from_millis(50));
+                    events.lock().unwrap().push("other done");
+                    Ok(())
+                })
+            });
+            held.recv_timeout(Duration::from_secs(5)).unwrap();
+            let attempts = Mutex::new(Vec::new());
+            let started = gate.run(LARGE, |stack| {
+                attempts.lock().unwrap().push(stack);
+                events.lock().unwrap().push("attempt");
+                if attempts.lock().unwrap().len() == 1 {
+                    release.send(()).unwrap();
+                    return Err(std::io::Error::other("cannot start"));
+                }
+                Ok(settled(&gate))
+            });
+            assert_eq!(started.unwrap(), (1, LARGE, true));
+            assert!(gate.lock().constrained);
+            assert_eq!(attempts.into_inner().unwrap(), [LARGE, LARGE]);
+        });
+        assert_eq!(
+            events.into_inner().unwrap(),
+            ["attempt", "other done", "attempt"]
+        );
+        assert_eq!(settled(&gate), (0, 0, false));
+    }
+
+    #[test]
+    fn a_thread_that_cannot_start_alone_either_is_an_error() {
+        let gate = Gate::new();
+        let attempts = Mutex::new(0);
+        let started: std::io::Result<()> = gate.run(LARGE, |_| {
+            *attempts.lock().unwrap() += 1;
+            Err(std::io::Error::other("cannot start"))
+        });
+        assert_eq!(started.unwrap_err().to_string(), "cannot start");
+        assert_eq!(*attempts.lock().unwrap(), 2);
+        assert_eq!(settled(&gate), (0, 0, false));
+    }
+
+    #[test]
+    fn a_panic_in_an_attempt_leaves_the_gate_open() {
+        let gate = Gate::new();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            gate.run(LARGE, |_| -> std::io::Result<()> {
+                panic!("in an attempt")
+            })
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(settled(&gate), (0, 0, false));
+        assert!(gate.run(LARGE, |_| Ok(())).is_ok());
     }
 
     #[test]
