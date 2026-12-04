@@ -292,20 +292,23 @@ fn read_sides(
     merge_base: &CommitId,
     planned: Vec<Planned>,
 ) -> Result<Vec<Read>, InputError> {
+    let mut blobs = repo.blobs();
     planned
         .into_iter()
         .map(|planned| {
             let edits = match &planned.change {
-                Some(change) => {
-                    FileEdits::Hunks(repo.hunks(merge_base, change).map_err(|e| base_error(&e))?)
-                },
+                Some(change) => FileEdits::Hunks(
+                    blobs
+                        .hunks(merge_base, change)
+                        .map_err(|e| base_error(&e))?,
+                ),
                 None => FileEdits::Added,
             };
             let base = planned
                 .base
                 .map(|side| {
-                    let bytes = repo
-                        .blob(merge_base, &side.path)
+                    let bytes = blobs
+                        .read(merge_base, &side.path)
                         .map_err(|e| base_error(&e))?;
                     Ok::<_, InputError>(ReadSide {
                         display: side.display,

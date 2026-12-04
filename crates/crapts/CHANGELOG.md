@@ -24,6 +24,11 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   host's parallelism, instead of one after another. Reports, warnings and the
   first input error are the same as before and arrive in discovery order. On
   a 12,831-file npm tree the analysis phase ran about six times faster.
+- `--base` reads base blobs and their binary probes through `git cat-file
+  --batch` instead of one Git process per blob. With 20 modified files a
+  comparison now starts 35 Git processes instead of 73. Paths outside plain
+  ASCII, a file taken out of the index and a `git` wrapper that holds its
+  output until exit still use one process per blob.
 
 ### Fixed
 

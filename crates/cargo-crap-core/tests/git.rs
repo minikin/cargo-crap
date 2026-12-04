@@ -1357,11 +1357,11 @@ fn pattern_paths_read_literally() {
         quad(&repo.hunks(&base, &changes[1]).expect("hunks")),
         [(4, 1, 4, 1)]
     );
+    let mut blobs = repo.blobs();
     for path in ["src/[x]/page.ts", "src/x/page.ts"] {
-        assert_eq!(
-            repo.blob(&base, Path::new(path)).expect("blob"),
-            fixture.git_bytes(&["cat-file", "blob", &format!("HEAD:{path}")])
-        );
+        let committed = fixture.git_bytes(&["cat-file", "blob", &format!("HEAD:{path}")]);
+        assert_eq!(repo.blob(&base, Path::new(path)).expect("blob"), committed);
+        assert_eq!(blobs.read(&base, Path::new(path)).expect("blob"), committed);
     }
 }
 
@@ -1521,6 +1521,12 @@ fn hunks_of_a_renamed_file_cover_only_its_edited_lines() {
         repo.blob(&base, Path::new("src/five.ts")).expect("blob"),
         five_lines().as_bytes()
     );
+    assert_eq!(
+        repo.blobs()
+            .read(&base, Path::new("src/five.ts"))
+            .expect("blob"),
+        five_lines().as_bytes()
+    );
 }
 
 #[test]
@@ -1535,6 +1541,11 @@ fn a_blob_missing_at_the_commit_names_the_command() {
     };
     assert!(command.contains("cat-file blob"), "{command}");
     assert!(command.contains("src/absent.ts"), "{command}");
+    let batched = repo
+        .blobs()
+        .read(&base, Path::new("src/absent.ts"))
+        .expect_err("no blob");
+    assert_eq!(batched.to_string(), err.to_string());
 }
 
 type Reading = (Vec<Change>, Vec<Vec<(u32, u32, u32, u32)>>, Vec<Vec<u8>>);

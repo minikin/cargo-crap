@@ -6,6 +6,15 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Added
 
+- `git::Repo::blobs` returns a `git::Blobs` reader that serves many blob reads
+  through one `git cat-file --batch` process. A path with a line break, a NUL
+  or a non-ASCII byte, a missing object, an unexpected reply or a reply that
+  takes longer than 3 seconds falls back to `Repo::blob`, so bytes and errors
+  match it. A batch that cannot start or stalls is not tried again by the same
+  `Repo`. `Repo::changes` probes base sides for NUL bytes through one such
+  reader.
+- `git::Blobs::hunks` returns the hunks of `Repo::hunks` and reads the stored
+  base it rebuilds a head from through the same batch reader.
 - `CacheKey::with_identity` builds a triage cache key that also covers
   front-end identity fields, such as function names and positions, for
   excerpts that do not identify the functions they were taken from. An empty
@@ -34,6 +43,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   are read is now `GitError::Io` naming the file, not `GitError::Failed`. The
   signature is unchanged
   ([#186](https://github.com/minikin/cargo-crap/issues/186)).
+- On Windows, a cache read that is denied access while another writer
+  replaces the entry is retried with a doubling pause for 62 ms in all, up
+  from 8 ms, so a busy machine no longer reads a cached triage verdict as a
+  miss.
 
 ## [0.3.0] - 2026-12-02
 
