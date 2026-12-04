@@ -1751,6 +1751,194 @@ mod tests {
     }
 
     #[test]
+    fn naming_examines_each_site_a_bounded_number_of_times_in_long_chains_and_wide_elements() {
+        let attributes = |count| {
+            use std::fmt::Write as _;
+            let mut element = String::from("export const r = <A");
+            for i in 0..count {
+                write!(element, " a{i}={{() => 1}}").unwrap();
+            }
+            element + "/>;"
+        };
+        let chain = |link: &str, count| format!("export const r = f{};", link.repeat(count));
+        for (path, source, functions) in [
+            ("chain.ts", chain("(() => 1)", 2_000), 2_000),
+            ("chain.ts", chain("(() => 1)", 8_000), 8_000),
+            ("chain.ts", chain(".m(() => 1)", 4_000), 4_000),
+            ("element.tsx", attributes(4_000), 4_000),
+        ] {
+            let mut rows = 0;
+            let checks = crate::names::site_checks::during(|| {
+                let (file, _) =
+                    analyze_here(Path::new(path), source.as_bytes(), Mode::Ordinary, false)
+                        .unwrap();
+                rows = file.rows.len();
+            });
+            let shape = &source[..40];
+            assert_eq!(rows, functions, "{shape}");
+            assert!(
+                (functions..=32 * functions).contains(&checks),
+                "{shape}: {checks} site checks"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wide_call_without_callbacks_examines_each_argument_a_bounded_number_of_times() {
+        let arguments = 20_000;
+        let source = format!("f({});", vec!["0"; arguments].join(", "));
+        let checks = crate::names::site_checks::during(|| {
+            analyze_here(
+                Path::new("wide.ts"),
+                source.as_bytes(),
+                Mode::Ordinary,
+                false,
+            )
+            .unwrap();
+        });
+        assert!(
+            (arguments..=8 * arguments).contains(&checks),
+            "{checks} site checks"
+        );
+    }
+
+    #[test]
+    fn each_attribute_callback_takes_its_own_attribute_name() {
+        let source = r#"export const v = <A onA={() => 1} title="t" on:b={() => 2}>{() => 3}<B c={() => 4}/></A>;"#;
+        assert_eq!(
+            cross_checked_names("element.tsx", source),
+            ["v::<A onA>", "v::<A on%3Ab>", "v::<A children>", "v::<B c>"]
+        );
+    }
+
+    fn cross_checked_names(
+        path: &str,
+        source: &str,
+    ) -> Vec<String> {
+        let mut names = Vec::new();
+        let compared = crate::names::site_checks::cross_checked(|| {
+            let (file, _) =
+                analyze_here(Path::new(path), source.as_bytes(), Mode::Ordinary, false).unwrap();
+            assert_eq!(
+                file.status,
+                FileStatus::Clean,
+                "{source}: {:?}",
+                file.warnings
+            );
+            names = file.rows.into_iter().map(|row| row.name).collect();
+        });
+        assert!(
+            compared > 0 && compared >= names.len(),
+            "{compared} names compared: {source}"
+        );
+        names
+    }
+
+    #[test]
+    fn the_naming_tables_name_alike_with_and_without_the_site_index() {
+        for (path, table) in [
+            (
+                "fixture.tsx",
+                include_str!("../tests/fixtures/names-compatibility.tsv"),
+            ),
+            (
+                "fixture.ts",
+                include_str!("../tests/fixtures/names-edges.tsv"),
+            ),
+        ] {
+            for line in table.lines() {
+                let mut cells = line.split('\t');
+                let source = cells.next().unwrap();
+                let expected: Vec<_> = cells.collect();
+                assert_eq!(cross_checked_names(path, source), expected, "{source}");
+            }
+        }
+    }
+
+    /// Expressions that open every kind of naming site, nested in each other.
+    fn naming_expression() -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::prelude::*;
+        let leaf = prop::sample::select(vec![
+            "x",
+            "1",
+            "'k'",
+            "() => 1",
+            "function () {}",
+            "function named() {}",
+            "class {}",
+            "<b/>",
+        ])
+        .prop_map(String::from);
+        leaf.prop_recursive(5, 64, 3, |inner| {
+            let args = || prop::collection::vec(inner.clone(), 0..3).prop_map(|a| a.join(", "));
+            prop_oneof![
+                inner.clone().prop_map(|e| format!("() => {e}")),
+                inner.clone().prop_map(|e| format!("() => ({e})")),
+                inner
+                    .clone()
+                    .prop_map(|e| format!("function () {{ return {e} }}")),
+                inner.clone().prop_map(|e| format!("({e})")),
+                inner.clone().prop_map(|e| format!("({e}) as any")),
+                inner.clone().prop_map(|e| format!("({e})!")),
+                (inner.clone(), args()).prop_map(|(c, a)| format!("({c})({a})")),
+                (inner.clone(), args()).prop_map(|(c, a)| format!("({c}).m({a})")),
+                args().prop_map(|a| format!("f({a})")),
+                args().prop_map(|a| format!("o.p[k](...[{a}])")),
+                args().prop_map(|a| format!("new C({a})")),
+                inner.clone().prop_map(|e| format!("(v = {e})")),
+                inner.clone().prop_map(|e| format!("(o.w ??= {e})")),
+                (inner.clone(), inner.clone())
+                    .prop_map(|(a, b)| format!("({{ k: {a}, m() {{ return {b} }}, [k]: {a} }})")),
+                (inner.clone(), inner.clone()).prop_map(|(a, b)| format!(
+                    "({{ get g() {{ return {a} }}, set s(v) {{ v = {b} }} }})"
+                )),
+                (inner.clone(), inner.clone()).prop_map(|(a, b)| format!(
+                    "<A a={{{a}}} s=\"t\" b={{{b}}}>{{{a}}}<B c={{{b}}}/></A>"
+                )),
+                (inner.clone(), inner.clone()).prop_map(|(a, b)| format!("<>{{{a}}}{{{b}}}</>")),
+                (inner.clone(), inner.clone()).prop_map(|(a, b)| format!("tag`${{{a}}}-${{{b}}}`")),
+                inner.clone().prop_map(|e| format!("import({e})")),
+                (inner.clone(), inner.clone()).prop_map(|(a, b)| format!(
+                    "(class {{ p = {a}; static s = {b}; m() {{ return {a} }} }})"
+                )),
+                (inner.clone(), inner.clone()).prop_map(|(a, b)| format!("(x ? ({a}) : ({b}))")),
+                (inner.clone(), inner.clone()).prop_map(|(a, b)| format!("(({a}) && ({b}))")),
+                (inner.clone(), inner.clone()).prop_map(|(a, b)| format!("(({a}) + ({b}))")),
+                (inner.clone(), inner).prop_map(|(a, b)| format!("[{a}, ...[{b}]]")),
+            ]
+        })
+    }
+
+    fn naming_statement() -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::prelude::*;
+        (0..8usize, naming_expression()).prop_map(|(kind, e)| match kind {
+            0 => format!("const v = {e};"),
+            1 => format!("o.w = {e};"),
+            2 => format!("function d(p = {e}) {{ return {e} }}"),
+            3 => format!("class K {{ m = {e}; constructor() {{ f({e}) }} }}"),
+            4 => format!("let {{ k = {e} }} = o;"),
+            5 => format!("({{ k: o.w = {e} }} = o);"),
+            6 => format!("f({e});"),
+            _ => format!("export const [a = {e}] = o;"),
+        })
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn generated_sources_name_alike_with_and_without_the_site_index(
+            statements in proptest::collection::vec(naming_statement(), 1..4),
+            default in proptest::option::of(naming_expression()),
+        ) {
+            // A fixed function keeps every case comparing at least one name.
+            let mut source = format!("{}\nconst probe = () => 1;", statements.join("\n"));
+            if let Some(value) = default {
+                source = format!("{source}\nexport default {value};");
+            }
+            cross_checked_names("generated.tsx", &source);
+        }
+    }
+
+    #[test]
     fn completed_statements_release_their_naming_sites() {
         // Disjoint spans mask stale frames in the output, but retaining each
         // completed sibling would make the next lookup scan the entire file.
