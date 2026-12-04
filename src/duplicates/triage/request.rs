@@ -1,13 +1,15 @@
 //! Rust excerpts and question wording for the shared triage providers.
 
 use crate::duplicates::compare::DuplicatePair;
-use crate::duplicates::extract::Location;
+use crate::duplicates::extract::{FunctionSpan, Location, function_spans};
+use crate::duplicates::triage::cache::CacheKey;
 use crate::duplicates::triage::provider::{Provider, QuestionSet};
 use crate::duplicates::triage::verdict::Kind;
 pub use cargo_crap_core::duplicates::triage::request::{WORTH_LEVELS, state};
 use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::Path;
 
@@ -51,6 +53,157 @@ pub fn build(
 /// scan located the function on.
 pub fn sources(pair: &DuplicatePair) -> io::Result<(String, String)> {
     Ok((read_location(&pair.first)?, read_location(&pair.second)?))
+}
+
+/// Where each function in the triaged files sits, and which of them share a
+/// line with another function in their file.
+///
+/// A side is sent as whole lines, so a function that shares a line carries
+/// its neighbour's text, and two different functions can send the same
+/// excerpt under the same name. Their pairs' keys also cover the names and
+/// each function's columns within its excerpt.
+#[derive(Debug, Default)]
+pub struct SharedLines(BTreeMap<Location, Placement>);
+
+#[derive(Debug, Clone, Copy)]
+struct Placement {
+    columns: [usize; 2],
+    shared: bool,
+}
+
+impl SharedLines {
+    /// The index of `spans`, which must hold every function extracted from
+    /// each file, the ones below `min-nodes` included: a function too small
+    /// to pair still puts its text in its neighbour's excerpt.
+    ///
+    /// Linear in the number of functions. Functions nest or follow one
+    /// another, never cross, so two of them put text on each other's lines
+    /// exactly when a first or last line of one is a first or last line of
+    /// the other. A function nested strictly inside another touches neither
+    /// of its boundary lines.
+    #[must_use]
+    pub fn new(spans: &[FunctionSpan]) -> Self {
+        let mut boundaries: HashMap<(&Path, usize), usize> = HashMap::new();
+        for span in spans {
+            for line in boundary_lines(&span.location) {
+                *boundaries.entry((&span.location.file, line)).or_default() += 1;
+            }
+        }
+        let index = spans
+            .iter()
+            .map(|span| {
+                let at = &span.location;
+                let shared =
+                    boundary_lines(at).any(|line| boundaries[&(at.file.as_path(), line)] > 1);
+                let placement = Placement {
+                    columns: [span.start_column, span.end_column],
+                    shared,
+                };
+                (at.clone(), placement)
+            })
+            .collect();
+        Self(index)
+    }
+
+    /// The index of every file `pairs` reference, parsed again from disk.
+    ///
+    /// # Errors
+    ///
+    /// When a file cannot be read or no longer parses.
+    pub fn for_pairs(pairs: &[DuplicatePair]) -> io::Result<Self> {
+        let files: BTreeSet<&Path> = pairs
+            .iter()
+            .flat_map(|pair| [pair.first.file.as_path(), pair.second.file.as_path()])
+            .collect();
+        let mut spans = Vec::new();
+        for file in files {
+            let source = std::fs::read_to_string(file)
+                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", file.display())))?;
+            let parsed = syn::parse_file(&source).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{}: no longer parses ({e}); it changed after it was scanned",
+                        file.display()
+                    ),
+                )
+            })?;
+            spans.extend(function_spans(&parsed, file));
+        }
+        Ok(Self::new(&spans))
+    }
+
+    /// Whether the function at `at` shares a line with another function in
+    /// its file. `false` for a function the index does not hold.
+    #[must_use]
+    pub fn contains(
+        &self,
+        at: &Location,
+    ) -> bool {
+        self.0.get(at).is_some_and(|p| p.shared)
+    }
+
+    /// The cache key identity for `pair`: empty when neither side shares a
+    /// line, so the key stays the one cached before identities existed.
+    fn identity(
+        &self,
+        pair: &DuplicatePair,
+    ) -> io::Result<Vec<String>> {
+        if !self.contains(&pair.first) && !self.contains(&pair.second) {
+            return Ok(Vec::new());
+        }
+        let mut identity = Vec::with_capacity(4);
+        for at in [&pair.first, &pair.second] {
+            let placement = self.0.get(at).ok_or_else(|| changed(at))?;
+            let [start, end] = placement.columns;
+            identity.push(at.name.clone());
+            identity.push(format!("{start}-{end}"));
+        }
+        Ok(identity)
+    }
+}
+
+fn boundary_lines(at: &Location) -> impl Iterator<Item = usize> {
+    std::iter::once(at.start_line).chain((at.end_line != at.start_line).then_some(at.end_line))
+}
+
+fn changed(at: &Location) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "{}: no function {} on lines {}-{}; it changed after it was scanned",
+            at.file.display(),
+            at.name,
+            at.start_line,
+            at.end_line
+        ),
+    )
+}
+
+/// The cache key for `pair` sent with these sources.
+///
+/// # Errors
+///
+/// When a side shares its lines and `shared` does not hold the other side,
+/// which for an index built from the pair's files means a file changed.
+pub fn cache_key(
+    provider: &dyn Provider,
+    pair: &DuplicatePair,
+    source_a: &str,
+    source_b: &str,
+    model: &str,
+    shared: &SharedLines,
+) -> io::Result<CacheKey> {
+    let identity = shared.identity(pair)?;
+    let identity: Vec<&str> = identity.iter().map(String::as_str).collect();
+    Ok(CacheKey::with_identity(
+        provider,
+        source_a,
+        source_b,
+        &identity,
+        model,
+        QUESTION_SET_VERSION,
+    ))
 }
 
 /// The request body `provider` sends: the pair's state, the model and the
@@ -327,7 +480,287 @@ mod tests {
         assert_eq!(body["model"], "jev-latest");
     }
 
+    fn key_file(
+        pair: &DuplicatePair,
+        shared: &SharedLines,
+    ) -> String {
+        let (a, b) = sources(pair).expect("both sides read");
+        cache_key(&TypeSafe, pair, &a, &b, "jev-latest", shared)
+            .expect("indexed")
+            .file_name()
+    }
+
+    /// The key `pair` had before any identity: what an unshared pair keeps.
+    fn plain_key_file(pair: &DuplicatePair) -> String {
+        let (a, b) = sources(pair).expect("both sides read");
+        CacheKey::new(&TypeSafe, &a, &b, "jev-latest", QUESTION_SET_VERSION).file_name()
+    }
+
+    fn located_in(
+        spans: &[FunctionSpan],
+        file: &tempfile::NamedTempFile,
+        name: &str,
+    ) -> Location {
+        spans
+            .iter()
+            .map(|s| &s.location)
+            .find(|at| at.name == name && at.file == file.path())
+            .cloned()
+            .expect("extracted")
+    }
+
+    fn pair_of(
+        first: Location,
+        second: Location,
+    ) -> DuplicatePair {
+        DuplicatePair {
+            first,
+            second,
+            score: 1.0,
+        }
+    }
+
+    /// Write each source to its file and return every function's span.
+    fn extracted(files: &[(&tempfile::NamedTempFile, &str)]) -> Vec<FunctionSpan> {
+        files
+            .iter()
+            .flat_map(|(file, source)| {
+                std::fs::write(file.path(), source).expect("write");
+                function_spans(&syn::parse_file(source).expect("parses"), file.path())
+            })
+            .collect()
+    }
+
+    fn marked(source: &str) -> Vec<String> {
+        let file = write_lines(&[]);
+        let spans = extracted(&[(&file, source)]);
+        let shared = SharedLines::new(&spans);
+        spans
+            .iter()
+            .filter(|s| shared.contains(&s.location))
+            .map(|s| s.location.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn same_line_pairs_get_distinct_cache_keys() {
+        // Pairs (a, b) and (x, y) send the same two whole lines, under
+        // different names: one verdict must not answer both.
+        let (one, two) = (write_lines(&[]), write_lines(&[]));
+        let spans = extracted(&[
+            (&one, "fn a() -> u8 { 1 } fn x() -> u8 { 2 }\n"),
+            (&two, "fn b() -> u8 { 1 } fn y() -> u8 { 2 }\n"),
+        ]);
+        let shared = SharedLines::new(&spans);
+        let ab = pair_of(located_in(&spans, &one, "a"), located_in(&spans, &two, "b"));
+        let xy = pair_of(located_in(&spans, &one, "x"), located_in(&spans, &two, "y"));
+        assert_eq!(sources(&ab).expect("read"), sources(&xy).expect("read"));
+        assert_ne!(key_file(&ab, &shared), key_file(&xy, &shared));
+    }
+
+    /// One line that holds a different active `run` depending on whether a
+    /// string literal is open when it starts.
+    const SWITCHED: &str = "\"; fn run() -> u8 { 1 } fn h() {} const U: &str = \"; \
+                            fn run() -> u8 { 2 } fn h() {} const U: &str = \"";
+
+    #[test]
+    fn same_named_functions_sharing_identical_lines_get_distinct_cache_keys() {
+        let (open, closed) = (write_lines(&[]), write_lines(&[]));
+        let spans = extracted(&[
+            (&open, &format!("const S: &str = \"\n{SWITCHED}\n;\n")),
+            (&closed, &format!("const S: &str =\n{SWITCHED}\n\";\n")),
+        ]);
+        let shared = SharedLines::new(&spans);
+        let first = located_in(&spans, &open, "run");
+        let second = located_in(&spans, &closed, "run");
+        let (same, other) = (
+            pair_of(first.clone(), first.clone()),
+            pair_of(second.clone(), second),
+        );
+        assert_eq!(
+            sources(&same).expect("read"),
+            sources(&other).expect("read")
+        );
+        assert_ne!(key_file(&same, &shared), key_file(&other, &shared));
+    }
+
+    #[test]
+    fn a_pair_on_lines_of_its_own_keeps_its_key() {
+        let (one, two) = (write_lines(&[]), write_lines(&[]));
+        let spans = extracted(&[(&one, "fn a() {}\n"), (&two, "fn b() {}\n")]);
+        let shared = SharedLines::new(&spans);
+        let pair = pair_of(located_in(&spans, &one, "a"), located_in(&spans, &two, "b"));
+        assert_eq!(key_file(&pair, &shared), "fb0a17ca1473c168.json");
+        assert_eq!(plain_key_file(&pair), "fb0a17ca1473c168.json");
+    }
+
+    #[test]
+    fn either_side_sharing_a_line_with_a_tiny_neighbour_changes_the_key() {
+        // `h` is far below any min-nodes floor, yet its text is in the
+        // excerpt of whichever function it sits beside.
+        let (one, two) = (write_lines(&[]), write_lines(&[]));
+        let spans = extracted(&[
+            (&one, "fn a() -> u8 { 1 } fn h() {}\n"),
+            (&two, "fn b() -> u8 { 1 }\n"),
+        ]);
+        let shared = SharedLines::new(&spans);
+        let (a, b) = (located_in(&spans, &one, "a"), located_in(&spans, &two, "b"));
+        for pair in [pair_of(a.clone(), b.clone()), pair_of(b, a)] {
+            assert_ne!(key_file(&pair, &shared), plain_key_file(&pair), "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn a_shared_side_missing_from_the_index_is_a_changed_file() {
+        let (one, two) = (write_lines(&[]), write_lines(&[]));
+        let spans = extracted(&[(&one, "fn a() {} fn h() {}\n"), (&two, "fn b() {}\n")]);
+        let shared = SharedLines::new(&spans);
+        let mut gone = located_in(&spans, &two, "b");
+        gone.name = "renamed".into();
+        let pair = pair_of(located_in(&spans, &one, "a"), gone);
+        let (a, b) = sources(&pair).expect("both sides read");
+        let err = cache_key(&TypeSafe, &pair, &a, &b, "m", &shared).expect_err("unindexed");
+        assert!(err.to_string().contains("renamed"), "{err}");
+        assert!(err.to_string().contains("changed"), "{err}");
+    }
+
+    #[test]
+    fn the_index_for_pairs_parses_each_referenced_file() {
+        let (one, two) = (write_lines(&[]), write_lines(&[]));
+        let spans = extracted(&[(&one, "fn a() {} fn h() {}\n"), (&two, "fn b() {}\n")]);
+        let pair = pair_of(located_in(&spans, &one, "a"), located_in(&spans, &two, "b"));
+        let shared = SharedLines::for_pairs(std::slice::from_ref(&pair)).expect("parses");
+        assert!(shared.contains(&pair.first));
+        assert!(!shared.contains(&pair.second));
+        assert_eq!(
+            key_file(&pair, &shared),
+            key_file(&pair, &SharedLines::new(&spans))
+        );
+        std::fs::write(two.path(), "fn b( {").expect("write");
+        let err =
+            SharedLines::for_pairs(std::slice::from_ref(&pair)).expect_err("no longer parses");
+        assert!(err.to_string().contains("changed"), "{err}");
+        let missing = pair_of(
+            pair.first.clone(),
+            Location {
+                file: "/nonexistent/cargo-crap/triage.rs".into(),
+                ..pair.second
+            },
+        );
+        let err = SharedLines::for_pairs(&[missing]).expect_err("no such file");
+        assert!(
+            err.to_string()
+                .contains("/nonexistent/cargo-crap/triage.rs"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_nested_fn_counts_only_when_it_shares_a_line() {
+        assert_eq!(
+            marked(
+                "fn one() { fn inner_one() {} inner_one() }\n\
+                 fn two() {\n    fn inner_two() {}\n    inner_two()\n}\n\
+                 fn three() { fn inner_three() {}\n    inner_three()\n}\n\
+                 fn four() {\n    fn inner_four() {} }\n"
+            ),
+            [
+                "one",
+                "inner_one",
+                "three",
+                "inner_three",
+                "four",
+                "inner_four"
+            ]
+        );
+    }
+
+    #[test]
+    fn siblings_sharing_a_boundary_line_are_both_marked() {
+        assert_eq!(
+            marked("fn a() {\n    1;\n} fn b() {\n    2;\n}\nfn c() {\n    3;\n}\n"),
+            ["a", "b"]
+        );
+    }
+
+    #[test]
+    fn functions_in_different_files_never_share_lines() {
+        let (one, two) = (write_lines(&[]), write_lines(&[]));
+        let spans = extracted(&[(&one, "fn a() {}\n"), (&two, "fn b() {}\n")]);
+        let shared = SharedLines::new(&spans);
+        assert!(spans.iter().all(|s| !shared.contains(&s.location)));
+    }
+
+    /// The pairwise definition the index must agree with: two functions
+    /// share a line when their lines overlap and neither lies on lines
+    /// strictly inside the other's.
+    fn shares_with_any(
+        at: &Location,
+        all: &[FunctionSpan],
+    ) -> bool {
+        let strictly_inside = |inner: &Location, outer: &Location| {
+            outer.start_line < inner.start_line && inner.end_line < outer.end_line
+        };
+        all.iter()
+            .map(|s| &s.location)
+            .filter(|b| *b != at)
+            .any(|b| {
+                at.start_line <= b.end_line
+                    && b.start_line <= at.end_line
+                    && !strictly_inside(at, b)
+                    && !strictly_inside(b, at)
+            })
+    }
+
+    /// Rust source with functions nested and in sequence, broken across
+    /// lines wherever `breaks` says.
+    fn generated(
+        shape: &[(bool, bool)],
+        breaks: &[bool],
+    ) -> String {
+        use std::fmt::Write;
+        let mut cut = breaks.iter().cycle();
+        let mut gap = || {
+            if *cut.next().expect("cycled") {
+                "\n"
+            } else {
+                " "
+            }
+        };
+        let mut source = String::new();
+        for (n, (nested, sibling)) in shape.iter().enumerate() {
+            write!(source, "fn f{n}() {{{}", gap()).expect("writing to a String");
+            if *nested {
+                write!(source, "fn g{n}() {{{}1;{}}}{}", gap(), gap(), gap())
+                    .expect("writing to a String");
+            }
+            write!(source, "}}{}", gap()).expect("writing to a String");
+            if *sibling {
+                write!(source, "fn s{n}() {{}}{}", gap()).expect("writing to a String");
+            }
+        }
+        source
+    }
+
     proptest! {
+        /// The linear index marks exactly what the pairwise definition does.
+        #[test]
+        fn the_index_matches_the_pairwise_definition(
+            shape in proptest::collection::vec((any::<bool>(), any::<bool>()), 1..6),
+            breaks in proptest::collection::vec(any::<bool>(), 1..12),
+        ) {
+            let file = write_lines(&[]);
+            let spans = extracted(&[(&file, &generated(&shape, &breaks))]);
+            let shared = SharedLines::new(&spans);
+            for span in &spans {
+                prop_assert_eq!(
+                    shared.contains(&span.location),
+                    shares_with_any(&span.location, &spans),
+                    "{:?}", span.location
+                );
+            }
+        }
+
         /// The source sent for a side is exactly its lines: nothing before,
         /// nothing after, nothing in between changed.
         #[test]

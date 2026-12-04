@@ -36,11 +36,41 @@ impl CacheKey {
         model: &str,
         version: u32,
     ) -> Self {
+        Self::hash(provider, [source_a, source_b, model], &[], version)
+    }
+
+    /// [`CacheKey::new`] that also covers `identity`: front-end text that
+    /// tells apart pairs whose excerpts alone do not say which functions
+    /// were sent, such as both names and where each function sits in its
+    /// excerpt. Each identity field is length-prefixed like the others.
+    #[must_use]
+    pub fn with_identity(
+        provider: &dyn Provider,
+        source_a: &str,
+        source_b: &str,
+        identity: &[&str],
+        model: &str,
+        version: u32,
+    ) -> Self {
+        Self::hash(provider, [source_a, source_b, model], identity, version)
+    }
+
+    fn hash(
+        provider: &dyn Provider,
+        content: [&str; 3],
+        identity: &[&str],
+        version: u32,
+    ) -> Self {
         let mut hasher = Fnv1a::default();
         // Length-prefixed, so a boundary moving between fields ("ab" + "c"
-        // against "a" + "bc") changes the key.
+        // against "a" + "bc") changes the key. The identity comes last, so a
+        // key without one hashes exactly the bytes it hashed before it existed.
         let namespace = provider.cache_namespace();
-        for field in [source_a, source_b, model].into_iter().chain(namespace) {
+        let fields = content
+            .into_iter()
+            .chain(namespace)
+            .chain(identity.iter().copied());
+        for field in fields {
             hasher.write(&(field.len() as u64).to_le_bytes());
             hasher.write(field.as_bytes());
         }
@@ -403,6 +433,41 @@ mod tests {
     }
 
     #[test]
+    fn an_identity_key_is_pinned_and_differs_from_the_plain_one() {
+        let keyed = |identity: &[&str]| {
+            CacheKey::with_identity(
+                &TypeSafe,
+                "fn a() {} fn x() {}",
+                "fn b() {} fn y() {}",
+                identity,
+                "jev-latest",
+                1,
+            )
+        };
+        assert_eq!(
+            keyed(&["a", "0-9", "b", "0-9"]).file_name(),
+            "d8265ad642dc0da8.json"
+        );
+        assert_ne!(keyed(&["a", "b"]), keyed(&["x", "y"]));
+        assert_ne!(
+            keyed(&["ab", ""]),
+            keyed(&["a", "b"]),
+            "field boundaries count"
+        );
+        assert_eq!(
+            keyed(&[]),
+            CacheKey::new(
+                &TypeSafe,
+                "fn a() {} fn x() {}",
+                "fn b() {} fn y() {}",
+                "jev-latest",
+                1
+            ),
+            "no identity is the plain key"
+        );
+    }
+
+    #[test]
     fn field_boundaries_are_part_of_the_key() {
         assert_ne!(
             CacheKey::new(&TypeSafe, "ab", "c", "m", 1),
@@ -494,6 +559,25 @@ mod tests {
             for (i, x) in keys.iter().enumerate() {
                 for y in &keys[i + 1..] {
                     prop_assert_ne!(x, y);
+                }
+            }
+        }
+
+        /// Identity is key material of its own: a key with one never equals
+        /// the plain key, and changing any field of it changes the key.
+        #[test]
+        fn an_identity_key_changes_with_each_field(
+            a in ".*", b in ".*", fields in proptest::collection::vec(".*", 1..5), other in ".+",
+        ) {
+            let identity: Vec<&str> = fields.iter().map(String::as_str).collect();
+            for provider in PROVIDERS {
+                let base = CacheKey::with_identity(*provider, &a, &b, &identity, "m", 1);
+                prop_assert_ne!(base, CacheKey::new(*provider, &a, &b, "m", 1));
+                for n in 0..identity.len() {
+                    let changed = format!("{}{other}", identity[n]);
+                    let mut edited = identity.clone();
+                    edited[n] = &changed;
+                    prop_assert_ne!(base, CacheKey::with_identity(*provider, &a, &b, &edited, "m", 1));
                 }
             }
         }
