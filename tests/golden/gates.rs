@@ -467,25 +467,36 @@ fn cis_mutants_job_runs_the_shared_diff_script() {
     let pull_request = step(&job, "Run mutation tests (changed lines only, PRs)");
     let push = step(&job, "Run mutation tests (changed lines only, main)");
 
-    assert_eq!(pull_request.env, ["BASE_REF: ${{ github.base_ref }}"]);
+    assert_eq!(
+        pull_request.env,
+        [
+            "BASE_REF: ${{ github.base_ref }}",
+            "SHARD: ${{ matrix.shard }}"
+        ]
+    );
     assert_eq!(
         pull_request.run,
-        [r#"bash scripts/gates/mutants-diff.sh --base "origin/$BASE_REF""#],
+        [r#"bash scripts/gates/mutants-diff.sh --base "origin/$BASE_REF" --shard "$SHARD/8""#],
         "{:?}",
         pull_request.run
     );
-    assert_eq!(push.env, ["BEFORE_SHA: ${{ github.event.before }}"]);
+    assert_eq!(
+        push.env,
+        [
+            "BEFORE_SHA: ${{ github.event.before }}",
+            "SHARD: ${{ matrix.shard }}"
+        ]
+    );
     assert!(
-        push.run
-            .iter()
-            .any(|line| line.contains(r#"bash scripts/gates/mutants-diff.sh --base "$BEFORE_SHA""#)),
+        push.run.iter().any(|line| line.contains(
+            r#"bash scripts/gates/mutants-diff.sh --base "$BEFORE_SHA" --shard "$SHARD/8""#
+        )),
         "{:?}",
         push.run
     );
     assert!(
-        push.run
-            .iter()
-            .any(|line| line.contains("bash scripts/gates/mutants-diff.sh --base HEAD~1")),
+        push.run.iter().any(|line| line
+            .contains(r#"bash scripts/gates/mutants-diff.sh --base HEAD~1 --shard "$SHARD/8""#)),
         "{:?}",
         push.run
     );
@@ -494,6 +505,22 @@ fn cis_mutants_job_runs_the_shared_diff_script() {
         "github.event_name == 'pull_request'"
     );
     assert_eq!(push.condition, "github.event_name == 'push'");
+    let shards = block(&lines(&ci), "  mutants:");
+    assert!(
+        shards.contains(&"        shard: [0, 1, 2, 3, 4, 5, 6, 7]"),
+        "the PR mutants job must enumerate all 8 0-based shards"
+    );
+
+    // Branch rules require a check named "Mutation tests", which the matrix
+    // jobs no longer carry.
+    let gate = block(&lines(&ci), "  mutants-gate:");
+    for line in [
+        "    name: Mutation tests",
+        "    needs: [changes, mutants]",
+        "    if: always()",
+    ] {
+        assert!(gate.contains(&line), "{line}: {gate:?}");
+    }
 
     let full = read(".github/workflows/mutants-full.yml");
     let full_job = steps(&block(&lines(&full), "  mutants:"));

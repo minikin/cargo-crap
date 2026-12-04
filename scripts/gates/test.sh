@@ -246,6 +246,21 @@ check "CI's base-ref diff mutates a committed change in the core: the diff holds
 check "CI's base-ref diff mutates a committed change in the core: replace * with + in double" \
     "1" "$(listed "$dir" "$copied" | grep -q 'crates/cargo-crap-core/src/lib.rs:.*replace \* with + in double' && echo 1 || echo 0)"
 
+# CI splits the diff over several runners.
+with_shim "$dir" bash scripts/gates/mutants-diff.sh --base main --shard 3/8
+check "a sharded run deals the diff round-robin" \
+    "1" "$(grep -q '^\[mutants\]\[--workspace\]\[--in-diff\]\[[^]]*\]\[--shard\]\[3/8\]\[--sharding\]\[round-robin\]$' <<< "$calls" && echo 1 || echo 0)"
+check "a sharded run exits 0" "0" "$status"
+# The shim accepts any flag, so the real cargo-mutants lists the shards:
+# together they hold every mutant of the diff, each once.
+whole="$(listed "$dir" "$copied" | grep -E '^[^ ]+\.rs:[0-9]+:' | sort)"
+dealt="$(for k in 0 1; do
+    (cd "$dir" && "$real_cargo" mutants --list --workspace --in-diff "$copied" \
+        --shard "$k/2" --sharding round-robin 2>&1) || echo "LISTING FAILED"
+done | grep -E '^([^ ]+\.rs:[0-9]+:|LISTING FAILED)' | sort)"
+check "two shards list every mutant of the diff once" "$whole" "$dealt"
+check "two shards list at least one mutant" "1" "$([ -n "$whole" ] && echo 1 || echo 0)"
+
 # Scenario: CI's base-ref diff with no source change measures nothing. The
 # commit below the branch changes src/, so a fallback to the last commits
 # would find something to mutate.
@@ -586,6 +601,12 @@ with_shim "$dir" bash scripts/gates/mutants-diff.sh --base main --jobs 4
 check "an extra argument is refused" "2" "$status"
 with_shim "$dir" bash scripts/gates/mutants-diff.sh --base ""
 check "an empty base ref is refused" "2" "$status"
+for refused in "--shard" "--shard 8/8" "--shard 0/0" "--shard x/8" "--shard 1/2 --shard 0/2" \
+    "--shard 99999/8" "--shard 9223372036854775808/8" "--iterate" "--base main --base main"; do
+    # shellcheck disable=SC2086 # each case is a list of words
+    with_shim "$dir" bash scripts/gates/mutants-diff.sh $refused
+    check "mutants-diff.sh $refused is refused" "2" "$status"
+done
 
 # A git whose `diff` fails, as a corrupt object store or a missing commit
 # makes it: the gate must fail, not report that nothing was measured.
