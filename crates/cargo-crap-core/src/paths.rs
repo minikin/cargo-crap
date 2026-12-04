@@ -1,7 +1,8 @@
 //! Path normalization and suffix matching shared by report consumers.
 
 use crate::entry::{ScopeDiagnostics, StrayFiles};
-use std::collections::{HashMap, HashSet};
+use std::cell::LazyCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
@@ -132,24 +133,132 @@ struct LexicalKey {
     parts: Vec<OsString>,
 }
 
-impl LexicalKey {
-    fn score(
-        &self,
-        source: &[OsString],
-    ) -> Option<usize> {
-        if source.ends_with(&self.parts) {
-            Some(self.parts.len())
-        } else if self.foreign && self.parts.ends_with(source) && !source.is_empty() {
-            Some(source.len())
-        } else {
-            None
-        }
-    }
-}
-
 struct Source {
     lookup: PathBuf,
     parts: Vec<OsString>,
+}
+
+/// How well a source fits a key, ordered so a better fit is greater.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Rank {
+    /// The source has exactly the key's components. A foreign key can set it too.
+    exact: bool,
+    /// Components the key and the source share.
+    depth: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Fit {
+    source: usize,
+    rank: Rank,
+}
+
+type Buckets<'a> = HashMap<&'a [OsString], Vec<usize>>;
+
+#[cfg(test)]
+thread_local! {
+    static HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Hashing a slice reads each of its components. Keeping that total linear
+/// in the input is the point of the index, so tests measure it here.
+fn hashed(parts: &[OsString]) -> &[OsString] {
+    #[cfg(test)]
+    HASHED.with(|count| count.set(count.get() + parts.len()));
+    parts
+}
+
+fn file<'a>(
+    buckets: &mut Buckets<'a>,
+    parts: &'a [OsString],
+    source: usize,
+) {
+    buckets.entry(hashed(parts)).or_default().push(source);
+}
+
+fn find<'m>(
+    buckets: &'m Buckets<'_>,
+    parts: &[OsString],
+) -> &'m [usize] {
+    buckets.get(hashed(parts)).map_or(&[], Vec::as_slice)
+}
+
+/// Sources indexed by their trailing component runs, so a key finds its
+/// fits without visiting every source. Each bucket is in ascending source
+/// order, which keeps tie membership in input order.
+struct SourceIndex<'a> {
+    sources: &'a [Source],
+    /// Trailing runs at the lengths some key has, and no others.
+    suffix: Buckets<'a>,
+    /// Whole sources, filled only when a foreign key can end with one.
+    whole: Buckets<'a>,
+    /// Lengths present in `whole`. A deep foreign key probes only these.
+    depths: BTreeSet<usize>,
+}
+
+impl<'a> SourceIndex<'a> {
+    fn new<'k>(
+        sources: &'a [Source],
+        keys: impl IntoIterator<Item = &'k LexicalKey>,
+    ) -> Self {
+        let mut key_depths = BTreeSet::new();
+        let mut foreign = false;
+        for key in keys {
+            key_depths.insert(key.parts.len());
+            foreign |= key.foreign;
+        }
+        let mut index = Self {
+            sources,
+            suffix: HashMap::new(),
+            whole: HashMap::new(),
+            depths: BTreeSet::new(),
+        };
+        for (i, source) in sources.iter().enumerate() {
+            let parts = &source.parts[..];
+            for &depth in key_depths.range(..=parts.len()) {
+                file(&mut index.suffix, &parts[parts.len() - depth..], i);
+            }
+            if foreign {
+                file(&mut index.whole, parts, i);
+                index.depths.insert(parts.len());
+            }
+        }
+        index
+    }
+
+    /// A source ending with the key fits with the key's length. A foreign
+    /// absolute key also fits a shorter, nonempty source that it ends with,
+    /// with the source's length.
+    fn fits(
+        &self,
+        key: &LexicalKey,
+    ) -> Vec<Fit> {
+        let parts = &key.parts[..];
+        let n = parts.len();
+        let mut fits: Vec<_> = find(&self.suffix, parts)
+            .iter()
+            .map(|&source| Fit {
+                source,
+                rank: Rank {
+                    exact: self.sources[source].parts.len() == n,
+                    depth: n,
+                },
+            })
+            .collect();
+        if key.foreign {
+            for &depth in self.depths.range(1..n) {
+                let shorter = find(&self.whole, &parts[n - depth..]);
+                fits.extend(shorter.iter().map(|&source| Fit {
+                    source,
+                    rank: Rank {
+                        exact: false,
+                        depth,
+                    },
+                }));
+            }
+        }
+        fits
+    }
 }
 
 impl PathIndex {
@@ -171,30 +280,33 @@ impl PathIndex {
         sources: &[Source],
         policy: TiePolicy,
     ) -> Assignment {
+        let index = LazyCell::new(|| SourceIndex::new(sources, self.lexical.keys()));
+        self.bind_with(sources, policy, |key| index.fits(key))
+    }
+
+    fn bind_with(
+        &self,
+        sources: &[Source],
+        policy: TiePolicy,
+        fits_of: impl Fn(&LexicalKey) -> Vec<Fit>,
+    ) -> Assignment {
         let mut candidates = vec![Vec::new(); sources.len()];
         let mut ties = Vec::new();
         for (key, group) in &self.lexical {
-            let mut fits: Vec<_> = sources
-                .iter()
-                .enumerate()
-                .filter_map(|(i, source)| {
-                    key.score(&source.parts)
-                        .map(|score| (i, (key.parts == source.parts, score)))
-                })
-                .collect();
+            let mut fits = fits_of(key);
             if policy == TiePolicy::Unmatched {
-                let best = fits.iter().map(|&(_, rank)| rank).max();
-                fits.retain(|&(_, rank)| Some(rank) == best);
+                let best = fits.iter().map(|fit| fit.rank).max();
+                fits.retain(|fit| Some(fit.rank) == best);
                 if fits.len() > 1 {
                     ties.push(Tie {
                         keys: group.clone(),
-                        sources: fits.iter().map(|&(i, _)| i).collect(),
+                        sources: fits.iter().map(|fit| fit.source).collect(),
                     });
                     continue;
                 }
             }
-            for (i, (_, score)) in fits {
-                candidates[i].push((score, key.foreign, group));
+            for fit in fits {
+                candidates[fit.source].push((fit.rank.depth, key.foreign, group));
             }
         }
         let bindings = sources
@@ -238,6 +350,20 @@ pub fn assign(
     keys: &[&Path],
     policy: TiePolicy,
 ) -> Assignment {
+    let (index, inputs) = native_inputs(sources, keys);
+    let mut result = index.bind(&inputs, policy);
+    for tie in &mut result.ties {
+        tie.keys.sort_by_key(|&i| keys[i].as_os_str());
+        tie.sources.sort_by_key(|&i| sources[i].as_os_str());
+    }
+    result.ties.sort_by_key(|tie| keys[tie.keys[0]].as_os_str());
+    result
+}
+
+fn native_inputs(
+    sources: &[&Path],
+    keys: &[&Path],
+) -> (PathIndex, Vec<Source>) {
     let mut index = PathIndex::default();
     for (i, &path) in keys.iter().enumerate() {
         let real = path
@@ -260,13 +386,7 @@ pub fn assign(
             parts: native_parts(path),
         })
         .collect();
-    let mut result = index.bind(&inputs, policy);
-    for tie in &mut result.ties {
-        tie.keys.sort_by_key(|&i| keys[i].as_os_str());
-        tie.sources.sort_by_key(|&i| sources[i].as_os_str());
-    }
-    result.ties.sort_by_key(|tie| keys[tie.keys[0]].as_os_str());
-    result
+    (index, inputs)
 }
 
 fn drive_absolute(path: &str) -> bool {
@@ -294,6 +414,15 @@ pub fn assign_by_key(
     keys: &[&str],
     policy: TiePolicy,
 ) -> Assignment {
+    let (index, inputs) = portable_inputs(cwd, sources, keys);
+    index.bind(&inputs, policy)
+}
+
+fn portable_inputs(
+    cwd: &Path,
+    sources: &[&str],
+    keys: &[&str],
+) -> (PathIndex, Vec<Source>) {
     let mut index = PathIndex::default();
     for (i, key) in keys.iter().enumerate() {
         let path = key.replace('\\', "/");
@@ -321,7 +450,7 @@ pub fn assign_by_key(
             }
         })
         .collect();
-    index.bind(&inputs, policy)
+    (index, inputs)
 }
 
 #[cfg(test)]
@@ -1207,6 +1336,158 @@ mod tests {
                 }
                 prop_assert_eq!(bound, expected);
             }
+        }
+    }
+
+    /// The quadratic matcher the suffix index replaced, kept as the oracle.
+    fn scan_fits(sources: &[Source]) -> impl Fn(&LexicalKey) -> Vec<Fit> + '_ {
+        move |key| {
+            sources
+                .iter()
+                .enumerate()
+                .filter_map(|(i, source)| {
+                    let score = if source.parts.ends_with(&key.parts) {
+                        Some(key.parts.len())
+                    } else if key.foreign
+                        && key.parts.ends_with(&source.parts)
+                        && !source.parts.is_empty()
+                    {
+                        Some(source.parts.len())
+                    } else {
+                        None
+                    };
+                    score.map(|depth| Fit {
+                        source: i,
+                        rank: Rank {
+                            exact: key.parts == source.parts,
+                            depth,
+                        },
+                    })
+                })
+                .collect()
+        }
+    }
+
+    fn shared_name_path() -> impl Strategy<Value = String> {
+        (
+            prop::collection::vec(prop::sample::select(vec!["a", "b", "src", "pkg"]), 0..5),
+            prop::sample::select(vec!["index.ts", "mod.rs"]),
+        )
+            .prop_map(|(dirs, name)| dirs.into_iter().chain([name]).collect::<Vec<_>>().join("/"))
+    }
+
+    fn shared_name_inputs() -> impl Strategy<Value = (Vec<String>, Vec<String>)> {
+        (
+            prop::collection::vec((shared_name_path(), 0u8..3), 0..24),
+            prop::collection::vec((shared_name_path(), 0u8..6), 0..24),
+        )
+            .prop_map(|(sources, keys)| {
+                let sources = sources
+                    .into_iter()
+                    .map(|(path, kind)| match kind {
+                        0 => path,
+                        1 => format!("./{path}"),
+                        _ => ".".to_owned(),
+                    })
+                    .collect();
+                let keys = keys
+                    .into_iter()
+                    .map(|(path, kind)| match kind {
+                        0 => path,
+                        1 => format!("./{path}"),
+                        2 => format!("/{path}"),
+                        3 => format!(r"D:\{}", path.replace('/', r"\")),
+                        4 => format!("ci/{path}"),
+                        _ => format!("/ci/{path}"),
+                    })
+                    .collect();
+                (sources, keys)
+            })
+    }
+
+    proptest! {
+        #[test]
+        fn the_suffix_index_agrees_with_a_full_scan((sources, keys) in shared_name_inputs()) {
+            let src: Vec<_> = sources.iter().map(String::as_str).collect();
+            let raw: Vec<_> = keys.iter().map(String::as_str).collect();
+            let native_sources: Vec<_> = src.iter().map(Path::new).collect();
+            let native_keys: Vec<_> = raw.iter().map(Path::new).collect();
+            for (index, inputs) in [
+                portable_inputs(Path::new("."), &src, &raw),
+                native_inputs(&native_sources, &native_keys),
+            ] {
+                for policy in [TiePolicy::PerSource, TiePolicy::Unmatched] {
+                    prop_assert_eq!(
+                        index.bind(&inputs, policy),
+                        index.bind_with(&inputs, policy, scan_fits(&inputs))
+                    );
+                }
+            }
+        }
+    }
+
+    fn component_work(
+        sources: &[String],
+        keys: &[String],
+    ) -> usize {
+        let src: Vec<_> = sources.iter().map(String::as_str).collect();
+        let raw: Vec<_> = keys.iter().map(String::as_str).collect();
+        HASHED.with(|count| count.set(0));
+        let assignment = assign_by_key(Path::new("."), &src, &raw, TiePolicy::Unmatched);
+        let bound_per_source = usize::from(!raw.is_empty());
+        assert!(
+            assignment
+                .bindings
+                .iter()
+                .all(|bound| bound.len() == bound_per_source)
+        );
+        HASHED.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn matching_hashes_only_the_suffix_lengths_the_keys_need() {
+        let n = 200;
+        let dense: Vec<_> = (0..n)
+            .map(|i| format!("packages/p{i}/src/index.ts"))
+            .collect();
+        // Four components filed and four looked up per path. Indexing every
+        // trailing run would file ten per source.
+        let work = component_work(&dense, &dense);
+        assert!((1..=8 * n).contains(&work), "dense: {work}");
+        let named: Vec<_> = (0..n)
+            .map(|i| format!("packages/p{i}/src/a/b/f{i}.ts"))
+            .collect();
+        let basenames: Vec<_> = (0..n).map(|i| format!("f{i}.ts")).collect();
+        let work = component_work(&named, &basenames);
+        assert!((1..=2 * n).contains(&work), "sparse: {work}");
+        let length = 4_000;
+        let deep = (0..length)
+            .map(|i| format!("/d{i}"))
+            .chain(["/src/index.ts".to_owned()])
+            .collect::<String>();
+        // The key is hashed once and probed at the one source length below
+        // it, not at each of its shorter suffixes.
+        let work = component_work(&["src/index.ts".to_owned()], &[deep]);
+        assert!((1..=length + 6).contains(&work), "deep: {work}");
+        assert_eq!(component_work(&dense, &[]), 0);
+    }
+
+    #[test]
+    fn windows_spellings_match_by_component_and_case() {
+        let sources = [r"pkg\Win\src\Index.ts", "pkg/win/src/index.ts"];
+        let keys = [
+            r"Win/src\Index.ts",
+            r"win\src/index.ts",
+            r"D:\ci/pkg\Win/src\Index.ts",
+            "WIN/src/index.ts",
+            r"src\index.ts",
+        ];
+        for policy in [TiePolicy::PerSource, TiePolicy::Unmatched] {
+            let a = assign_by_key(Path::new("."), &sources, &keys, policy);
+            assert_eq!(a.bindings, [vec![2], vec![1]], "{policy:?}");
+            assert_eq!(a.ties, [], "{policy:?}");
+            let d = a.diagnostics(&sources.map(Path::new), &keys.map(Path::new));
+            assert_eq!(d.lcov_only.count, 3, "{policy:?}");
         }
     }
 }

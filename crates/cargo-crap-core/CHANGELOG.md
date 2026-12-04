@@ -4,6 +4,15 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ## [Unreleased]
 
+### Changed
+
+- `paths::assign` and `paths::assign_by_key` index sources by their trailing
+  path components instead of comparing every coverage key with every source.
+  The index holds only the suffix lengths the keys need and is not built when
+  every key resolves to a real file. In a release build, `assign_by_key` on
+  8,000 relative paths now takes about 7 ms instead of 300 ms or more (best of
+  7 runs). Bindings, tie groups and their order are unchanged.
+
 ## [0.3.0] - 2026-12-02
 
 ### Changed
