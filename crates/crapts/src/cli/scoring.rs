@@ -1249,6 +1249,22 @@ mod baseline_tests {
     }
 
     #[test]
+    fn repeated_rows_from_a_failing_path_keep_the_single_row_error() {
+        let d = tree();
+        let long = format!("src/{}.ts", "a".repeat(300));
+        let later = format!("src/{}.ts", "b".repeat(300));
+        let error = |rows: &[(&str, &str)]| prepared(d.path(), rows, &[]).unwrap_err().to_string();
+        let single = error(&[(&long, "lost"), (&later, "also")]);
+        let repeated = error(&[
+            (&long, "lost"),
+            (&later, "also"),
+            (&long, "again"),
+            (&later, "too"),
+        ]);
+        assert_eq!(repeated, single);
+    }
+
+    #[test]
     fn a_failed_scope_lookup_is_an_input_error_not_a_removal() {
         let d = tree();
         let long = format!("src/{}.ts", "a".repeat(300));
