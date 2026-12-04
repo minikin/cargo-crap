@@ -30,7 +30,7 @@ An `over` verdict passes the gate by default. `fail-changed-over = true` in `.cr
 
 ## Acceptance Tests
 
-Run the real `crapts` binary unless a scenario names a library call. Use an isolated temporary Git repository, captured stdout and stderr, and an empty environment for GitHub link variables, colour overrides and `COLUMNS`, as Specs 53 and 54 do. Set `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` to empty files unless a scenario configures Git. Cases that need symbolic links, the executable bit or a `PATH` without Git run on Unix only, as Spec 50's symbolic-link cases do. In expected strings, JSON escapes such as `\u2192` denote the decoded Unicode character and `LF` denotes one final newline.
+Run the real `crapts` binary unless a scenario names a library call. Use an isolated temporary Git repository, captured stdout and stderr, and an empty environment for GitHub link variables, colour overrides and `COLUMNS`, as Specs 53 and 54 do. Set `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` to empty files unless a scenario configures Git. Cases that need symbolic links, the executable bit, a `PATH` without Git or a filter command (`tr`, `sed`) run on Unix only, as Spec 50's symbolic-link cases do. In expected strings, JSON escapes such as `\u2192` denote the decoded Unicode character and `LF` denotes one final newline.
 
 **Notation.** `fn name(k)` is a top-level `export function name(x: number) {` followed by `k - 1` lines `if (x === i) return i` (with `i` from 1), then `return 0` and `}`. Its CC is `k`. Unless a scenario says otherwise, `cov.info` is LCOV that lists every head source line of every scanned file with count 0, so every row has 0% coverage and CRAP `k^2 + k`: 2 for CC 1, 6 for CC 2, 30 for CC 5, 42 for CC 6, 110 for CC 10, 132 for CC 11 and 156 for CC 12. The threshold is the default 30.
 
@@ -350,6 +350,116 @@ Then  the only hunk is (3,1,3,1)
 And   the base bytes of src/five.ts at B equal the committed blob byte for byte
 ```
 
+In working copies below, `CR` and `LF` denote single bytes.
+
+### Scenario Outline: Hunks count the working-tree lines when a clean filter splits a line
+
+```gherkin
+Given src/five.ts has the five lines "a" through "e" at B, the repository config sets core.autocrlf=false,
+      and <attributes> assigns the filter driver <driver>
+And   the repository config sets that driver's clean command to tr '\015' '\012', <config>
+And   the working copy is "a" CR "A" LF "b" LF "c" LF "d" LF "e" LF "f" LF, <state>
+When  the reader lists the changes and reads the hunks of src/five.ts
+Then  the hunks are exactly (1,0,1,1) and (5,0,6,1)
+
+Examples:
+| attributes                                           | driver      | config                                              | state                              |
+| .gitattributes "*.ts -text filter=cr" at B           | cr          | with nothing else                                   | unstaged                           |
+| .gitattributes "*.ts -text filter=cr" at B           | cr          | with nothing else                                   | committed on feat after B          |
+| .gitattributes "*.ts -text filter=cr" at B           | cr          | with nothing else                                   | after git rm --cached src/five.ts  |
+| .gitattributes "*.ts -text filter=set" at B          | set         | with nothing else                                   | unstaged                           |
+| .gitattributes "*.ts -text filter=unset" at B        | unset       | with nothing else                                   | unstaged                           |
+| .gitattributes "*.ts -text filter=unspecified" at B  | unspecified | with nothing else                                   | unstaged                           |
+| .gitattributes "*.ts -text filter=a=b" at B          | a=b         | written as the section [filter "a=b"]               | unstaged                           |
+| .gitattributes "*.ts -text filter=cr" at B           | cr          | and GIT_CONFIG names an empty file                  | unstaged                           |
+| .gitattributes "*.ts -text filter=cr" at B           | cr          | plus a section [filter "\xff\xfe"] with clean = cat | unstaged                           |
+| core.attributesFile holding "src/*.ts -text filter=cr" and no .gitattributes | cr | with nothing else                         | unstaged                           |
+```
+
+Git counts "a" CR "A" as two cleaned lines, so plain `git diff` reports (1,0,2,1) and (5,0,7,1), one line past the bytes on disk. The base count 0 places the inserted "A" after base line 1.
+
+### Scenario Outline: Hunks compare the stored base with the converted working tree
+
+```gherkin
+Given src/five.ts at B stored as <stored>, and <setup>
+When  the working copy holds <working> and the reader reads the hunks of src/five.ts
+Then  the hunks are exactly <hunks>
+
+Examples:
+| stored                              | setup                                                                         | working                                          | hunks |
+| " a" through " e", one space indent | .gitattributes "*.ts -text filter=tab" at B, filter.tab.clean tr '\011' ' '   | "\ta" through "\te", line 3 "\tC"                | (3,1,3,1) |
+| "a" through "e", CRLF endings       | core.autocrlf=true set after B and no attributes                              | the same CRLF lines, line 3 "C"                  | (3,1,3,1) |
+| " a" through " e", one space indent | .gitattributes "*.ts -text filter=ind" at B, filter.ind.clean sed 's/^/ /'    | "a" through "e", line 3 "C"                      | (3,1,3,1) |
+| "a" through "e"                     | .gitattributes "*.ts -text filter=dbg" at B, filter.dbg.clean sed '/DEBUG/d'  | "a" "DEBUG" "b" "C" "d" "e", each LF-ended        | (3,1,4,1) |
+| "a" through "e"                     | .gitattributes "*.ts -text filter=cr" at B, filter.cr.clean tr '\015' '\012'  | "a" CR "c" LF "d" LF "e" LF                      | (2,1,1,1) |
+| "a" through "e"                     | .gitattributes "*.ts -text filter=cr" at B, filter.cr.clean tr '\015' '\012'  | "a" CR "b" LF "c" LF "e" LF                      | (4,1,2,0) |
+| "a" through "e"                     | .gitattributes "*.ts -text filter=absent" at B and no filter.absent key       | line 3 "C"                                       | (3,1,3,1) |
+| "a" through "e"                     | .gitattributes "*.ts -text filter=cr" at B, then filter.cr.clean set to exit 1 | "a" CR "A" LF "b" LF "c" LF "d" LF "e" LF "f" LF | (1,1,1,1) and (5,0,6,1) |
+| "a" through "e", LF endings         | core.autocrlf=true, then core.safecrlf=true after B                           | "a" CRLF, then "b" "C" "d" "e" LF-ended          | (3,1,3,1) |
+```
+
+The first three rows must not report a line the user did not edit: the rejected fix reported every line in the first two, and converting the base as well would in the third. In the "a" CR "c" row the deleted "b" lay inside the working-tree line "a" CR "c", so that line counts as changed. A driver that fails and is not required converts nothing, so its row compares the stored blob with the raw bytes, as `git add` would store them. In the second row the index copy holds CR, so Git keeps the CRLF endings that `hash-object` alone would convert.
+
+### Scenario Outline: Hunks align the working tree with the head Git compared
+
+```gherkin
+Given src/five.ts has the five lines "a" through "e" at B under .gitattributes "*.ts -text filter=cr"
+And   the working copy is "a" CR "A" LF "b" LF "c" LF "d" LF "e" LF "f" LF, and <setup>
+When  the reader lists the changes and reads the hunks of src/five.ts
+Then  the hunks are exactly <hunks>
+
+Examples:
+| setup                                                                                                         | hunks                   |
+| staged with no clean command and stat-clean in the index, then filter.cr.clean set to tr '\015' '\012'        | (1,1,1,1) and (5,0,6,1) |
+| staged under filter.cr.clean tr '\015' '\012' and stat-clean in the index, then filter.cr.clean set to cat    | (1,0,1,1) and (5,0,6,1) |
+| filter.cr.clean tr '\015' '\012', and .gitattributes deleted from the working tree but still in the index    | (1,0,1,1) and (5,0,6,1) |
+```
+
+Git diffs a stat-clean index entry as staged, so the first two rows number the staged blob, and in the third Git reads the attributes from the index. A fresh conversion of the working tree would number other lines than Git did: (5,0,5,1) in the first row, (1,0,2,1) and (5,0,7,1) in the other two.
+
+### Scenario: A staged new file counts its working-tree lines
+
+```gherkin
+Given src/five.ts at B under .gitattributes "*.ts -text filter=cr" with filter.cr.clean tr '\015' '\012'
+And   a new file src/six.ts holding "a" CR "A" LF "b" LF, added to the index
+When  the reader lists the changes and reads the hunks of src/six.ts
+Then  src/six.ts is Added, not untracked, and its hunks are exactly (0,0,1,2)
+```
+
+### Scenario: The reader runs no smudge command and leaves the object store unchanged
+
+```gherkin
+Given the "a" CR "A" working copy under .gitattributes "*.ts -text filter=cr" with filter.cr.clean tr '\015' '\012'
+And   filter.cr.smudge set to a command that creates a marker file outside the worktree, and filter.cr.required true
+When  the reader lists changes, reads the hunks and reads the base bytes of src/five.ts
+Then  the marker file does not exist
+And   the files under the repository's object directory are the same before and after
+```
+
+### Scenario Outline: Changes without two regular sides keep Git's hunks under a filter attribute
+
+```gherkin
+Given .gitattributes "* filter=cr" at B with filter.cr.clean tr '\015' '\012', and <change>
+When  the reader reads the hunks of that change
+Then  the hunks are exactly (1,1,1,1)
+
+Examples:
+| change                                                         |
+| a symbolic link src/link.ts retargeted from five.ts to six.ts  |
+| a gitlink src/vendor whose recorded commit changed             |
+```
+
+### Scenario: Remapping keeps every edited working-tree line and adds only lines that hold an edit
+
+```gherkin
+Given any hunks over converted head lines and any alignment hunks between raw and converted head lines
+When  the hunks are mapped onto raw lines
+Then  an alignment whose every hunk has equal counts on both sides returns the hunks unchanged
+And   every raw line holding an added converted line lies in a returned hunk
+And   every returned raw line holds an added converted line or a deletion point,
+      or lies in an alignment hunk with unequal counts that does
+```
+
 ### Scenario: The reader output ignores user Git configuration
 
 ```gherkin
@@ -361,6 +471,8 @@ When  the reader lists changes, reads hunks and reads base bytes from a subdirec
 Then  every result equals the result with empty Git configuration
 And   the returned path is unquoted, relative to the repository root and spelled as committed
 ```
+
+Clean filters and line-ending settings are not diff settings. They decide the form Git stores, and the reader applies them as Git does, through "Hunks compare the stored base with the converted working tree".
 
 ### Scenario: The core Git reader needs no parser or Git library
 
@@ -469,6 +581,79 @@ Examples:
 | src/a.ts, binary at B, replaced by text with fn fresh(6)     | the only entry is src/a.ts::fresh, new with verdict fail, and removed is empty | 1 |
 | src/a.ts with fn gone(3) at B replaced by the binary bytes   | entries is empty, removed lists src/a.ts::gone and the report has no row from src/a.ts | 0 |
 ```
+
+### Scenario Outline: A clean filter that splits a line keeps the hunk over the new function
+
+```gherkin
+Given the repository with .gitattributes "*.ts -text filter=cr" at B and filter.cr.clean tr '\015' '\012'
+And   a working tree that replaces the LF ending line 1 of src/app.ts with a CR and appends, as one line,
+      "export function fresh(x: number) { if (x === 1) return 1; if (x === 2) return 2; if (x === 3) return 3; if (x === 4) return 4; if (x === 5) return 5; return 0 }"
+And   that edit is <state>
+When  I run the command with --fail-changed
+Then  the only changed entry is src/app.ts::fresh with change new, line 19, verdict fail
+      and reason "new function, CRAP 42.0 above 30"
+And   the process exits 1
+
+Examples:
+| state                                          |
+| unstaged                                       |
+| committed on feat                              |
+| left untracked by git rm --cached src/app.ts   |
+```
+
+This is the #186 repro: Git places the one-line function one line past the end of the file, so today the run exits 0 with no entry.
+
+### Scenario Outline: A class rename under a line-ending or content conversion leaves unchanged methods out of the gate
+
+```gherkin
+Given src/k.ts at B with "class A {", "  m() { return 1 }", "  n() { return 1 }" and "}" stored as <stored>, and <setup>
+And   the working tree holds those lines as <working> with the first line changed to "class B {", or to "class B" VT "{" in the last row
+When  I run the command with --fail-changed
+Then  changed.entries is empty, counts.touched is 0, removed lists A::m and A::n and the process exits 0
+
+Examples:
+| stored     | setup                                                                       | working                              |
+| LF lines   | .gitattributes "*.ts -text filter=tab" at B, filter.tab.clean tr '\011' ' ' | each "  " indent written as two tabs |
+| CRLF lines | core.autocrlf=true set after B and no attributes                            | CRLF lines                           |
+| LF lines   | .gitattributes "*.ts text filter=vt" at B, filter.vt.clean tr '\013' '\012' | CRLF lines                           |
+```
+
+In the last row the filter splits the declaration at the VT and `text` drops every CR, so the working tree and the head Git compared differ in one line and in the CR of the others. The CR differences must not spread the hunk over the methods.
+
+### Scenario: Line endings that differ only in CR keep the hunk over the new function
+
+```gherkin
+Given the repository with .gitattributes "*.ts text" at B and src/app.ts holding three lines "// c" and then
+      "export function keep(x: number) { return x }"
+And   a working tree that writes "// c" CRLF, then the one-line fresh function of the clean-filter scenario CRLF,
+      then "// c" LF, "// c" CRLF and the keep line LF
+When  I run the command with --fail-changed
+Then  the only changed entry is src/app.ts::fresh with change new, line 2, verdict fail
+      and reason "new function, CRAP 42.0 above 30"
+And   the process exits 1
+```
+
+### Scenario: A relative TMPDIR works from a subdirectory
+
+```gherkin
+Given the unstaged edit of "A clean filter that splits a line keeps the hunk over the new function"
+And   TMPDIR set to the relative path ../../tmp, which names an empty directory beside the repository
+When  I run the command from src with --coverage ../cov.info --fail-changed
+Then  the only changed entry is app.ts::fresh at line 19 and the process exits 1
+And   the temporary directory is empty afterwards
+```
+
+### Scenario: An edit that the clean filter removes selects nothing
+
+```gherkin
+Given the repository with .gitattributes "*.ts -text filter=dbg" at B and filter.dbg.clean sed '/DEBUG/d'
+And   a working tree that inserts "  if (x === 99) return 99 // DEBUG" as the second line of hot
+When  I run the command with --fail-changed
+Then  changed.entries, removed and skipped are empty and counts.touched is 0
+And   the report row for src/app.ts::hot has cyclomatic 7 and the process exits 0
+```
+
+Git would commit no change to `src/app.ts`, so the gate selects none, while the ordinary report scores the bytes on disk.
 
 ### Matching base and head rows
 
@@ -931,6 +1116,7 @@ Examples:
 | a --depth 1 --no-single-branch clone whose main and feat share no fetched commit | origin/main | shallow clone, fetch-depth: 0 and git fetch --deepen |
 | the repository during a merge that left src/app.ts conflicted     | main   | src/app.ts and unresolved merge |
 | the same merge with src/app.ts resolved to valid TypeScript in the working tree but not staged | main | src/app.ts and unresolved merge |
+| the repository with .gitattributes "*.ts -text filter=req" at B, then filter.req.clean set to exit 1, filter.req.required true and an edit to src/app.ts | main | src/app.ts and clean filter 'req' failed |
 | the repository with PATH lacking a git executable                 | main   | git executable not found |
 | a repository with no commit on its current branch                 | main   | HEAD has no commit |
 ```
@@ -1294,6 +1480,15 @@ Each scenario's assertions are proved at the layer that implements them. T5 prov
   Scenarios: _A PR comment leads with the changed section directly after the marker_, _The text report shows failures first, then the removed and skipped summary_, _A run with no touched rows says so in every text format_, _The PR comment caps the changed table at 25 rows_, _The whole PR comment fits the 65,536-unit comment limit_, _A PR comment that cannot fit even without changed rows exits 2_, _GitHub annotates failing changed rows by gate setting_, _Summary mode keeps a one-line changed result_, _Text formats show the touched rows the gate did not judge_, _The Shields badge shows current scores while the changed gate still trips_.
   Tests: acceptance in `crates/crapts/tests/changed.rs`, unit tests for row order, pluralization and UTF-16 counting in `section.rs`.
 
+- [x] **T11 - Core reader: hunks against the converted head, numbered on the lines on disk.** Needs: T2.
+  Take a tracked change's hunks from `git diff <base>`, rebuild the head that diff compared from the base blob and the patch, diff a reconciled pair's base blob against its head hashed in a temporary object directory, map the head numbers through the alignment diff, and drop the `--no-index` path for reconciled pairs.
+  Scenarios: _Hunks count the working-tree lines when a clean filter splits a line_, _Hunks compare the stored base with the converted working tree_, _Hunks align the working tree with the head Git compared_, _A staged new file counts its working-tree lines_, _The reader runs no smudge command and leaves the object store unchanged_, _Changes without two regular sides keep Git's hunks under a filter attribute_, _Remapping keeps every edited working-tree line and adds only lines that hold an edit_, and the existing hunk and configuration scenarios unchanged.
+  Tests: integration in `crates/cargo-crap-core/tests/git.rs` (filter cases Unix only), unit tests and the remapping property in `git.rs`, the two MSRV steps of T1.
+
+- [x] **T12 - crapts cases and records for converted hunks.** Needs: T11, T8.
+  Scenarios: _A clean filter that splits a line keeps the hunk over the new function_, _A class rename under a line-ending or content conversion leaves unchanged methods out of the gate_, _Line endings that differ only in CR keep the hunk over the new function_, _A relative TMPDIR works from a subdirectory_, _An edit that the clean filter removes selects nothing_, the new row of _Git failures exit 2 before the report is opened_.
+  Tests: acceptance in `crates/crapts/tests/changed.rs`. Update `CLAUDE.md` and both CHANGELOGs.
+
 - [x] **T13 - The fail-changed-over setting and the section's failure count.** Needs: T9.
   Add the config key to `cli/settings.rs` and `--print-config`, capture it in `ChangedSection`, and count `over` in `failures()` when set.
   Scenarios: _fail-changed-over counts an over verdict as a changed failure_, _An edit that lowers a score that stays above the threshold fails under fail-changed-over_, _Under fail-changed-over the changed gate is the threshold over every judged touched row_, _fail-changed-over is a config-only boolean_, the new row of _The changed gate trips only when it is requested_.
@@ -1320,10 +1515,23 @@ Each scenario's assertions are proved at the layer that implements them. T5 prov
 | `Repo::is_dirty(&self) -> Result<bool, GitError>` | True when `git status --porcelain=v1 -z --untracked-files=normal` prints anything. |
 | `Repo::merge_base(&self, rev: &CommitId, head: &CommitId) -> Result<MergeBase, GitError>` | `MergeBase { commit, count, shallow }` from `git merge-base`, `git merge-base --all` and `git rev-parse --is-shallow-repository`. Exit 1 yields `GitError::ShallowHistory` (with the `fetch-depth: 0` and `git fetch --deepen=<n>` hint) in a shallow clone and `GitError::UnrelatedHistories` otherwise. |
 | `Repo::unmerged(&self) -> Result<Vec<PathBuf>, GitError>` | `git ls-files --unmerged -z`: the distinct paths with an index stage above 0, sorted. It reads the index, so a resolution written to the working tree but not staged is still reported. |
-| `Repo::changes(&self, base: &CommitId) -> Result<Vec<Change>, GitError>` | `git diff --find-renames=50% --raw -z <base> --` and `git ls-files --others --exclude-standard -z`. `Change` carries `status` (`Added`, `Modified`, `Renamed`, `Deleted`, `TypeChanged`), optional old and new `Side { path, mode, binary }` with repository-relative paths, and `untracked`. A side is binary when the first 8000 bytes of its own content hold a NUL: the blob at `base` for the old side, the working-tree file for the new side. A `Deleted` record and an untracked file at the same path, both regular, become one `Modified` change with `untracked` true. A raw `U` record is a `GitError`, since the caller has already refused unmerged entries. |
-| `Repo::hunks(&self, base: &CommitId, change: &Change) -> Result<Vec<Hunk>, GitError>` | `git diff --find-renames=50% --diff-algorithm=myers --no-indent-heuristic --text -U0 --inter-hunk-context=0 <base> -- <old> <new>`. Both paths go in the pathspec, since with the new path alone Git reports a renamed file as added. `--text` keeps a `binary` or `-diff` attribute from hiding the hunks of a pair whose two sides are text. For a reconciled change the base blob is written to a temporary file and compared with the working-tree file through `git diff --no-index` with the same flags, where exit 1 means a difference. For an added untracked file the caller treats every line as added and does not call this. `Hunk { base_start, base_count, head_start, head_count }`, an omitted count read as 1. |
+| `Repo::changes(&self, base: &CommitId) -> Result<Vec<Change>, GitError>` | `git diff --find-renames=50% --raw -z <base> --` and `git ls-files --others --exclude-standard -z`. `Change` carries `status` (`Added`, `Modified`, `Renamed`, `Deleted`, `TypeChanged`), optional old and new `Side { path, mode, binary }` with repository-relative paths, and `untracked`. A side is binary when the first 8000 bytes of its own content hold a NUL: the blob at `base` for the old side, the working-tree file for the new side. A `Deleted` record and an untracked file at the same path, both regular, become one `Modified` change with `untracked` true. A raw `U` record is a `GitError`, since the caller has already refused unmerged entries. The listing is Git's own comparison, the one `hunks` reads: the stored base against the staged blob of a stat-clean index entry, and otherwise against the working tree after the to-repository conversion at each path. An edit that a clean filter removes is no change. |
+| `Repo::hunks(&self, base: &CommitId, change: &Change) -> Result<Vec<Hunk>, GitError>` | A change in the index with a regular new side and no old side or a regular one takes its hunks from `git diff --find-renames=50% --diff-algorithm=myers --no-indent-heuristic --text -U0 --inter-hunk-context=0 <base> -- <old> <new>`. Git compares the stored base with the staged blob when the index entry is stat-clean, and otherwise with the working tree after the to-repository conversion at the new path, reading attributes and line-ending state from the index as `git add` does, so `core.autocrlf` keeps the CRLF endings of a file whose index copy holds CR. The base numbers count the stored blob's lines and the head numbers count the lines of the head Git compared. That head is rebuilt from the stored base (`git cat-file blob <base>:<old>`, or nothing without an old side) and the patch, whose hunk bodies are read by their counts, with `\ No newline at end of file` dropping the line feed of the line before it. When the head and the working-tree bytes hold the same lines once a CR before a line feed is ignored, the hunks are returned as Git printed them. Otherwise both go through `git hash-object -w --no-filters --stdin` and the head numbers are mapped through the alignment diff of the raw head against the rebuilt head (table below). No tracked change runs `hash-object --path`. A reconciled pair has no index-aware diff, since its new side is not in the index: the working-tree bytes go through `git hash-object -w --stdin --path=<new>`, which converts them as `git add` would store a file the index does not hold, and the hunks are `git diff --diff-algorithm=myers --no-indent-heuristic --text -U0 --inter-hunk-context=0 <base>:<old> <converted head> --` with the output flags. When it has hunks, the bytes also go through `git hash-object -w --no-filters --stdin`, and when the two ids differ the head numbers are mapped through the alignment diff of the raw head against the converted head. Each hash command runs from `Repo::root` with `-c core.safecrlf=false`, with `GIT_OBJECT_DIRECTORY` set to a temporary directory under the absolute form of the system temporary directory, removed after the call, and `GIT_ALTERNATE_OBJECT_DIRECTORIES` set to the repository's object directory, so the repository's object store is unchanged. The alignment diff is `git diff` with the same flags plus `--ignore-cr-at-eol`, the raw head id, the head id and `--`, since line endings move no line and `--` keeps a root file named like an object id from being read as a path. Git resolves attributes, drivers and line-ending settings: the reader parses no `check-attr` output and lists no config key. A driver Git cannot find converts nothing. A driver that fails and is not required leaves the bytes unconverted. A required driver that fails is a `GitError` naming the command and its stderr. No smudge command runs. A tracked change without a regular new side, or with an old side that is not regular, takes the tracked command's hunks unmapped. Both paths go in the tracked pathspec, since with the new path alone Git reports a renamed file as added. An untracked file with no old side is compared with an empty temporary file through `git diff --no-index` with the same flags, where exit 1 means a difference, and the crapts caller treats every line of it as added instead of calling this. `--text` keeps a `binary` or `-diff` attribute from hiding the hunks of a pair whose two sides are text. `Hunk { base_start, base_count, head_start, head_count }`, an omitted count read as 1. |
 | `Repo::blob(&self, commit: &CommitId, path: &Path) -> Result<Vec<u8>, GitError>` | `git cat-file blob <commit>:<path>`, which applies no textconv or filter. |
 | `GitError` | `Display` names the failing command and its stderr, or the missing history. |
+
+The alignment diff compares the raw head (old) with the head the hunks number (new): the rebuilt head for a tracked change and the converted head for a reconciled pair. Below, "converted" names that head. A converted head position maps to raw lines as follows, walking both sorted hunk lists once.
+
+| Converted position | Raw lines |
+|---|---|
+| A line outside every alignment hunk | The raw line at the same offset, shifted by the count differences of the earlier alignment hunks |
+| A line inside an alignment hunk with equal counts | The raw line at the same position in that hunk |
+| A line inside an alignment hunk with unequal counts | Every raw line of that hunk |
+| A hunk with a nonzero head count | The raw range from the first to the last line its lines map to, or a deletion point at the alignment hunk's raw position when none maps |
+| A deletion point after line `k`, where `k` and `k + 1` lie in one alignment hunk with unequal counts | That hunk's raw lines, as changed lines |
+| Any other deletion point after line `k` | A deletion point after the last raw line `k` maps to, or before line 1 when `k` is 0 |
+
+Git process counts per call: a tracked change without hunks 1, with hunks 2 (1 without an old side), and with hunks whose head differs from the working tree in more than CR endings 5 (4 without an old side). A reconciled pair costs 2 without hunks, 3 with hunks and no conversion, and 4 with a conversion. The first call that needs a temporary object directory adds one `git rev-parse --git-path objects` per `Repo`. Only those calls write to the temporary directory. The implementation may batch the hashing with `--stdin-paths`.
 
 `CommitId` holds 40 or 64 lowercase hex digits, so SHA-256 repositories work. The crapts caller calls `unmerged` before `changes` and turns a nonempty result into the `unresolved merge` error, naming the paths, before reading any blob. A tree-to-working-tree diff cannot be trusted for this: it reports a resolved but unstaged file as an ordinary `M`.
 
@@ -1440,6 +1648,7 @@ Update the crapts and core sections of `CLAUDE.md` with the Git reader and the c
 - **Criss-cross history.** The re-derived requirements asked for an explicit base or an error with several best merge bases. This spec uses Git's choice and records `merge_base_count`.
 - **Head coverage provenance.** The gate cannot detect coverage produced from different source than the scored working tree, and `head.dirty = false` does not establish where the coverage came from. Spec 58 accepts caller-supplied coverage and preserves tracked edits and untracked files, so no component guarantees provenance.
 - **Binary files under `--base`.** A changed file whose head side is binary is skipped and contributes no row, where a run without `--base` decodes it in ordinary mode.
+- **Clean conversion.** Hunks compare the stored base with the head `git diff` compares: the staged blob of a stat-clean index entry, or the working tree after the conversion Git applies at the head path. A clean filter changed after a file was staged therefore takes effect for that file only once its stat data changes or it is staged again. A reconciled pair is converted without the index, so a `.gitattributes` deleted from the working tree but still in the index does not apply to it, where `git add` would apply it. An edit that a clean filter removes is not a change, since Git would commit none. A base stored in a form the head path's conversion would now change, such as CRLF lines under a newly added `text` attribute, shows every line changed, as `git diff` and `git status` do. Paired rows are compared by fingerprints of the stored blob and the working-tree bytes, so a conversion that rewrites tokens, such as `ident` expanding `$Id$` inside a string, marks a paired row `modified`. Its verdict is `over` or `pass` unless its CC rose.
 
 ### Non-goals
 
