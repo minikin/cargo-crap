@@ -9,6 +9,7 @@ use crate::changed::verdict::{Edits, Inputs, Threshold, evaluate};
 use crate::coverage::{Coverage, CoverageUnit, read_coverage};
 use crate::discover::{Worktree, discover_probed};
 use crate::duplicates::Scan;
+use crate::pool;
 use crate::{Discovery, DiscoveryScope, FileAnalysis, GitLines, Mode};
 use cargo_crap_core::coverage::CoverageKind;
 use cargo_crap_core::delta::{CraptsBaseline, load_crapts_baseline};
@@ -135,20 +136,44 @@ fn read_inputs(
     Ok((coverage, baseline))
 }
 
-fn head_analysis(
+fn read_head(
     cwd: &Path,
     file: &Path,
+    capture: Capture,
+) -> Result<HeadAnalysis> {
+    let bytes = fs::read(cwd.join(file)).map_err(|e| InputError::at(file, e))?;
+    HeadAnalysis::read(file, bytes, Mode::Ordinary, capture)
+}
+
+/// Analyzes each file in `files` on the pool, or takes its strict analysis
+/// from `strict`, and returns them in the order of `files`. The warnings of
+/// the files read here go to `err` in that order, and the first file that
+/// fails ends the run with its error, as a serial loop would.
+fn analyze_heads<'f>(
+    cwd: &Path,
+    files: Vec<&'f PathBuf>,
     strict: &mut HashMap<PathBuf, HeadAnalysis>,
     capture: Capture,
+    workers: usize,
     err: &mut dyn Write,
-) -> Result<HeadAnalysis> {
-    if let Some(analysis) = strict.remove(file) {
-        return Ok(analysis);
+) -> Result<Vec<(&'f PathBuf, HeadAnalysis)>> {
+    let pending = files
+        .into_iter()
+        .map(|file| (file, strict.remove(file)))
+        .collect();
+    let analyzed = pool::ordered(workers, pending, |(file, taken)| match taken {
+        Some(head) => Ok((file, head, false)),
+        None => read_head(cwd, file, capture).map(|head| (file, head, true)),
+    });
+    let mut heads = Vec::new();
+    for result in analyzed {
+        let (file, head, read) = result?;
+        if read {
+            write_warnings(err, &head.file.warnings)?;
+        }
+        heads.push((file, head));
     }
-    let bytes = fs::read(cwd.join(file)).map_err(|e| InputError::at(file, e))?;
-    let analysis = HeadAnalysis::read(file, bytes, Mode::Ordinary, capture)?;
-    write_warnings(err, &analysis.file.warnings)?;
-    Ok(analysis)
+    Ok(heads)
 }
 
 struct Measurement {
@@ -171,6 +196,17 @@ fn capture_for(duplicates: Option<&DuplicateSettings>) -> Capture {
     capture(duplicates.map(|settings| settings.triage.enabled.value))
 }
 
+/// The discovered files, less the changed heads that a comparison skipped.
+fn scored_files<'f>(
+    files: &'f [PathBuf],
+    skipped: Option<&std::collections::BTreeSet<PathBuf>>,
+) -> Vec<&'f PathBuf> {
+    files
+        .iter()
+        .filter(|file| !skipped.is_some_and(|skipped| skipped.contains(*file)))
+        .collect()
+}
+
 fn measure(
     cwd: &Path,
     missing: MissingCoveragePolicy,
@@ -190,12 +226,9 @@ fn measure(
     let mut files = Vec::with_capacity(discovery.files.len());
     let mut prints = Vec::new();
     let mut sources = HashMap::new();
+    let scored = scored_files(&discovery.files, skipped);
     let capture = capture_for(duplicates);
-    for file in &discovery.files {
-        if skipped.is_some_and(|skipped| skipped.contains(file)) {
-            continue;
-        }
-        let head = head_analysis(cwd, file, &mut strict, capture, err)?;
+    for (file, head) in analyze_heads(cwd, scored, &mut strict, capture, pool::workers(), err)? {
         if let Some(bytes) = head.source {
             sources.insert(file.clone(), bytes);
         }
@@ -920,14 +953,18 @@ mod tests {
         .unwrap();
         let mut heads = HashMap::from([(file.to_path_buf(), strict)]);
         fs::write(temp.path().join(file), "function replacement() {}").unwrap();
+        let file = file.to_path_buf();
         let mut warnings = Vec::new();
-        let cached = head_analysis(
+        let [(_, cached)] = analyze_heads(
             temp.path(),
-            file,
+            vec![&file],
             &mut heads,
             Capture::Excerpts,
+            4,
             &mut warnings,
         )
+        .unwrap()
+        .try_into()
         .unwrap();
         assert_eq!(cached.prints[0].location.name, "f");
         assert_eq!(cached.file.rows[0].name, "f");
@@ -936,19 +973,194 @@ mod tests {
             cached.source.as_deref(),
             Some(&b"function f() { debugger }"[..])
         );
-        let ordinary = head_analysis(
+        let [(_, ordinary)] = analyze_heads(
             temp.path(),
-            file,
+            vec![&file],
             &mut heads,
             Capture::Scores,
+            4,
             &mut warnings,
         )
+        .unwrap()
+        .try_into()
         .unwrap();
         assert_eq!(ordinary.prints, []);
         assert!(ordinary.source.is_none());
         assert_eq!(ordinary.file.rows[0].name, "replacement");
         assert_eq!(ordinary.file.rows[0].measured.signals.stubs, 0);
         assert_eq!(warnings, b"");
+    }
+
+    type Run = (
+        std::result::Result<Vec<(PathBuf, Vec<String>)>, String>,
+        String,
+    );
+
+    fn heads_on(
+        cwd: &Path,
+        files: &[PathBuf],
+        workers: usize,
+    ) -> Run {
+        let mut err = Vec::new();
+        // A strict analysis stands in for f06.ts. Its warning was never
+        // written for a strict head, and the disk copy is not read.
+        let strict = HeadAnalysis::read(
+            Path::new("f06.ts"),
+            b"const x; function strict6() { if (x) go() }".to_vec(),
+            Mode::Ordinary,
+            Capture::Scores,
+        )
+        .unwrap();
+        assert_eq!(strict.file.warnings.len(), 1);
+        let mut strict = HashMap::from([(PathBuf::from("f06.ts"), strict)]);
+        let heads = analyze_heads(
+            cwd,
+            files.iter().collect(),
+            &mut strict,
+            Capture::Scores,
+            workers,
+            &mut err,
+        );
+        let heads = heads
+            .map(|heads| {
+                heads
+                    .into_iter()
+                    .map(|(file, head)| {
+                        let names = head.file.rows.into_iter().map(|row| row.name);
+                        (file.clone(), names.collect())
+                    })
+                    .collect()
+            })
+            .map_err(|e| e.to_string());
+        (heads, String::from_utf8(err).unwrap())
+    }
+
+    #[test]
+    fn heads_keep_file_order_warnings_and_the_first_error_at_any_worker_count() {
+        let temp = tempfile::tempdir().unwrap();
+        let recoverable = |i| format!("const x; function kept{i}() {{ if (x) go() }}\n");
+        let files: Vec<PathBuf> = (0..24)
+            .map(|i| {
+                let file = PathBuf::from(format!("f{i:02}.ts"));
+                let bytes = match i {
+                    3 | 9 | 15 | 21 => recoverable(i).into_bytes(),
+                    // The earlier failure is the larger file, so the later
+                    // one is usually known first.
+                    12 => [&b"let a = 1;\n".repeat(100_000)[..], b"\xff"].concat(),
+                    18 => b"\xff".to_vec(),
+                    _ => format!("function f{i}() {{ return {i} }}").into_bytes(),
+                };
+                fs::write(temp.path().join(&file), bytes).unwrap();
+                file
+            })
+            .collect();
+
+        let (heads, warnings) = heads_on(temp.path(), &files, 1);
+        assert_eq!(heads.unwrap_err(), "f12.ts: invalid UTF-8 at byte 1100000");
+        let lines: Vec<_> = warnings.lines().collect();
+        assert_eq!(lines.len(), 2, "{warnings}");
+        assert!(lines[0].starts_with("warning: f03.ts: "), "{warnings}");
+        assert!(lines[1].starts_with("warning: f09.ts: "), "{warnings}");
+        for workers in [2, 4, 8, 32] {
+            assert_eq!(
+                heads_on(temp.path(), &files, workers),
+                heads_on(temp.path(), &files, 1),
+                "{workers} workers"
+            );
+        }
+
+        let clean: Vec<_> = files
+            .iter()
+            .filter(|file| !["f12.ts", "f18.ts"].contains(&file.to_str().unwrap()))
+            .cloned()
+            .collect();
+        let (heads, warnings) = heads_on(temp.path(), &clean, 1);
+        let heads = heads.unwrap();
+        assert_eq!(
+            heads.iter().map(|(file, _)| file).collect::<Vec<_>>(),
+            clean.iter().collect::<Vec<_>>()
+        );
+        assert_eq!(heads[0].1, ["f0"]);
+        assert_eq!(heads[3].1, ["kept3"]);
+        assert_eq!(heads[6].1, ["strict6"]);
+        let warned: Vec<_> = warnings
+            .lines()
+            .map(|line| &line["warning: ".len().."warning: f00.ts".len()])
+            .collect();
+        assert_eq!(warned, ["f03.ts", "f09.ts", "f15.ts", "f21.ts"]);
+        for workers in [2, 4, 8, 32] {
+            assert_eq!(
+                heads_on(temp.path(), &clean, workers),
+                (Ok(heads.clone()), warnings.clone()),
+                "{workers} workers"
+            );
+        }
+    }
+
+    fn cli_on(
+        cwd: &Path,
+        workers: usize,
+    ) -> (ExitCode, Vec<u8>, Vec<u8>) {
+        let args = ["--coverage", "hits.info", "--format", "json"].map(std::ffi::OsString::from);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = pool::with_workers(workers, || {
+            super::super::run(cwd, &args, &mut out, &mut err)
+        });
+        (code, out, err)
+    }
+
+    #[test]
+    fn a_run_on_many_workers_writes_what_a_run_on_one_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("src")).unwrap();
+        let mut lcov = Vec::new();
+        for i in 0..30 {
+            let file = format!("src/m{i:02}.ts");
+            let source = if i % 7 == 3 {
+                format!("const x; function kept{i}() {{ if (x) go() }}\n")
+            } else {
+                format!(
+                    "export function f{i}(a: number) {{\n  if (a > {i}) return 1\n  return 0\n}}\n"
+                )
+            };
+            fs::write(temp.path().join(&file), source).unwrap();
+            lcov.push(format!(
+                "SF:{file}\nDA:1,1\nDA:2,{}\nDA:3,1\nend_of_record\n",
+                i % 2
+            ));
+        }
+        fs::write(temp.path().join("hits.info"), lcov.concat()).unwrap();
+        let serial = cli_on(temp.path(), 1);
+        assert_eq!(serial.0, ExitCode::SUCCESS);
+        assert_eq!(
+            String::from_utf8_lossy(&serial.2)
+                .matches("warning: src/m")
+                .count(),
+            4
+        );
+        for workers in [4, 8] {
+            assert!(cli_on(temp.path(), workers) == serial, "{workers} workers");
+        }
+
+        fs::write(temp.path().join("src/m12.ts"), b"\xff").unwrap();
+        fs::write(temp.path().join("src/m20.ts"), b"\xff").unwrap();
+        let serial = cli_on(temp.path(), 1);
+        assert_eq!(serial.0, ExitCode::from(2));
+        assert_eq!(serial.1, b"");
+        let err = String::from_utf8(serial.2.clone()).unwrap();
+        assert!(
+            err.contains("src/m03.ts") && err.contains("src/m10.ts"),
+            "{err}"
+        );
+        assert!(
+            err.ends_with("src/m12.ts: invalid UTF-8 at byte 0\n"),
+            "{err}"
+        );
+        assert!(!err.contains("src/m17.ts"), "{err}");
+        for workers in [4, 8] {
+            assert!(cli_on(temp.path(), workers) == serial, "{workers} workers");
+        }
     }
 
     #[test]
