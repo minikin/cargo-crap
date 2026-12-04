@@ -102,6 +102,19 @@ class Scores(ActionTest):
                 self.assertEqual((out["crappy"], out["regressed"], out["changed"], out["status"]), ("1", "", "1", "0"))
                 self.assertFalse(any(a.startswith("--fail-") for a in self.calls()[-1]["args"]))
 
+    def test_fail_changed_over_in_config_counts_an_over_row(self):
+        old = "export function fee(n: number) {\n" + "if (n) n--;\n" * 11 + "return n;\n}\n"
+        new = old.replace("return n;", "return n+1;")
+        self.env["INPUT_BASE"] = self.history({"fee.ts": old}, {"fee.ts": new})
+        (self.project / "hits.info").write_text(
+            "SF:fee.ts\n" + "".join(f"DA:{n},0\n" for n in range(1, len(new.splitlines()) + 1)) + "end_of_record\n")
+        (self.project / ".crapts.toml").write_text("fail-changed-over = true\n")
+        for gate, status in [("true", "1"), ("false", "0")]:
+            out, _, doc, _ = self.score(INPUT_FAIL_CHANGED=gate)
+            counts = doc["changed"]["counts"]
+            self.assertEqual((counts["fail"], counts["over"]), (0, 1), gate)
+            self.assertEqual((out["changed"], out["status"]), ("1", status), gate)
+
     def test_quoted_arguments_reach_the_executable(self):
         (self.project / "fee.ts").write_text(function("fee", 2))
         (self.project / "hits.info").write_text(coverage({"fee": 1}))

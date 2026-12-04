@@ -1709,6 +1709,27 @@ fn the_section_reports_the_fail_count_as_its_failures() {
 }
 
 #[test]
+fn the_section_counts_over_rows_as_failures_only_under_fail_changed_over() {
+    let edited = |name: &str, cc| func(name, cc).replace("return 3\n", "return 33\n");
+    let base = [func("a", 8), func("b", 7), func("c", 7)].join("\n");
+    let head = [func("a", 9), edited("b", 7), edited("c", 7)].join("\n");
+    let pair = Pair::new("src/o.ts", &base, &head);
+    let judged = pair.judged(&pair.uncovered(), &[]);
+    assert_eq!((judged.counts.fail, judged.counts.over), (1, 2));
+    let section = |fail_changed_over| {
+        let presentation = Presentation {
+            fail_changed_over,
+            ..Presentation::default()
+        };
+        ChangedSection::presented(&comparison(), &judged, &[], presentation)
+    };
+    let (lenient, strict) = (section(false), section(true));
+    assert_eq!(lenient.failures(), Some(1));
+    assert_eq!(strict.failures(), Some(3));
+    assert_eq!(lenient.json().get(), strict.json().get());
+}
+
+#[test]
 fn min_and_top_select_shown_entries_as_they_select_report_rows() {
     let head = format!("{}\n{}\n{}", func("a", 2), func("b", 6), func("c", 6));
     let pair = Pair::new("src/p.ts", "", &head);
@@ -3370,11 +3391,12 @@ mod gates {
 
     #[test]
     fn the_changed_gate_trips_only_when_it_is_requested() {
-        let rows: [(&str, &[&str], i32); 6] = [
+        let rows: [(&str, &[&str], i32); 7] = [
             ("", &["--base", "main"], 0),
             ("", &["--base", "main", "--fail-changed"], 1),
             ("fail-changed = true\n", &["--base", "main"], 1),
             ("fail-changed = true\n", &[], 0),
+            ("fail-changed = true\nfail-changed-over = true\n", &[], 0),
             (
                 "fail-changed = true\n",
                 &["--threshold", "50", "--base", "main"],
@@ -3406,6 +3428,213 @@ mod gates {
                     assert_eq!(report["summary"]["changed_failures"], 1);
                 },
             }
+        }
+    }
+
+    fn branch_neutral_legacy() -> Repo {
+        let base = func("legacy", 12);
+        let repo = Repo::with(&[("src/l.ts", &base)]);
+        repo.write(
+            "src/l.ts",
+            base.replace("return 3\n", "return 33\n")
+                .replace("return 4\n", "return 44\n"),
+        );
+        repo
+    }
+
+    #[test]
+    fn fail_changed_over_counts_an_over_verdict_as_a_changed_failure() {
+        let rows: [(&str, &[&str], u64, i32); 5] = [
+            ("", &["--fail-changed"], 0, 0),
+            ("fail-changed-over = false\n", &["--fail-changed"], 0, 0),
+            ("fail-changed-over = true\n", &["--fail-changed"], 1, 1),
+            ("fail-changed-over = true\n", &[], 1, 0),
+            ("fail-changed = true\nfail-changed-over = true\n", &[], 1, 1),
+        ];
+        for (config, flags, failures, expected) in rows {
+            let repo = branch_neutral_legacy();
+            repo.write(".crapts.toml", config);
+            let report = repo.report(flags, expected);
+            let changed = &report["changed"];
+            let entry = only_entry(changed);
+            assert_eq!(
+                (&entry["change"], &entry["verdict"], &entry["reason"]),
+                (
+                    &json!("modified"),
+                    &json!("over"),
+                    &json!("complexity did not rise (12 to 12), CRAP 156.0 above 30")
+                ),
+                "{config} {flags:?}"
+            );
+            assert_eq!(
+                (&changed["counts"]["over"], &changed["counts"]["fail"]),
+                (&json!(1), &json!(0))
+            );
+            assert_eq!(
+                report["summary"]["changed_failures"], failures,
+                "{config} {flags:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_over_row_fails_every_format_under_fail_changed_over_until_allowed_or_skipped() {
+        let base = func("legacy", 12);
+        let repo = Repo::with(&[("src/l.ts", &base), ("src/other.ts", &func("other", 1))]);
+        repo.write(".crapts.toml", "fail-changed-over = true\n");
+        repo.write(
+            "src/l.ts",
+            base.replace("return 3\n", "return 33\n")
+                .replace("return 4\n", "return 44\n"),
+        );
+        repo.uncovered();
+        for format in [
+            "json",
+            "text",
+            "markdown",
+            "pr-comment",
+            "github",
+            "shields",
+        ] {
+            for shown in [&[][..], &["--min", "500"]] {
+                let args = [
+                    &[
+                        "--coverage",
+                        "cov.info",
+                        "--base",
+                        "main",
+                        "--format",
+                        format,
+                    ][..],
+                    &["--fail-changed"],
+                    shown,
+                ]
+                .concat();
+                let out = repo.run_in(&repo.root(), &args);
+                assert_eq!(code(&out), 1, "{format} {shown:?}");
+                if format == "json" {
+                    let report = report_of(&out.stdout);
+                    assert_eq!(report["changed"]["counts"]["over"], 1);
+                    assert_eq!(report["summary"]["changed_failures"], 1);
+                }
+            }
+        }
+        let allowed = repo.report(&["--fail-changed", "--allow", "legacy"], 0);
+        assert_eq!(allowed["changed"]["counts"]["allowed"], 1);
+        assert_eq!(allowed["changed"]["counts"]["over"], 0);
+        assert_eq!(allowed["summary"]["changed_failures"], 0);
+        let skipped = other_only(&repo, &["--fail-changed", "--missing", "skip"]);
+        common::check(&skipped, 0);
+        let skipped = report_of(&skipped.stdout);
+        assert_eq!(skipped["changed"]["counts"]["missing_skipped"], 1);
+        assert_eq!(skipped["changed"]["counts"]["over"], 0);
+        assert_eq!(skipped["summary"]["changed_failures"], 0);
+    }
+
+    #[test]
+    fn an_edit_that_lowers_a_score_that_stays_above_the_threshold_fails_under_fail_changed_over() {
+        let base = func("legacy", 6);
+        let repo = Repo::with(&[("src/q.ts", &base)]);
+        repo.write(".crapts.toml", "fail-changed-over = true\n");
+        repo.write("src/q.ts", base.replace("  if (x === 5) return 5\n", ""));
+        let report = repo.report(&["--threshold", "15", "--fail-changed"], 1);
+        let entry = only_entry(&report["changed"]);
+        assert_eq!(
+            (
+                &entry["change"],
+                &entry["cyclomatic_delta"],
+                &entry["verdict"],
+                &entry["reason"]
+            ),
+            (
+                &json!("modified"),
+                &json!(-1),
+                &json!("over"),
+                &json!("complexity did not rise (6 to 5), CRAP 30.0 above 15")
+            )
+        );
+        assert_eq!(report["summary"]["changed_failures"], 1);
+    }
+
+    #[test]
+    fn fail_changed_over_is_a_config_only_boolean() {
+        let rows: [(&str, &[&str], &[&str]); 3] = [
+            (
+                "fail-changed-over = \"yes\"\n",
+                &["--format", "json"],
+                &["fail-changed-over"],
+            ),
+            (
+                "fail_changed_over = true\n",
+                &["--format", "json"],
+                &["unknown key fail_changed_over"],
+            ),
+            (
+                "",
+                &["--fail-changed-over"],
+                &["unknown option --fail-changed-over"],
+            ),
+        ];
+        for (config, args, named) in rows {
+            let repo = Repo::standard();
+            repo.write(".crapts.toml", config);
+            repo.uncovered();
+            let args = [&["--coverage", "cov.info", "--base", "main"][..], args].concat();
+            let out = repo.run_in(&repo.root(), &args);
+            common::check(&out, 2);
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            for name in named {
+                assert!(stderr.contains(name), "{config}: {stderr}");
+            }
+        }
+        let repo = Repo::standard();
+        repo.write(".crapts.toml", "fail-changed-over = true\n");
+        let out = repo.run_in(
+            &repo.root(),
+            &["--coverage", "cov.info", "--base", "main", "--print-config"],
+        );
+        common::check(&out, 0);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()["settings"]["fail_changed_over"],
+            json!({"value": true, "origin": "config"})
+        );
+    }
+
+    /// Thresholds that equal a generated score, since an uncovered function
+    /// of complexity `n` scores `n * n + n`, and others between them.
+    fn threshold() -> impl Strategy<Value = u32> {
+        prop_oneof![
+            proptest::sample::select(vec![2u32, 6, 12, 20, 30, 42, 56, 72]),
+            0u32..=80,
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 8, ..support::proptest_config() })]
+        #[test]
+        fn under_fail_changed_over_the_changed_gate_is_the_threshold_over_every_judged_touched_row(
+            base in functions(),
+            head in functions(),
+            threshold in threshold(),
+        ) {
+            let repo = Repo::with(&[("src/p.ts", &source(&base))]);
+            repo.write("src/p.ts", source(&head));
+            let limit = threshold.to_string();
+            let flags = ["--threshold", limit.as_str(), "--fail-changed"];
+            let lenient = report_of(&repo.run(&flags).stdout);
+            repo.write(".crapts.toml", "fail-changed-over = true\n");
+            let out = repo.run(&flags);
+            let strict = report_of(&out.stdout);
+            prop_assert_eq!(&strict["changed"], &lenient["changed"]);
+            let counts = &strict["changed"]["counts"];
+            let failing = counts["fail"].as_u64().unwrap() + counts["over"].as_u64().unwrap();
+            prop_assert_eq!(&strict["summary"]["changed_failures"], &json!(failing));
+            let above = strict["changed"]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["crap"].as_f64().unwrap() > f64::from(threshold));
+            prop_assert_eq!(code(&out), i32::from(above));
         }
     }
 
@@ -4023,9 +4252,13 @@ mod gates {
             shown in presentation(),
             summary in proptest::bool::ANY,
             gate in proptest::bool::ANY,
+            over_fails in proptest::bool::ANY,
         ) {
             let repo = Repo::with(&[("src/p.ts", &source(&base))]);
             repo.write("src/p.ts", source(&head));
+            if over_fails {
+                repo.write(".crapts.toml", "fail-changed-over = true\n");
+            }
             let gate: &[&str] = if gate { &["--fail-changed"] } else { &[] };
             let oracle = repo.run(gate);
             let expected = code(&oracle);
@@ -4050,7 +4283,7 @@ mod gates {
                 let body = String::from_utf8(out.stdout).unwrap();
                 match format {
                     "text" | "markdown" | "pr-comment" => {
-                        let line = stated_counts(&oracle["changed"]["counts"], summary);
+                        let line = stated_counts(&oracle["changed"]["counts"], summary, over_fails);
                         prop_assert!(
                             body.lines().any(|l| l.starts_with(&line)),
                             "{}: {} not in {}", format, line, body
@@ -4061,7 +4294,8 @@ mod gates {
                             let (_, message) = annotation.split_once("title=Changed function::").unwrap();
                             let (name, _) = message.split_once(": ").unwrap();
                             prop_assert!(
-                                all.iter().any(|e| e["function"] == name && e["verdict"] == "fail"),
+                                all.iter().any(|e| e["function"] == name
+                                    && (e["verdict"] == "fail" || (over_fails && e["verdict"] == "over"))),
                                 "{}", annotation
                             );
                         }
@@ -4075,10 +4309,16 @@ mod gates {
     fn stated_counts(
         counts: &Value,
         summary: bool,
+        over_fails: bool,
     ) -> String {
         let count = |name: &str| counts[name].as_u64().unwrap();
         let (touched, fail, over) = (count("touched"), count("fail"), count("over"));
-        if summary {
+        if summary && over_fails && over > 0 {
+            format!(
+                "Changed functions: {touched} touched, {} failing ({fail} fail, {over} over).",
+                fail + over
+            )
+        } else if summary {
             format!("Changed functions: {touched} touched, {fail} fail.")
         } else if touched == 0 {
             "No touched functions against main.".to_owned()
@@ -4356,6 +4596,90 @@ mod rendering {
                 assert!(body.starts_with(changed[0]), "{body}");
                 assert!(body.lines().count() > 1, "{body}");
             }
+        }
+    }
+
+    fn over_counted_as_failure() -> Repo {
+        let base = func("legacy", 12);
+        let repo = Repo::with(&[("src/l.ts", &base)]);
+        repo.write(".crapts.toml", "fail-changed-over = true\n");
+        repo.write(
+            "src/l.ts",
+            format!(
+                "{}\n{}",
+                base.replace("return 3\n", "return 33\n")
+                    .replace("return 4\n", "return 44\n"),
+                func("fresh", 2)
+            ),
+        );
+        repo
+    }
+
+    #[test]
+    fn text_formats_say_that_over_counts_as_a_failure() {
+        let repo = over_counted_as_failure();
+        let note = "Over counts as a failure: fail-changed-over is set.";
+        for (format, counts) in [
+            (
+                "pr-comment",
+                "0 fail, 1 over, 1 pass among 2 touched functions against main.",
+            ),
+            (
+                "markdown",
+                "0 fail, 1 over, 1 pass among 2 touched functions against main.",
+            ),
+            ("text", "0 fail, 1 over, 1 pass among 2 touched functions."),
+        ] {
+            let (body, code) = text(&repo, format, &[]);
+            assert_eq!(code, 0, "{format}: {body}");
+            let lines: Vec<&str> = body.lines().collect();
+            let at = lines
+                .iter()
+                .position(|line| *line == counts)
+                .unwrap_or_else(|| panic!("{format}: no counts line in {body}"));
+            assert_eq!(lines.get(at + 1), Some(&note), "{format}: {body}");
+            assert_eq!(body.matches(note).count(), 1, "{format}: {body}");
+            let (summary, _) = text(&repo, format, &["--summary"]);
+            let line = "Changed functions: 2 touched, 1 failing (0 fail, 1 over).";
+            let lines: Vec<&str> = nonempty(&summary)
+                .into_iter()
+                .filter(|l| *l != "<!-- crapts-report -->")
+                .collect();
+            assert_eq!(lines.first(), Some(&line), "{format}: {summary}");
+            assert!(
+                !lines[1..].iter().any(|l| l.starts_with("Changed functions")
+                    || *l == note
+                    || l.starts_with("0 fail, 1 over")),
+                "{format}: {summary}"
+            );
+        }
+    }
+
+    #[test]
+    fn github_annotates_over_rows_that_count_as_failures() {
+        let repo = over_counted_as_failure();
+        for (flags, level, expected) in [
+            (&[][..], "::warning", 0),
+            (&["--fail-changed"][..], "::error", 1),
+        ] {
+            let (body, code) = text(&repo, "github", flags);
+            assert_eq!(code, expected, "{body}");
+            assert_eq!(
+                body.lines().next(),
+                Some(
+                    format!(
+                        "{level} file=src/l.ts,line=1,title=Changed function::legacy: \
+                         complexity did not rise (12 to 12), CRAP 156.0 above 30"
+                    )
+                    .as_str()
+                ),
+                "{body}"
+            );
+            let changed: Vec<&str> = body
+                .lines()
+                .filter(|line| line.contains("title=Changed function::"))
+                .collect();
+            assert_eq!(changed.len(), 1, "{body}");
         }
     }
 

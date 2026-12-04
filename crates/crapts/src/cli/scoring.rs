@@ -472,6 +472,7 @@ pub(super) fn score(
         top: top(options),
         min: options.min.value,
         fail_changed: options.fail_changed.value,
+        fail_changed_over: options.fail_changed_over.value,
         summary: options.summary.value,
         links: links.as_ref(),
         repo_prefix: Some(discovery.scope.repo_prefix()),

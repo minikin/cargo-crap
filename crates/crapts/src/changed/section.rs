@@ -45,13 +45,17 @@ pub struct Skipped {
     pub reason: SkipReason,
 }
 
-/// How a run shows the changed rows. Counts and verdicts never depend on it.
+/// How a run shows and gates the changed rows. Verdicts and counts never
+/// depend on it, but `fail_changed_over` changes the section's failure count.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Presentation<'a> {
     pub top: Option<usize>,
     pub min: Option<f64>,
     /// The effective `fail-changed`, which makes a GitHub annotation an error.
     pub fail_changed: bool,
+    /// The effective `fail-changed-over`, which counts an `over` verdict as a
+    /// failure without changing it.
+    pub fail_changed_over: bool,
     pub summary: bool,
     pub links: Option<&'a SourceLinks>,
     /// Where the invocation sits in the repository, for annotation paths and
@@ -99,6 +103,7 @@ impl ChangedSection {
             rev: &comparison.rev,
             merge_base: comparison.merge_base.commit.as_str(),
             fail_changed: presentation.fail_changed,
+            fail_changed_over: presentation.fail_changed_over,
             summary: presentation.summary,
             links: presentation.links,
             repo_prefix: presentation.repo_prefix,
@@ -130,7 +135,7 @@ impl ChangedSection {
         };
         Self {
             json: serde_json::value::to_raw_value(&wire).expect("the changed object serializes"),
-            failures: judged.counts.fail,
+            failures: judged.counts.failures(presentation.fail_changed_over),
             text,
         }
     }

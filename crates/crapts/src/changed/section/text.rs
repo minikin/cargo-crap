@@ -10,6 +10,8 @@ pub(super) const DASH: &str = "\u{2014}";
 
 pub const PR_COMMENT_ROWS: usize = 25;
 
+const OVER_NOTE: &str = "\nOver counts as a failure: fail-changed-over is set.";
+
 #[derive(Clone, Debug)]
 pub(super) struct TextRow {
     verdict: Verdict,
@@ -37,6 +39,7 @@ pub(super) struct Text {
     rev: String,
     merge_base: String,
     pub(super) fail_changed: bool,
+    pub(super) fail_changed_over: bool,
     pub(super) summary: bool,
     links: Option<SourceLinks>,
 }
@@ -49,6 +52,7 @@ pub(super) struct TextInputs<'a> {
     pub(super) rev: &'a str,
     pub(super) merge_base: &'a str,
     pub(super) fail_changed: bool,
+    pub(super) fail_changed_over: bool,
     pub(super) summary: bool,
     pub(super) links: Option<&'a SourceLinks>,
     pub(super) repo_prefix: Option<&'a Path>,
@@ -78,6 +82,7 @@ impl Text {
             rev: inputs.rev.to_owned(),
             merge_base: inputs.merge_base.to_owned(),
             fail_changed: inputs.fail_changed,
+            fail_changed_over: inputs.fail_changed_over,
             summary: inputs.summary,
             links: inputs.links.cloned(),
         }
@@ -109,11 +114,36 @@ impl Text {
         format!("No touched functions against {}.", self.rev)
     }
 
+    fn failures(&self) -> usize {
+        self.counts.failures(self.fail_changed_over)
+    }
+
+    /// True when `fail-changed-over` adds at least one row to the failures.
+    fn over_fails(&self) -> bool {
+        self.failures() > self.counts.fail
+    }
+
+    /// The line that follows the counts line, with its leading newline, or
+    /// nothing when no `over` row counts as a failure.
+    fn over_note(&self) -> &'static str {
+        if self.over_fails() { OVER_NOTE } else { "" }
+    }
+
     fn summary_line(&self) -> String {
         format!(
-            "Changed functions: {} touched, {} fail.",
-            self.counts.touched, self.counts.fail
+            "Changed functions: {} touched, {}.",
+            self.counts.touched,
+            self.failing()
         )
+    }
+
+    fn failing(&self) -> String {
+        let Counts { fail, over, .. } = self.counts;
+        if self.over_fails() {
+            format!("{} failing ({fail} fail, {over} over)", self.failures())
+        } else {
+            format!("{fail} fail")
+        }
     }
 
     fn also_line(&self) -> Option<String> {
@@ -175,7 +205,7 @@ impl Text {
             if !self.rows.is_empty() {
                 self.write_table(out)?;
             }
-            writeln!(out, "{}.", self.counts_line())?;
+            writeln!(out, "{}.{}", self.counts_line(), self.over_note())?;
         }
         self.write_also(out)?;
         if let Some(removed) = self.removed_line() {
@@ -250,7 +280,12 @@ impl Text {
         let lead = if self.counts.touched == 0 {
             self.zero_line()
         } else {
-            format!("{} against {}.", self.counts_line(), self.rev)
+            format!(
+                "{} against {}.{}",
+                self.counts_line(),
+                self.rev,
+                self.over_note()
+            )
         };
         writeln!(out, "## Changed functions\n\n{lead}")?;
         self.write_also(out)?;
@@ -336,7 +371,7 @@ impl Text {
         let mut fails: Vec<&TextRow> = self
             .rows
             .iter()
-            .filter(|row| row.verdict == Verdict::Fail)
+            .filter(|row| row.verdict.fails(self.fail_changed_over))
             .collect();
         fails.sort_by(|a, b| {
             (&a.repo_path, a.line, &a.function).cmp(&(&b.repo_path, b.line, &b.function))
@@ -507,6 +542,7 @@ mod tests {
             rev: "main",
             merge_base: "0123456789abcdef",
             fail_changed: false,
+            fail_changed_over: false,
             summary: false,
             links: None,
             repo_prefix: None,
@@ -527,6 +563,7 @@ mod tests {
             rev: "main",
             merge_base: "0123456789abcdef",
             fail_changed: false,
+            fail_changed_over: false,
             summary: false,
             links: None,
             repo_prefix: None,
@@ -797,6 +834,108 @@ mod tests {
                 report.github(&mut empty.as_mut_slice()).unwrap_err().kind(),
                 io::ErrorKind::WriteZero
             );
+        }
+    }
+
+    fn rendered(
+        fail_changed_over: bool,
+        summary: bool,
+        fail: usize,
+        over: usize,
+    ) -> [String; 2] {
+        let counts = Counts {
+            touched: 4,
+            fail,
+            over,
+            ..Counts::default()
+        };
+        let report = Text::new(&TextInputs {
+            fail_changed_over,
+            summary,
+            ..inputs(&[], counts)
+        });
+        let mut human = Vec::new();
+        report.human(&mut human).unwrap();
+        let mut markdown = Vec::new();
+        report.markdown(None, &mut markdown).unwrap();
+        [human, markdown].map(|bytes| String::from_utf8(bytes).unwrap())
+    }
+
+    #[test]
+    fn over_rows_that_count_as_failures_are_named_after_the_counts_line() {
+        let note = "Over counts as a failure: fail-changed-over is set.\n";
+        assert_eq!(
+            rendered(true, false, 1, 2),
+            [
+                format!(
+                    "Changed functions against main (merge base 0123456789ab)\n\
+                     1 fail, 2 over, 1 pass among 4 touched functions.\n{note}"
+                ),
+                format!(
+                    "## Changed functions\n\n\
+                     1 fail, 2 over, 1 pass among 4 touched functions against main.\n{note}"
+                ),
+            ]
+        );
+        for (fail_changed_over, over) in [(true, 0), (false, 2)] {
+            let [human, markdown] = rendered(fail_changed_over, false, 1, over);
+            assert!(
+                !human.contains(note) && !markdown.contains(note),
+                "{human}{markdown}"
+            );
+            assert_eq!(
+                rendered(fail_changed_over, false, 1, over),
+                rendered(false, false, 1, over)
+            );
+        }
+    }
+
+    #[test]
+    fn the_summary_line_counts_over_rows_that_count_as_failures() {
+        assert_eq!(
+            rendered(true, true, 1, 2),
+            ["Changed functions: 4 touched, 3 failing (1 fail, 2 over).\n"; 2]
+        );
+        for (fail_changed_over, over) in [(true, 0), (false, 2)] {
+            assert_eq!(
+                rendered(fail_changed_over, true, 1, over),
+                ["Changed functions: 4 touched, 1 fail.\n"; 2]
+            );
+        }
+    }
+
+    #[test]
+    fn github_annotates_over_rows_only_when_they_count_as_failures() {
+        let rows = rows();
+        let entries = [
+            entry(&rows[0], Verdict::Over),
+            entry(&rows[1], Verdict::Pass),
+            entry(&rows[2], Verdict::Fail),
+            entry(&rows[3], Verdict::Over),
+        ];
+        let shown: Vec<&Entry<'_>> = entries.iter().collect();
+        let counts = Counts {
+            touched: 4,
+            fail: 1,
+            over: 2,
+            ..Counts::default()
+        };
+        for (fail_changed_over, named) in [(false, vec!["c"]), (true, vec!["a", "c", "d"])] {
+            let report = Text::new(&TextInputs {
+                fail_changed_over,
+                ..inputs(&shown, counts)
+            });
+            let mut out = Vec::new();
+            report.github(&mut out).unwrap();
+            let names: Vec<String> = String::from_utf8(out)
+                .unwrap()
+                .lines()
+                .map(|line| {
+                    let (_, message) = line.split_once("title=Changed function::").unwrap();
+                    message.split(':').next().unwrap().to_owned()
+                })
+                .collect();
+            assert_eq!(names, named);
         }
     }
 }

@@ -126,7 +126,8 @@ npx @minikin_/crapts --coverage coverage/lcov.info --base main --fail-changed
 ```
 
 It exits 1 when the branch adds a function above the threshold or makes one
-above it more complex. [The changed-function
+above it more complex. With `fail-changed-over = true` in `.crapts.toml`, it
+also exits 1 for any edited function above the threshold. [The changed-function
 gate](docs/crapts/guides/changed-gate.md) explains how functions are paired.
 Run `npx @minikin_/crapts --duplicates` for a coverage-free scan. The
 [duplicate guide](docs/crapts/guides/duplicates.md) shows how to compare a

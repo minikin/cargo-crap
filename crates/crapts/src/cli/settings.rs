@@ -214,6 +214,7 @@ pub(super) struct Effective {
     pub show_unchanged: Setting<bool>,
     pub base: Setting<Option<String>>,
     pub fail_changed: Setting<bool>,
+    pub fail_changed_over: Setting<bool>,
     #[serde(serialize_with = "choice")]
     pub missing: Setting<MissingCoveragePolicy>,
     #[serde(serialize_with = "globs")]
@@ -389,6 +390,7 @@ impl Effective {
             show_unchanged: switch(args, "show-unchanged", config.show_unchanged),
             base: optional(args, "base", None, None),
             fail_changed: switch(args, "fail-changed", config.fail_changed),
+            fail_changed_over: Setting::pick(false, config.fail_changed_over, None),
             missing: scalar(
                 args,
                 "missing",

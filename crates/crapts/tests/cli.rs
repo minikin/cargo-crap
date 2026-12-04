@@ -238,6 +238,8 @@ fn config_reports_type_spelling_and_syntax_errors_at_their_source() {
         ("fail_above=true", "unknown key fail_above"),
         ("fail_regression=true", "unknown key fail_regression"),
         ("fail_changed=true", "unknown key fail_changed"),
+        ("fail_changed_over=true", "unknown key fail_changed_over"),
+        ("fail-changed-over='yes'", "fail-changed-over"),
         ("coverage='hits.data'", "unknown key coverage"),
         ("format='json'", "unknown key format"),
         ("output='out'", "unknown key output"),
@@ -278,7 +280,7 @@ fn config_reports_type_spelling_and_syntax_errors_at_their_source() {
 #[test]
 fn print_config_shows_every_flag_and_env_link_fallback_without_opening_the_sink() {
     let d = tempfile::tempdir().unwrap();
-    fs::write(d.path().join(".crapts.toml"),"default_excludes=['vendor/**']\nexclude=['a/**']\nallow=['file/a.ts']\nuncovered_hints=true").unwrap();
+    fs::write(d.path().join(".crapts.toml"),"default_excludes=['vendor/**']\nexclude=['a/**']\nallow=['file/a.ts']\nuncovered_hints=true\nfail-changed-over=true").unwrap();
     let args = [
         "--print-config",
         "first",
@@ -365,10 +367,9 @@ fn print_config_shows_every_flag_and_env_link_fallback_without_opening_the_sink(
         s["repo_url"],
         json!({"value":"https://git.example/owner/repo","origin":"default"})
     );
-    assert_eq!(
-        s["uncovered_hints"],
-        json!({"value":true,"origin":"config"})
-    );
+    for key in ["uncovered_hints", "fail_changed_over"] {
+        assert_eq!(s[key], json!({"value":true,"origin":"config"}), "{key}");
+    }
     for (key, pattern) in [
         ("default_excludes", "vendor/**"),
         ("exclude", "a/**"),

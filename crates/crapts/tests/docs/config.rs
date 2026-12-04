@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 pub const CONFIG: &str = "docs/crapts/reference/config.md";
 
-pub const CONFIG_KEYS: [&str; 28] = [
+pub const CONFIG_KEYS: [&str; 29] = [
     "threshold",
     "fail-above",
     "missing",
@@ -19,6 +19,7 @@ pub const CONFIG_KEYS: [&str; 28] = [
     "fail-regression",
     "show-unchanged",
     "fail-changed",
+    "fail-changed-over",
     "uncovered-hints",
     "signals.enabled",
     "signals.gate",
@@ -163,7 +164,7 @@ pub struct KeyRow {
     pub default: String,
 }
 
-const KINDS: [(&str, &[&str]); 28] = [
+const KINDS: [(&str, &[&str]); 29] = [
     ("threshold", &["finite number"]),
     ("fail-above", &["boolean"]),
     ("missing", &["`pessimistic`", "`optimistic`", "`skip`"]),
@@ -177,6 +178,7 @@ const KINDS: [(&str, &[&str]); 28] = [
     ("fail-regression", &["boolean"]),
     ("show-unchanged", &["boolean"]),
     ("fail-changed", &["boolean"]),
+    ("fail-changed-over", &["boolean"]),
     ("uncovered-hints", &["boolean"]),
     ("signals.enabled", &["boolean"]),
     ("signals.gate", &["list of signal names"]),
@@ -353,7 +355,7 @@ pub fn check_keys(
         .iter()
         .copied()
         .filter(|key| {
-            *key == "uncovered-hints"
+            matches!(*key, "uncovered-hints" | "fail-changed-over")
                 || key.starts_with("signals.")
                 || (key.starts_with("duplicates.")
                     && !matches!(*key, "duplicates.enabled" | "duplicates.min-similarity"))
