@@ -28,6 +28,13 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   8,000 relative paths now takes about 7 ms instead of 300 ms or more (best of
   7 runs). Bindings, tie groups and their order are unchanged.
 
+### Fixed
+
+- On Windows, a cache read that is denied access while another writer
+  replaces the entry is retried with a doubling pause for 62 ms in all, up
+  from 8 ms, so a busy machine no longer reads a cached triage verdict as a
+  miss.
+
 ## [0.3.0] - 2026-12-02
 
 ### Changed

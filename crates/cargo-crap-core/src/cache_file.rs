@@ -11,10 +11,16 @@ use std::time::Duration;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 /// How many times [`read_retrying`] tries a read that is denied access.
-const READ_ATTEMPTS: u32 = 5;
+const READ_ATTEMPTS: u32 = 6;
 
-/// The pause between those tries.
-const RETRY_DELAY: Duration = Duration::from_millis(2);
+/// The pause before retry `n`, doubling from 2 ms to 62 ms in all: a busy
+/// machine can hold a replaced file's delete pending longer than a few
+/// milliseconds. A longer budget would also be slept on every cache miss by
+/// any regression that retries a missing file, which the property tests of
+/// both caches then take minutes to report.
+fn retry_delay(n: u32) -> Duration {
+    Duration::from_millis(2 << n)
+}
 
 /// `read`'s result, tried again while it is denied access.
 ///
@@ -27,10 +33,10 @@ const RETRY_DELAY: Duration = Duration::from_millis(2);
 ///
 /// The last error `read` returned.
 pub fn read_retrying<T>(mut read: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    for _ in 1..READ_ATTEMPTS {
+    for n in 0..READ_ATTEMPTS - 1 {
         match read() {
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                std::thread::sleep(RETRY_DELAY);
+                std::thread::sleep(retry_delay(n));
             },
             result => return result,
         }
@@ -100,6 +106,20 @@ mod tests {
         let (read, calls) = scripted_read(vec![io::ErrorKind::PermissionDenied; 2]);
         assert_eq!(read_retrying(read).expect("the third try reads"), "entry");
         assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn retries_back_off_and_wait_long_enough_for_a_busy_replacement() {
+        // A busy Windows runner kept an entry locked for longer than the
+        // 8 ms the old fixed schedule waited in total.
+        let delays: Vec<_> = (0..READ_ATTEMPTS - 1).map(retry_delay).collect();
+        assert_eq!(delays.first(), Some(&Duration::from_millis(2)));
+        assert!(delays.windows(2).all(|w| w[1] == w[0] * 2), "{delays:?}");
+        let total: Duration = delays.iter().sum();
+        assert!(
+            (Duration::from_millis(60)..Duration::from_millis(70)).contains(&total),
+            "{total:?}"
+        );
     }
 
     #[test]
