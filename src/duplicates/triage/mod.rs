@@ -26,24 +26,48 @@ use crate::duplicates::compare::DuplicatePair;
 /// pays only for the pairs that were not answered. A cache that cannot be
 /// written costs one warning and nothing else.
 ///
+/// The files the pairs reference are parsed again to find the functions
+/// that share a line with another function, whose keys also cover the names
+/// and columns. Only the triaged files are parsed, and only when triage runs.
+///
 /// # Errors
 ///
-/// When the key is missing, a side's source cannot be read back, or any
-/// pair's request fails or answers with something that does not decode.
+/// When the key is missing, a side's source cannot be read back or parsed,
+/// or any pair's request fails or answers with something that does not
+/// decode.
 #[cfg(feature = "triage")]
 pub fn run(
     pairs: &[DuplicatePair],
     settings: &Settings,
 ) -> Result<Triaged, TriageError> {
+    request::SharedLines::for_pairs(pairs)
+        .map_err(TriageError::Source)
+        .and_then(|shared| run_with(pairs, settings, &shared))
+}
+
+/// [`run`] with the shared-line index already built. It must hold every
+/// function of every file the pairs reference: a shared side the index does
+/// not hold fails the run as a changed file.
+///
+/// # Errors
+///
+/// As [`run`], apart from parsing.
+#[cfg(feature = "triage")]
+pub fn run_with(
+    pairs: &[DuplicatePair],
+    settings: &Settings,
+    shared: &request::SharedLines,
+) -> Result<Triaged, TriageError> {
     cargo_crap_core::duplicates::triage::run(pairs, settings, &request::QUESTIONS, |pair| {
         let (first, second) = request::sources(pair)?;
-        let key = cache::CacheKey::new(
+        let key = request::cache_key(
             settings.provider,
+            pair,
             &first,
             &second,
             &settings.model,
-            request::QUESTION_SET_VERSION,
-        );
+            shared,
+        )?;
         Ok(cargo_crap_core::duplicates::triage::Excerpts {
             first,
             second,

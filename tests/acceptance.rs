@@ -2635,6 +2635,139 @@ fn editing_a_function_body_invalidates_that_pairs_cached_verdict() {
     assert!(second_run.iter().all(|r| r.body.contains("fn two")));
 }
 
+/// The triage line under the duplicate group that lists `member`.
+#[cfg(feature = "triage")]
+fn verdict_of<'a>(
+    stdout: &'a str,
+    member: &str,
+) -> &'a str {
+    let group = stdout
+        .split("DUPLICATE ")
+        .skip(1)
+        .find(|group| group.contains(member))
+        .unwrap_or_else(|| panic!("no group lists {member}: {stdout}"));
+    group
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("triage: "))
+        .unwrap_or_else(|| panic!("the {member} group has no verdict: {stdout}"))
+}
+
+/// A stub answering `parameterisable` for the pair whose first side
+/// `marks`, and `same_logic` for every other.
+#[cfg(feature = "triage")]
+fn stub_telling_pairs_apart(marks: fn(&serde_json::Value) -> bool) -> support::api_stub::ApiStub {
+    use support::api_stub::{ApiStub, Reply};
+    ApiStub::respond_with(move |request| {
+        if marks(&request.json()["state"]["function_a"]) {
+            Reply::json(&triage_answer("parameterisable", 0.9))
+        } else {
+            Reply::json(&triage_answer("same_logic", 0.9))
+        }
+    })
+}
+
+/// Two runs: the first answers each pair fresh, the second from the cache.
+/// Returns both runs' stdout after checking the request counts.
+#[cfg(feature = "triage")]
+fn cold_then_warm(
+    dir: &Path,
+    stub: &support::api_stub::ApiStub,
+) -> (String, String) {
+    let first = run_with_config(dir, TRIAGE_ON, stub, &[]);
+    let first = String::from_utf8(first.stdout).expect("utf-8");
+    assert_eq!(stub.request_count(), 2, "{first}");
+    let second = run_with_config(dir, TRIAGE_ON, stub, &[]);
+    assert_eq!(stub.request_count(), 2, "the second run asked nothing");
+    (first, String::from_utf8(second.stdout).expect("utf-8"))
+}
+
+#[cfg(feature = "triage")]
+#[test]
+fn functions_sharing_a_line_keep_their_own_cached_verdicts() {
+    // Given triage is enabled
+    // And one file defines functions a and x on one line
+    // And another file defines functions b and y on one line
+    // And a is paired with b and x with y
+    let dir = TempDir::new().expect("temp dir");
+    let filter = |name: &str| {
+        format!(
+            "fn {name}(xs: &[i32]) -> Vec<i32> {{ let mut ys = Vec::new(); \
+             for x in xs {{ if x % 2 == 1 {{ ys.push(x + 1); }} }} ys }}"
+        )
+    };
+    let one_line =
+        |a: &str, x: &str| format!("{} {}\n", filter(a), loop_and_match(x).replace('\n', " "));
+    write(dir.path(), "one.rs", &one_line("alpha", "gamma"));
+    write(dir.path(), "two.rs", &one_line("beta", "delta"));
+    let stub = stub_telling_pairs_apart(|side| side["name"] == "alpha");
+    // When cargo-crap runs twice against a recording API
+    // Then the first run makes one request per pair
+    // And the second run makes no request
+    let (first, second) = cold_then_warm(dir.path(), &stub);
+    // And each pair carries the verdict its own request returned
+    assert_eq!(second, first);
+    assert!(
+        verdict_of(&second, "alpha").starts_with("parameterisable"),
+        "{second}"
+    );
+    assert!(
+        verdict_of(&second, "gamma").starts_with("same-logic"),
+        "{second}"
+    );
+}
+
+#[cfg(feature = "triage")]
+#[test]
+fn same_named_functions_on_identical_shared_lines_keep_their_own_cached_verdicts() {
+    // Line 2 of every file is the same text, but a string literal left open
+    // by line 1 decides which of its two `run` bodies is code. Every pair
+    // sends the same names and the same excerpts; only the columns of the
+    // active `run` tell the two pairs apart.
+    let line = "\"; fn run(xs: &[i32]) -> Vec<i32> { let mut ys = Vec::new(); \
+                for x in xs { if x % 2 == 1 { ys.push(x + 1); } } ys } fn h() {} \
+                const U: &str = \"; "
+        .to_owned()
+        + &loop_and_match("run").replace('\n', " ")
+        + " fn h() {} const U: &str = \"";
+    let open = format!("const S: &str = \"\n{line}\n;\n");
+    let closed = format!("const S: &str =\n{line}\n\";\n");
+    let dir = TempDir::new().expect("temp dir");
+    write(dir.path(), "a_open.rs", &open);
+    write(dir.path(), "b_open.rs", &open);
+    write(dir.path(), "c_closed.rs", &closed);
+    write(dir.path(), "d_closed.rs", &closed);
+    let stub = stub_telling_pairs_apart(|side| {
+        side["location"]
+            .as_str()
+            .is_some_and(|at| at.contains("a_open.rs"))
+    });
+    let (first, second) = cold_then_warm(dir.path(), &stub);
+    let requests = stub.requests();
+    let sent: Vec<_> = requests
+        .iter()
+        .map(|r| {
+            let state = &r.json()["state"];
+            (
+                state["function_a"]["name"].clone(),
+                state["function_a"]["source"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sent[0], sent[1],
+        "the two requests send the same names and source"
+    );
+    assert_eq!(second, first);
+    assert!(
+        verdict_of(&second, "a_open.rs").starts_with("parameterisable"),
+        "{second}"
+    );
+    assert!(
+        verdict_of(&second, "c_closed.rs").starts_with("same-logic"),
+        "{second}"
+    );
+}
+
 #[cfg(feature = "triage")]
 #[test]
 fn a_retry_pays_only_for_the_pair_that_failed() {

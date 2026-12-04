@@ -208,6 +208,19 @@ Then  a request is made for that pair
 And   the other pairs' cached verdicts are reused
 ```
 
+### Scenario: Functions sharing a line keep their own cached verdicts
+
+```
+Given triage is enabled
+And   one file defines functions a and x on one line
+And   another file defines functions b and y on one line
+And   a is paired with b and x with y
+When  cargo-crap runs twice against a recording API
+Then  the first run makes one request per pair
+And   the second run makes no request
+And   each pair carries the verdict its own request returned
+```
+
 ### Scenario: A request carries exactly the pair under judgment
 
 ```
@@ -353,7 +366,14 @@ the flag surface is already wide, and this is a project decision.
 machine-local. One entry per pair, keyed by a hash of both function bodies,
 the model id and a question-set version constant. Bumping the constant when
 the questions change is what stops a stale verdict outliving the question
-that produced it.
+that produced it. A body is sent as whole lines, so when either side shares
+a line with another extracted function in the same file, the key also covers
+both functions' names and the columns where each starts and ends within its
+excerpt. A function nested wholly on lines strictly between the other's
+first and last lines does not count as sharing. Two pairs that match in
+excerpts, names and columns send the model the same code and share a
+verdict. Every other key stays exactly as above, so existing verdicts stay
+cached.
 
 ### Errors
 

@@ -124,7 +124,10 @@ analysed project's workspace root, then `target/` beside
 `.cargo-crap.toml`. The cache is keyed by both function bodies, the model
 and the provider, so an unchanged pair is never asked about twice,
 switching provider never reuses the other provider's verdicts, and
-`cargo clean` removes it. `--no-cache` and `cache = false` leave it alone:
+`cargo clean` removes it. A function is sent as whole lines, so when it
+shares a line with another function, the key also covers both functions'
+names and where each sits on its lines. Two pairs on the same lines then
+share a verdict only when they also match in names and positions. `--no-cache` and `cache = false` leave it alone:
 each verdict kept is an API call not paid for again.
 
 ## Capping the requests
