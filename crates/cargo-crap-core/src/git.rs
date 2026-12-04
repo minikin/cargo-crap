@@ -10,10 +10,13 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::Duration;
 
 const GIT: &str = "git";
 
@@ -345,6 +348,7 @@ fn spawn_error(
 }
 
 /// Kills and reaps a child whose output was read only in part.
+#[derive(Debug)]
 struct Reaped(Child);
 
 impl Drop for Reaped {
@@ -687,6 +691,280 @@ impl Drop for TempFile {
     }
 }
 
+/// Bytes past the probe drained to keep a batch session in step. A longer
+/// blob ends the session instead, since restarting it costs less than
+/// streaming a large blob nobody reads.
+const DRAIN_LIMIT: u64 = 1 << 20;
+
+/// The size from `<object id> blob <size>\n`, the line `git cat-file
+/// --batch` prints before a blob's bytes.
+fn parse_batch_header(line: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(line.strip_suffix(b"\n")?).ok()?;
+    let mut words = text.split(' ');
+    CommitId::parse(words.next()?)?;
+    let blob = words.next()? == "blob";
+    let size = words.next()?;
+    let digits = !size.is_empty() && size.bytes().all(|b| b.is_ascii_digit());
+    (blob && digits && words.next().is_none())
+        .then(|| size.parse().ok())
+        .flatten()
+}
+
+/// Exactly `size` bytes and the line feed that ends them.
+fn read_object(
+    reader: &mut impl BufRead,
+    size: u64,
+) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(size).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 == size && ends_object(reader)).then_some(bytes)
+}
+
+fn ends_object(reader: &mut impl BufRead) -> bool {
+    let mut end = [0];
+    reader.read_exact(&mut end).is_ok() && end == *b"\n"
+}
+
+/// The first [`BINARY_PROBE`] bytes of a `size`-byte object, and whether
+/// the reader was left at the next header.
+fn read_object_prefix(
+    reader: &mut impl BufRead,
+    size: u64,
+) -> Option<(Vec<u8>, bool)> {
+    let wanted = size.min(BINARY_PROBE as u64);
+    let mut prefix = Vec::new();
+    reader.take(wanted).read_to_end(&mut prefix).ok()?;
+    if prefix.len() as u64 != wanted {
+        return None;
+    }
+    let rest = size - wanted;
+    if rest > DRAIN_LIMIT {
+        return Some((prefix, false));
+    }
+    let drained = io::copy(&mut reader.take(rest), &mut io::sink()).ok()?;
+    (drained == rest && ends_object(reader)).then_some((prefix, true))
+}
+
+fn old_side(
+    blobs: &mut Blobs<'_>,
+    base: &CommitId,
+    path: PathBuf,
+    mode: Mode,
+) -> Result<Side, GitError> {
+    let binary = mode.is_regular() && has_nul(&blobs.prefix(base, &path)?);
+    Ok(Side { path, mode, binary })
+}
+
+/// How long one batch reply may take. A `git` wrapper that holds its output
+/// until Git exits would otherwise wait forever on a Git that waits for the
+/// next request.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Requests are lines: a line feed cannot be sent, Git drops a carriage
+/// return before the line feed, and it cuts a request at a NUL. Under
+/// `core.precomposeUnicode` Git normalizes a path given as an argument but
+/// not one read from standard input, so a non-ASCII path takes the one-shot
+/// command to name the blob that command names.
+fn sendable(name: &[u8]) -> bool {
+    name.iter()
+        .all(|&b| b.is_ascii() && !matches!(b, b'\n' | b'\r' | b'\0'))
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Want {
+    Whole,
+    Prefix,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Reply {
+    /// No such object, and nothing follows the header.
+    Missing,
+    Whole(Vec<u8>),
+    /// The probe, and whether the stream was left at the next header.
+    Prefix(Vec<u8>, bool),
+}
+
+impl Reply {
+    fn in_step(&self) -> bool {
+        !matches!(self, Self::Prefix(_, false))
+    }
+}
+
+/// One reply, or `None` once the stream is out of step.
+fn read_reply(
+    reader: &mut impl BufRead,
+    want: Want,
+) -> Option<Reply> {
+    let mut header = Vec::new();
+    reader.read_until(b'\n', &mut header).ok()?;
+    if header.ends_with(b" missing\n") || header.ends_with(b" ambiguous\n") {
+        return Some(Reply::Missing);
+    }
+    let size = parse_batch_header(&header)?;
+    match want {
+        Want::Whole => read_object(reader, size).map(Reply::Whole),
+        Want::Prefix => {
+            read_object_prefix(reader, size).map(|(prefix, in_step)| Reply::Prefix(prefix, in_step))
+        },
+    }
+}
+
+/// Answers each want with the next reply until the stream leaves step or
+/// the session goes away.
+fn serve(
+    mut stdout: impl BufRead,
+    wants: &Receiver<Want>,
+    replies: &Sender<Option<Reply>>,
+) {
+    for want in wants {
+        let reply = read_reply(&mut stdout, want);
+        let in_step = reply.as_ref().is_some_and(Reply::in_step);
+        if replies.send(reply).is_err() || !in_step {
+            break;
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Answer {
+    Reply(Reply),
+    /// The process or the stream broke: a new session may still work.
+    Lost,
+    /// No reply in time: no session will work for the rest of the run.
+    Stalled,
+}
+
+/// A running `git cat-file --batch` whose stdout a reader thread consumes,
+/// so a reply can be waited for with a limit. Dropping it closes stdin
+/// first, which ends Git even behind a wrapper, then kills and reaps the
+/// child. The reader thread ends at the stream's end.
+#[derive(Debug)]
+struct Session {
+    stdin: ChildStdin,
+    wants: Sender<Want>,
+    replies: Receiver<Option<Reply>>,
+    _child: Reaped,
+}
+
+impl Session {
+    fn ask(
+        &mut self,
+        commit: &CommitId,
+        name: &[u8],
+        want: Want,
+        timeout: Duration,
+    ) -> Answer {
+        let mut line = format!("{commit}:").into_bytes();
+        line.extend_from_slice(name);
+        line.push(b'\n');
+        let sent = self
+            .stdin
+            .write_all(&line)
+            .and_then(|()| self.stdin.flush());
+        if sent.is_err() || self.wants.send(want).is_err() {
+            return Answer::Lost;
+        }
+        match self.replies.recv_timeout(timeout) {
+            Ok(Some(reply)) => Answer::Reply(reply),
+            Ok(None) | Err(RecvTimeoutError::Disconnected) => Answer::Lost,
+            Err(RecvTimeoutError::Timeout) => Answer::Stalled,
+        }
+    }
+}
+
+/// Reads many blobs at one commit or several through one `git cat-file
+/// --batch`, started on the first read. Whatever the session cannot answer
+/// goes to the one-shot command, so the bytes and errors are those of
+/// [`Repo::blob`]: a missing object, a path the line protocol cannot carry
+/// or Git would spell otherwise, a reply out of step, or no reply in time.
+#[derive(Debug)]
+pub struct Blobs<'r> {
+    repo: &'r Repo,
+    session: Option<Session>,
+    timeout: Duration,
+    #[cfg(test)]
+    spawns: usize,
+    #[cfg(test)]
+    fallbacks: usize,
+}
+
+impl Blobs<'_> {
+    /// The bytes Git stores for `path` at `commit`, with no filter or
+    /// textconv applied.
+    pub fn read(
+        &mut self,
+        commit: &CommitId,
+        path: &Path,
+    ) -> Result<Vec<u8>, GitError> {
+        if let Some(Reply::Whole(bytes)) = self.ask(commit, path, Want::Whole) {
+            return Ok(bytes);
+        }
+        #[cfg(test)]
+        {
+            self.fallbacks += 1;
+        }
+        self.repo.blob(commit, path)
+    }
+
+    /// The first [`BINARY_PROBE`] bytes of a blob, holding no more of it in
+    /// memory.
+    fn prefix(
+        &mut self,
+        commit: &CommitId,
+        path: &Path,
+    ) -> Result<Vec<u8>, GitError> {
+        if let Some(Reply::Prefix(prefix, _)) = self.ask(commit, path, Want::Prefix) {
+            return Ok(prefix);
+        }
+        #[cfg(test)]
+        {
+            self.fallbacks += 1;
+        }
+        self.repo.blob_prefix(commit, path)
+    }
+
+    fn ask(
+        &mut self,
+        commit: &CommitId,
+        path: &Path,
+        want: Want,
+    ) -> Option<Reply> {
+        let name = path.as_os_str().as_encoded_bytes();
+        if !sendable(name) || self.repo.batch_disabled.load(Ordering::Relaxed) {
+            return None;
+        }
+        if self.session.is_none() {
+            #[cfg(test)]
+            {
+                self.spawns += 1;
+            }
+            self.session = self.repo.batch();
+        }
+        let Some(session) = self.session.as_mut() else {
+            self.repo.batch_disabled.store(true, Ordering::Relaxed);
+            return None;
+        };
+        match session.ask(commit, name, want, self.timeout) {
+            Answer::Reply(reply) => {
+                if !reply.in_step() {
+                    self.session = None;
+                }
+                Some(reply)
+            },
+            Answer::Lost => {
+                self.session = None;
+                None
+            },
+            Answer::Stalled => {
+                self.session = None;
+                self.repo.batch_disabled.store(true, Ordering::Relaxed);
+                None
+            },
+        }
+    }
+}
+
 /// Keep diff output independent of user configuration.
 const OUTPUT_FLAGS: [&str; 4] = [
     "--no-ext-diff",
@@ -713,6 +991,9 @@ const RENAME_FLAGS: [&str; 2] = ["--find-renames=50%", "-l0"];
 pub struct Repo {
     root: PathBuf,
     program: &'static str,
+    /// Set when a batch reader failed to start or stalled, so the rest of
+    /// the run reads blobs one command at a time instead of waiting again.
+    batch_disabled: Arc<AtomicBool>,
 }
 
 impl Repo {
@@ -736,7 +1017,11 @@ impl Repo {
                 root.pop();
             }
             return match path_from_bytes(root) {
-                Ok(root) => Ok(Self { root, program }),
+                Ok(root) => Ok(Self {
+                    root,
+                    program,
+                    batch_disabled: Arc::default(),
+                }),
                 Err(bytes) => Err(GitError::Unexpected {
                     command,
                     output: String::from_utf8_lossy(&bytes).into_owned(),
@@ -892,9 +1177,10 @@ impl Repo {
         args.extend(["--raw", "-z", base.as_str(), "--"]);
         let ran = self.run(args)?;
         let command = ran.command.clone();
+        let mut blobs = self.blobs();
         let mut changes = Vec::new();
         for record in ran.parsed(parse_raw)? {
-            changes.push(self.change(base, &record, &command)?);
+            changes.push(self.change(&mut blobs, base, &record, &command)?);
         }
         let mut deleted: HashMap<PathBuf, usize> = changes
             .iter()
@@ -919,6 +1205,7 @@ impl Repo {
 
     fn change(
         &self,
+        blobs: &mut Blobs<'_>,
         base: &CommitId,
         record: &RawRecord,
         command: &str,
@@ -940,7 +1227,7 @@ impl Repo {
         let new_path = PathBuf::from(&record.paths[record.paths.len() - 1]);
         let old = match status {
             ChangeStatus::Added => None,
-            _ => Some(self.old_side(base, old_path, record.old_mode)?),
+            _ => Some(old_side(blobs, base, old_path, record.old_mode)?),
         };
         let new = match status {
             ChangeStatus::Deleted => None,
@@ -952,16 +1239,6 @@ impl Repo {
             new,
             untracked: false,
         })
-    }
-
-    fn old_side(
-        &self,
-        base: &CommitId,
-        path: PathBuf,
-        mode: Mode,
-    ) -> Result<Side, GitError> {
-        let binary = mode.is_regular() && has_nul(&self.blob_prefix(base, &path)?);
-        Ok(Side { path, mode, binary })
     }
 
     fn new_side(
@@ -1080,6 +1357,45 @@ impl Repo {
         self.run(blob_args(commit, path))?.bytes()
     }
 
+    /// A reader of many blobs through one Git process.
+    #[must_use]
+    pub fn blobs(&self) -> Blobs<'_> {
+        Blobs {
+            repo: self,
+            session: None,
+            timeout: REPLY_TIMEOUT,
+            #[cfg(test)]
+            spawns: 0,
+            #[cfg(test)]
+            fallbacks: 0,
+        }
+    }
+
+    /// `None` when the process cannot start: the one-shot command then
+    /// reports why.
+    fn batch(&self) -> Option<Session> {
+        let mut git = command(self.program, &self.root);
+        git.args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = Reaped(git.spawn().ok()?);
+        let stdin = child.0.stdin.take()?;
+        let stdout = BufReader::new(child.0.stdout.take()?);
+        let (wants, wanted) = mpsc::channel();
+        let (to_session, replies) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("git-cat-file".to_owned())
+            .spawn(move || serve(stdout, &wanted, &to_session))
+            .ok()?;
+        Some(Session {
+            stdin,
+            wants,
+            replies,
+            _child: child,
+        })
+    }
+
     /// The first [`BINARY_PROBE`] bytes of a blob, read without holding the
     /// rest in memory.
     fn blob_prefix(
@@ -1117,6 +1433,7 @@ mod tests {
         Repo {
             root: dir.path().to_path_buf(),
             program: GIT,
+            batch_disabled: Arc::default(),
         }
     }
 
@@ -1145,6 +1462,7 @@ mod tests {
         let repo = Repo {
             root: dir.path().to_path_buf(),
             program: MISSING,
+            batch_disabled: Arc::default(),
         };
         let err = repo.resolve_commit("-x").expect_err("leading dash");
         assert!(
@@ -1635,7 +1953,9 @@ mod tests {
         let root = dir.path().join("repo");
         fs::create_dir(&root).expect("repo dir");
         for (path, bytes) in files {
-            fs::write(root.join(path), bytes).expect("file");
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().expect("parent")).expect("dirs");
+            fs::write(file, bytes).expect("file");
         }
         for args in [
             &["init", "-q"][..],
@@ -1732,6 +2052,500 @@ mod tests {
         let prefix = read_prefix(child, "probe".to_owned()).expect("prefix");
         assert_eq!(prefix.len(), BINARY_PROBE);
         assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_batch_header_gives_the_size_of_a_blob_only() {
+        let sha1 = "a".repeat(40);
+        let sha256 = "b".repeat(64);
+        assert_eq!(
+            parse_batch_header(format!("{sha1} blob 12\n").as_bytes()),
+            Some(12)
+        );
+        assert_eq!(
+            parse_batch_header(format!("{sha256} blob 0\n").as_bytes()),
+            Some(0)
+        );
+        for refused in [
+            format!("{sha1} blob 12"),
+            format!("{sha1} tree 12\n"),
+            format!("{sha1} blob\n"),
+            format!("{sha1} blob \n"),
+            format!("{sha1} blob +12\n"),
+            format!("{sha1} blob 1x\n"),
+            format!("{sha1} blob 12 extra\n"),
+            format!("{} blob 12\n", "A".repeat(40)),
+            format!("{sha1}:src/a.ts missing\n"),
+            format!("{sha1} blob 99999999999999999999999\n"),
+            String::new(),
+        ] {
+            assert_eq!(parse_batch_header(refused.as_bytes()), None, "{refused:?}");
+        }
+        assert_eq!(parse_batch_header(b"\xff blob 1\n"), None);
+    }
+
+    #[test]
+    fn an_object_is_its_size_in_bytes_then_a_line_feed() {
+        let mut reader = io::Cursor::new(b"abc\nnext".to_vec());
+        assert_eq!(read_object(&mut reader, 3), Some(b"abc".to_vec()));
+        assert_eq!(reader.position(), 4);
+        assert_eq!(
+            read_object(&mut io::Cursor::new(b"\n".to_vec()), 0),
+            Some(Vec::new())
+        );
+        for (stream, size) in [(&b"ab"[..], 3), (b"abc", 3), (b"abcd", 3), (b"", 0)] {
+            assert_eq!(
+                read_object(&mut io::Cursor::new(stream.to_vec()), size),
+                None,
+                "{stream:?}"
+            );
+        }
+    }
+
+    fn object(size: usize) -> Vec<u8> {
+        let mut stream: Vec<u8> = (0..size)
+            .map(|i| u8::try_from(i % 251).expect("byte"))
+            .collect();
+        stream.extend_from_slice(b"\nnext");
+        stream
+    }
+
+    #[test]
+    fn an_object_prefix_drains_the_rest_up_to_the_limit() {
+        for size in [
+            0,
+            5,
+            BINARY_PROBE,
+            BINARY_PROBE + 1,
+            BINARY_PROBE + (1 << 20),
+        ] {
+            let stream = object(size);
+            let mut reader = io::Cursor::new(stream.clone());
+            let (prefix, in_step) = read_object_prefix(&mut reader, size as u64).expect("prefix");
+            assert_eq!(prefix, stream[..size.min(BINARY_PROBE)], "{size}");
+            assert!(in_step, "{size}");
+            assert_eq!(reader.position(), size as u64 + 1, "{size}");
+        }
+    }
+
+    #[test]
+    fn an_object_prefix_past_the_limit_leaves_the_rest_unread() {
+        let size = BINARY_PROBE + (1 << 20) + 1;
+        let stream = object(size);
+        let mut reader = io::Cursor::new(stream.clone());
+        let (prefix, in_step) = read_object_prefix(&mut reader, size as u64).expect("prefix");
+        assert_eq!(prefix, stream[..BINARY_PROBE]);
+        assert!(!in_step);
+        assert_eq!(reader.position(), BINARY_PROBE as u64);
+    }
+
+    #[test]
+    fn a_short_or_unterminated_object_has_no_prefix() {
+        let full = object(BINARY_PROBE + 10);
+        for (stream, size) in [
+            (&b"ab"[..], 3),
+            (&full[..BINARY_PROBE - 1], BINARY_PROBE + 10),
+            (&full[..BINARY_PROBE + 5], BINARY_PROBE + 10),
+            (&full[..BINARY_PROBE + 10], BINARY_PROBE + 10),
+            (b"abcd", 3),
+        ] {
+            assert_eq!(
+                read_object_prefix(&mut io::Cursor::new(stream.to_vec()), size as u64),
+                None,
+                "{size}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reply_is_a_blob_a_missing_object_or_out_of_step() {
+        let sha1 = "a".repeat(40);
+        let cases: [(String, Want, Option<Reply>); 6] = [
+            (
+                format!("{sha1} blob 2\nab\n"),
+                Want::Whole,
+                Some(Reply::Whole(b"ab".to_vec())),
+            ),
+            (
+                format!("{sha1} blob 2\nab\n"),
+                Want::Prefix,
+                Some(Reply::Prefix(b"ab".to_vec(), true)),
+            ),
+            (
+                format!("{sha1}:a.ts missing\n"),
+                Want::Whole,
+                Some(Reply::Missing),
+            ),
+            (
+                format!("{sha1}:a.ts ambiguous\n"),
+                Want::Prefix,
+                Some(Reply::Missing),
+            ),
+            (format!("{sha1} tree 2\nab\n"), Want::Whole, None),
+            (String::new(), Want::Whole, None),
+        ];
+        for (stream, want, expected) in cases {
+            let mut reader = io::Cursor::new(stream.clone().into_bytes());
+            assert_eq!(read_reply(&mut reader, want), expected, "{stream:?}");
+        }
+        assert!(Reply::Missing.in_step());
+        assert!(Reply::Whole(Vec::new()).in_step());
+        assert!(Reply::Prefix(Vec::new(), true).in_step());
+        assert!(!Reply::Prefix(Vec::new(), false).in_step());
+    }
+
+    #[test]
+    fn the_reader_thread_stops_at_the_first_reply_out_of_step() {
+        let sha1 = "a".repeat(40);
+        let serve_all = |stream: String, count: usize| {
+            let (wants, wanted) = mpsc::channel();
+            let (to_session, replies) = mpsc::channel();
+            for _ in 0..count {
+                wants.send(Want::Whole).expect("want");
+            }
+            drop(wants);
+            serve(io::Cursor::new(stream.into_bytes()), &wanted, &to_session);
+            drop(to_session);
+            replies.iter().collect::<Vec<_>>()
+        };
+        assert_eq!(
+            serve_all(
+                format!("{sha1} blob 1\na\nx missing\n{sha1} blob 1\nb\n"),
+                3
+            ),
+            [
+                Some(Reply::Whole(b"a".to_vec())),
+                Some(Reply::Missing),
+                Some(Reply::Whole(b"b".to_vec())),
+            ]
+        );
+        assert_eq!(
+            serve_all(format!("{sha1} tree 1\na\n{sha1} blob 1\nb\n"), 2),
+            [None]
+        );
+        let (wants, wanted) = mpsc::channel();
+        let (to_session, replies) = mpsc::channel();
+        wants.send(Want::Whole).expect("want");
+        wants.send(Want::Whole).expect("want");
+        drop(wants);
+        drop(replies);
+        serve(
+            io::Cursor::new(format!("{sha1} blob 1\na\n").into_bytes()),
+            &wanted,
+            &to_session,
+        );
+        assert_eq!(wanted.try_recv().ok().map(|_| ()), Some(()));
+    }
+
+    #[test]
+    fn only_plain_ascii_paths_are_sent_to_the_batch() {
+        assert!(sendable(b"src/[slug]/with space.ts"));
+        assert!(sendable(b""));
+        for refused in [
+            &b"line\nfeed.ts"[..],
+            b"ends\r",
+            b"a.ts\0suffix",
+            "caf\u{e9}.ts".as_bytes(),
+            b"\x7f\x80",
+        ] {
+            assert!(!sendable(refused), "{refused:?}");
+        }
+        assert!(sendable(b"\x7f"));
+    }
+
+    #[test]
+    fn ordinary_paths_are_read_through_one_batch() {
+        let big = vec![b'x'; BINARY_PROBE * 3];
+        let files: [(&str, &[u8]); 6] = [
+            ("a.ts", b"a\n"),
+            ("with space.ts", b"no final newline"),
+            ("src/[slug]/page.ts", b"page\n"),
+            ("empty.ts", b""),
+            ("holds-nul.ts", b"\0\x01\n\n"),
+            ("big.ts", &big),
+        ];
+        let (_dir, repo, head) = committed(&files);
+        let mut blobs = repo.blobs();
+        for (path, bytes) in files {
+            assert_eq!(blobs.read(&head, Path::new(path)).expect(path), bytes);
+            let prefix = blobs.prefix(&head, Path::new(path)).expect(path);
+            assert_eq!(prefix, bytes[..bytes.len().min(BINARY_PROBE)]);
+        }
+        assert_eq!((blobs.spawns, blobs.fallbacks), (1, 0));
+        assert!(!repo.batch_disabled.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_blob_far_past_the_probe_restarts_the_batch_after_its_prefix() {
+        let huge = vec![b'y'; BINARY_PROBE + (1 << 20) + 1];
+        let (_dir, repo, head) = committed(&[("huge.ts", &huge), ("a.ts", b"a\n")]);
+        let mut blobs = repo.blobs();
+        let prefix = blobs.prefix(&head, Path::new("huge.ts")).expect("huge");
+        assert_eq!(prefix, huge[..BINARY_PROBE]);
+        assert_eq!(blobs.read(&head, Path::new("a.ts")).expect("a"), b"a\n");
+        assert_eq!((blobs.spawns, blobs.fallbacks), (2, 0));
+    }
+
+    #[test]
+    fn an_unsendable_path_takes_the_one_shot_command_and_keeps_the_batch() {
+        let (_dir, repo, head) = committed(&[("a.ts", b"a\n"), ("caf\u{e9}.ts", b"cafe\n")]);
+        let mut blobs = repo.blobs();
+        assert_eq!(blobs.read(&head, Path::new("a.ts")).expect("a"), b"a\n");
+        for unsendable in ["line\nfeed.ts", "ends\r", "a.ts\0suffix", "caf\u{e9}.ts"] {
+            let path = Path::new(unsendable);
+            assert_eq!(
+                format!("{:?}", blobs.read(&head, path)),
+                format!("{:?}", repo.blob(&head, path)),
+                "{unsendable:?}"
+            );
+            assert_eq!(
+                format!("{:?}", blobs.prefix(&head, path)),
+                format!("{:?}", repo.blob_prefix(&head, path)),
+                "{unsendable:?}"
+            );
+        }
+        blobs
+            .read(&head, Path::new("a.ts\0suffix"))
+            .expect_err("a NUL names no blob");
+        assert_eq!(
+            blobs.read(&head, Path::new("caf\u{e9}.ts")).expect("cafe"),
+            b"cafe\n"
+        );
+        assert_eq!(blobs.read(&head, Path::new("a.ts")).expect("a"), b"a\n");
+        assert_eq!((blobs.spawns, blobs.fallbacks), (1, 10));
+    }
+
+    #[test]
+    fn a_missing_object_keeps_the_batch_and_an_object_out_of_step_ends_it() {
+        let (_dir, repo, head) = committed(&[("a.ts", b"a\n"), ("dir/b.ts", b"b\n")]);
+        let mut blobs = repo.blobs();
+        for absent in ["absent.ts", "dir"] {
+            let path = Path::new(absent);
+            assert_eq!(
+                blobs.read(&head, path).expect_err(absent).to_string(),
+                repo.blob(&head, path).expect_err(absent).to_string(),
+            );
+            assert_eq!(
+                blobs.prefix(&head, path).expect_err(absent).to_string(),
+                repo.blob_prefix(&head, path).expect_err(absent).to_string(),
+            );
+            assert_eq!(blobs.read(&head, Path::new("a.ts")).expect("a"), b"a\n");
+        }
+        assert_eq!((blobs.spawns, blobs.fallbacks), (3, 4));
+        assert!(!repo.batch_disabled.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_batch_that_cannot_start_is_not_tried_again_in_the_run() {
+        let dir = TempDir::new().expect("temp dir");
+        let repo = Repo {
+            root: dir.path().to_path_buf(),
+            program: MISSING,
+            batch_disabled: Arc::default(),
+        };
+        let mut blobs = repo.blobs();
+        let err = blobs.read(&sha('a'), Path::new("a")).expect_err("missing");
+        assert!(matches!(err, GitError::GitMissing), "{err:?}");
+        let err = blobs
+            .prefix(&sha('a'), Path::new("a"))
+            .expect_err("missing");
+        assert!(matches!(err, GitError::GitMissing), "{err:?}");
+        assert!(repo.batch_disabled.load(Ordering::Relaxed));
+        assert_eq!((blobs.spawns, blobs.fallbacks), (1, 2));
+        let clone = repo.clone();
+        let mut later = clone.blobs();
+        later.read(&sha('a'), Path::new("a")).expect_err("missing");
+        assert_eq!((later.spawns, later.fallbacks), (0, 1));
+    }
+
+    /// A tree that holds `café.ts` spelled precomposed and decomposed, read
+    /// with `core.precomposeUnicode` on.
+    #[test]
+    fn both_spellings_of_a_non_ascii_path_read_as_the_one_shot_command_reads_them() {
+        use std::fmt::Write as _;
+        let (dir, repo, _) = committed(&[("a.ts", b"a\n")]);
+        let git = |args: &[&str], input: &[u8]| {
+            let mut child = isolate_git(&mut Command::new(GIT), dir.path())
+                .args(args)
+                .current_dir(repo.root())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("git");
+            child
+                .stdin
+                .take()
+                .expect("stdin")
+                .write_all(input)
+                .expect("input");
+            let output = child.wait_with_output().expect("git");
+            assert!(output.status.success(), "git {args:?}");
+            String::from_utf8(output.stdout)
+                .expect("utf-8")
+                .trim()
+                .to_owned()
+        };
+        let composed = "caf\u{e9}.ts";
+        let decomposed = "cafe\u{301}.ts";
+        let mut listing = String::new();
+        for (name, text) in [(composed, "composed\n"), (decomposed, "decomposed\n")] {
+            let id = git(&["hash-object", "-w", "--stdin"], text.as_bytes());
+            writeln!(listing, "100644 blob {id}\t{name}").expect("listing");
+        }
+        let tree = git(&["mktree"], listing.as_bytes());
+        let commit = git(
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit-tree",
+                "-m",
+                "B",
+                &tree,
+            ],
+            b"",
+        );
+        git(&["config", "core.precomposeUnicode", "true"], b"");
+        let commit = CommitId::parse(&commit).expect("commit");
+        let mut blobs = repo.blobs();
+        for name in [composed, decomposed] {
+            let path = Path::new(name);
+            assert_eq!(
+                format!("{:?}", blobs.read(&commit, path)),
+                format!("{:?}", repo.blob(&commit, path)),
+                "{name:?}"
+            );
+            assert_eq!(
+                format!("{:?}", blobs.prefix(&commit, path)),
+                format!("{:?}", repo.blob_prefix(&commit, path)),
+                "{name:?}"
+            );
+        }
+        assert_eq!((blobs.spawns, blobs.fallbacks), (0, 4));
+    }
+
+    #[cfg(unix)]
+    fn sh_quote(path: &Path) -> String {
+        format!("'{}'", path.to_str().expect("utf-8").replace('\'', r"'\''"))
+    }
+
+    /// A `git` that appends each argument list to the returned log and then
+    /// runs `body`, with `$git` naming the real one. It has run once before
+    /// it is returned, since a script written moments before may still be
+    /// busy for `exec` while another thread forks.
+    #[cfg(unix)]
+    fn wrapper(
+        dir: &TempDir,
+        body: &str,
+    ) -> (&'static str, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::var_os("PATH").expect("PATH");
+        let real = std::env::split_paths(&path)
+            .map(|dir| dir.join(GIT))
+            .find(|git| git.is_file())
+            .expect("git on PATH");
+        let log = dir.path().join("git.log");
+        let script = dir.path().join("logging-git");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nlog={}\ngit={}\nprintf '%s\\n' \"$*\" >> \"$log\"\n{body}\n",
+                sh_quote(&log),
+                sh_quote(&real)
+            ),
+        )
+        .expect("wrapper");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let ready = (0..100).any(|_| {
+            let ran = Command::new(&script)
+                .arg("--version")
+                .output()
+                .is_ok_and(|out| out.status.success());
+            if !ran {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            ran
+        });
+        assert!(ready, "{} never ran", script.display());
+        fs::remove_file(&log).expect("log");
+        let program = Box::leak(script.to_str().expect("utf-8").to_owned().into_boxed_str());
+        (program, log)
+    }
+
+    #[cfg(unix)]
+    fn launches(
+        log: &Path,
+        args: &str,
+    ) -> usize {
+        fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains(args))
+            .count()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_git_process_serves_the_whole_batch() {
+        let (dir, repo, head) = committed(&[("a.ts", b"a\n"), ("b.ts", b"b\n")]);
+        let (program, log) = wrapper(&dir, "exec \"$git\" \"$@\"");
+        let logged = Repo { program, ..repo };
+        let mut blobs = logged.blobs();
+        for path in ["a.ts", "b.ts", "a.ts"] {
+            blobs.read(&head, Path::new(path)).expect(path);
+            blobs.prefix(&head, Path::new(path)).expect(path);
+        }
+        assert_eq!(launches(&log, "cat-file --batch"), 1);
+        assert_eq!(launches(&log, "cat-file blob"), 0);
+    }
+
+    /// Runs `work` on its own thread and fails the test if it takes longer
+    /// than `limit`, so a hang is a failure rather than a stuck run.
+    #[cfg(unix)]
+    fn within(
+        limit: Duration,
+        work: impl FnOnce() + Send + 'static,
+    ) {
+        let (done, finished) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            work();
+            let _ = done.send(());
+        });
+        match finished.recv_timeout(limit) {
+            Ok(()) => worker.join().expect("worker"),
+            Err(RecvTimeoutError::Disconnected) => {
+                if let Err(panic) = worker.join() {
+                    std::panic::resume_unwind(panic);
+                }
+            },
+            Err(RecvTimeoutError::Timeout) => panic!("still running after {limit:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_batch_behind_a_wrapper_that_holds_output_falls_back_for_the_run() {
+        within(Duration::from_secs(30), || {
+            let (dir, repo, head) = committed(&[("a.ts", b"a\n"), ("b.ts", b"b\n")]);
+            let (program, log) = wrapper(
+                &dir,
+                "out=$(mktemp) || exit 1\n\"$git\" \"$@\" > \"$out\"\nstatus=$?\ncat \"$out\"\nrm -f \"$out\"\nexit $status",
+            );
+            let holding = Repo { program, ..repo };
+            let mut blobs = holding.blobs();
+            blobs.timeout = Duration::from_millis(300);
+            assert_eq!(blobs.read(&head, Path::new("a.ts")).expect("a"), b"a\n");
+            assert_eq!(blobs.prefix(&head, Path::new("b.ts")).expect("b"), b"b\n");
+            assert_eq!((blobs.spawns, blobs.fallbacks), (1, 2));
+            assert!(holding.batch_disabled.load(Ordering::Relaxed));
+            let mut later = holding.blobs();
+            assert_eq!(later.read(&head, Path::new("b.ts")).expect("b"), b"b\n");
+            assert_eq!((later.spawns, later.fallbacks), (0, 1));
+            assert_eq!(launches(&log, "cat-file --batch"), 1);
+            assert_eq!(launches(&log, "cat-file blob"), 3);
+            drop(dir);
+        });
     }
 
     #[test]
@@ -1919,6 +2733,7 @@ mod tests {
         for status in *b"UCX" {
             let err = repo
                 .change(
+                    &mut repo.blobs(),
                     &sha('a'),
                     &record(status, 0o100_644, 0o100_644, &["a", "b"]),
                     "git diff",

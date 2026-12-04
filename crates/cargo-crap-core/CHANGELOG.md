@@ -6,6 +6,13 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Added
 
+- `git::Repo::blobs` returns a `git::Blobs` reader that serves many blob reads
+  through one `git cat-file --batch` process. A path with a line break, a NUL
+  or a non-ASCII byte, a missing object, an unexpected reply or a reply that
+  takes longer than 3 seconds falls back to `Repo::blob`, so bytes and errors
+  match it. A batch that cannot start or stalls is not tried again by the same
+  `Repo`. `Repo::changes` probes base sides for NUL bytes through one such
+  reader.
 - `CacheKey::with_identity` builds a triage cache key that also covers
   front-end identity fields, such as function names and positions, for
   excerpts that do not identify the functions they were taken from. An empty

@@ -2196,6 +2196,75 @@ mod cli {
             out
         }
 
+        /// The command with a `git` on `PATH` that records each call and then
+        /// runs `body`, with `$git` naming the real one, and the recorded
+        /// argument lists. The command is killed and the test fails after
+        /// `limit`.
+        #[cfg(unix)]
+        pub(super) fn run_logging_git(
+            &self,
+            body: &str,
+            limit: std::time::Duration,
+            args: &[&str],
+        ) -> (Output, String) {
+            use std::os::unix::fs::PermissionsExt;
+            let quote =
+                |path: &Path| format!("'{}'", path.to_str().unwrap().replace('\'', r"'\''"));
+            let path = std::env::var_os("PATH").unwrap();
+            let real = std::env::split_paths(&path)
+                .map(|dir| dir.join("git"))
+                .find(|git| git.is_file())
+                .expect("git on PATH");
+            let bin = self.dir.path().join("logging-bin");
+            fs::create_dir_all(&bin).unwrap();
+            let log = self.dir.path().join("git-calls.log");
+            let git = bin.join("git");
+            fs::write(
+                &git,
+                format!(
+                    "#!/bin/sh\nlog={}\ngit={}\nprintf '%s\\n' \"$*\" >> \"$log\"\n{body}\n",
+                    quote(&log),
+                    quote(&real)
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+            // A script written moments before may still be busy for `exec`
+            // while another test thread forks.
+            let ready = (0..100).any(|_| {
+                let ran = Command::new(&git)
+                    .arg("--version")
+                    .output()
+                    .is_ok_and(|out| out.status.success());
+                if !ran {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                ran
+            });
+            assert!(ready, "{} never ran", git.display());
+            fs::remove_file(&log).unwrap();
+            let mut paths = vec![bin];
+            paths.extend(std::env::split_paths(&path));
+            let child = self
+                .crapts(&self.root())
+                .env("PATH", std::env::join_paths(paths).unwrap())
+                .args(args)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = child.id().to_string();
+            let (done, finished) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = done.send(child.wait_with_output());
+            });
+            let Ok(out) = finished.recv_timeout(limit) else {
+                let _ = Command::new("kill").args(["-9", &pid]).status();
+                panic!("crapts still running after {limit:?}");
+            };
+            (out.unwrap(), fs::read_to_string(&log).unwrap())
+        }
+
         pub(super) fn run(
             &self,
             extra: &[&str],
@@ -2772,6 +2841,84 @@ mod cli {
         }
         assert_eq!(changed["head"]["dirty"], false);
         assert_eq!(report["summary"]["changed_failures"], 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn base_blobs_are_read_through_the_same_git_processes_however_many_files_changed() {
+        let batches = [2, 7].map(|files| {
+            let sources: Vec<(String, String)> = (0..files)
+                .map(|i| {
+                    (
+                        format!("src/f{i}.ts"),
+                        format!("export function f{i}(x: number) {{ return x }}\n"),
+                    )
+                })
+                .collect();
+            let committed: Vec<(&str, &str)> = sources
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str()))
+                .collect();
+            let repo = Repo::with(&committed);
+            for (i, (path, text)) in sources.iter().enumerate() {
+                repo.write(
+                    path,
+                    format!("{text}export function g{i}(x: number) {{ return x ? 1 : 2 }}\n"),
+                );
+            }
+            let (out, calls) = repo.run_logging_git(
+                "exec \"$git\" \"$@\"",
+                std::time::Duration::from_secs(60),
+                &["--duplicates", "--base", "main", "--format", "json"],
+            );
+            common::check(&out, 0);
+            let changed = &report_of(&out.stdout)["changed"];
+            assert_eq!(changed["counts"]["touched"], files, "{calls}");
+            let blob_reads = calls
+                .lines()
+                .filter(|l| l.contains(" cat-file blob "))
+                .count();
+            assert_eq!(blob_reads, 0, "{calls}");
+            calls
+                .lines()
+                .filter(|l| l.ends_with(" cat-file --batch"))
+                .count()
+        });
+        assert_eq!(batches, [2, 2]);
+    }
+
+    /// Git behind such a wrapper waits for the next request while the
+    /// wrapper waits for Git to exit.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_wrapper_that_holds_output_until_exit_still_compares() {
+        let repo = Repo::with(&[
+            ("src/a.ts", "export function a(x: number) { return x }\n"),
+            ("src/b.ts", "export function b(x: number) { return x }\n"),
+        ]);
+        for name in ["a", "b"] {
+            repo.write(
+                &format!("src/{name}.ts"),
+                format!(
+                    "export function {name}(x: number) {{ return x }}\nexport function {name}2(x: number) {{ return x ? 1 : 2 }}\n"
+                ),
+            );
+        }
+        let args = ["--duplicates", "--base", "main", "--format", "json"];
+        let (out, calls) = repo.run_logging_git(
+            "out=$(mktemp) || exit 1\n\"$git\" \"$@\" > \"$out\"\nstatus=$?\ncat \"$out\"\nrm -f \"$out\"\nexit $status",
+            std::time::Duration::from_secs(60),
+            &args,
+        );
+        common::check(&out, 0);
+        let direct = repo.run_in(&repo.root(), &args);
+        assert_eq!(out.stdout, direct.stdout);
+        assert_eq!(out.stderr, direct.stderr);
+        let batches = calls
+            .lines()
+            .filter(|l| l.ends_with(" cat-file --batch"))
+            .count();
+        assert_eq!(batches, 1, "{calls}");
     }
 
     #[test]
