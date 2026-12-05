@@ -13,9 +13,9 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const GIT: &str = "git";
@@ -43,6 +43,16 @@ impl fmt::Display for CommitId {
         f: &mut fmt::Formatter<'_>,
     ) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// A blob written to a scratch store, named by its object id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ObjectId(String);
+
+impl ObjectId {
+    fn as_os_str(&self) -> &OsStr {
+        OsStr::new(&self.0)
     }
 }
 
@@ -211,6 +221,11 @@ impl Ran {
             command,
             output: line,
         })
+    }
+
+    /// Object ids and commit ids share one form.
+    fn object_id(self) -> Result<ObjectId, GitError> {
+        self.commit().map(|CommitId(hex)| ObjectId(hex))
     }
 }
 
@@ -537,6 +552,361 @@ fn parse_unmerged(listing: &str) -> Result<Vec<PathBuf>, String> {
     Ok(paths.into_iter().collect())
 }
 
+/// One hunk of a `-U0` patch with the head lines it adds, each ending in
+/// its line feed unless Git marked it as the last line without one.
+#[derive(Debug, PartialEq, Eq)]
+struct Edit<'a> {
+    hunk: Hunk,
+    added: Vec<&'a [u8]>,
+}
+
+fn lossy(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn lines_of(text: &[u8]) -> std::slice::SplitInclusive<'_, u8, impl FnMut(&u8) -> bool> {
+    text.split_inclusive(|&b| b == b'\n')
+}
+
+/// The hunks of a `-U0 --text` patch of one file pair. Hunk bodies are read
+/// by their counts: an added line `++ x` prints as `+++ x`, which a prefix
+/// test would take for a file header.
+fn parse_patch(patch: &[u8]) -> Result<Vec<Edit<'_>>, String> {
+    let mut edits = Vec::new();
+    let mut files = 0;
+    let mut lines = lines_of(patch).peekable();
+    while let Some(line) = lines.next() {
+        if line.starts_with(b"diff --git ") {
+            files += 1;
+            if files > 1 {
+                return Err(lossy(line));
+            }
+        }
+        if !line.starts_with(b"@@ ") {
+            continue;
+        }
+        let header = line.strip_suffix(b"\n").unwrap_or(line);
+        let hunk = parse_hunk_header(header).ok_or_else(|| lossy(header))?;
+        let (mut removing, mut adding) = (hunk.base_count, hunk.head_count);
+        let mut added = Vec::new();
+        while removing > 0 || adding > 0 {
+            let line = lines.next().ok_or_else(|| lossy(header))?;
+            let unterminated = lines.next_if(|next| next.starts_with(b"\\")).is_some();
+            match line.split_first() {
+                Some((b'-', _)) if removing > 0 => removing -= 1,
+                Some((b'+', text)) if adding > 0 => {
+                    adding -= 1;
+                    added.push(if unterminated {
+                        text.strip_suffix(b"\n").unwrap_or(text)
+                    } else {
+                        text
+                    });
+                },
+                _ => return Err(lossy(line)),
+            }
+        }
+        edits.push(Edit { hunk, added });
+    }
+    Ok(edits)
+}
+
+/// `edits` applied to `base`: the head side of the patch. `None` when a
+/// hunk starts before the previous one ends or runs past the end of `base`.
+fn rebuild(
+    base: &[u8],
+    edits: &[Edit<'_>],
+) -> Option<Vec<u8>> {
+    let lines: Vec<&[u8]> = lines_of(base).collect();
+    let mut head = Vec::with_capacity(base.len());
+    let mut next = 0;
+    for Edit { hunk, added } in edits {
+        let kept = first_line(hunk.base_start, hunk.base_count).checked_sub(1)? as usize;
+        let end = kept + hunk.base_count as usize;
+        lines.get(kept..end)?;
+        head.extend(lines.get(next..kept)?.concat());
+        head.extend(added.concat());
+        next = end;
+    }
+    head.extend(lines[next..].concat());
+    Some(head)
+}
+
+/// A line's text and whether a line feed ends it, with the CR before that
+/// line feed dropped, as `--ignore-cr-at-eol` compares lines.
+fn line_body(line: &[u8]) -> (&[u8], bool) {
+    match line.strip_suffix(b"\n") {
+        Some(body) => (body.strip_suffix(b"\r").unwrap_or(body), true),
+        None => (line, false),
+    }
+}
+
+fn same_lines(
+    a: &[u8],
+    b: &[u8],
+) -> bool {
+    lines_of(a).map(line_body).eq(lines_of(b).map(line_body))
+}
+
+/// Where a line of the converted head lands among the raw head lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Landing {
+    Lines {
+        first: u32,
+        last: u32,
+    },
+    /// No raw line: the position after raw line `n`, 0 before line 1.
+    After(u32),
+}
+
+impl Landing {
+    fn line(at: u32) -> Self {
+        Self::Lines {
+            first: at,
+            last: at,
+        }
+    }
+
+    /// The raw line a deletion point after this landing follows.
+    fn after(self) -> u32 {
+        match self {
+            Self::Lines { last, .. } => last,
+            Self::After(line) => line,
+        }
+    }
+}
+
+/// The first line a range covers. A range with count 0 sits after `start`,
+/// so the line it would begin is the next one.
+fn first_line(
+    start: u32,
+    count: u32,
+) -> u32 {
+    if count == 0 { start + 1 } else { start }
+}
+
+/// The last line a range covers, or for count 0 the line it sits after.
+fn last_line(
+    start: u32,
+    count: u32,
+) -> u32 {
+    first_line(start, count) + count - 1
+}
+
+/// Whether converted `line` lies inside alignment hunk `a`.
+fn spans(
+    a: &Hunk,
+    line: u32,
+) -> bool {
+    let first = first_line(a.head_start, a.head_count);
+    first <= line && line - first < a.head_count
+}
+
+/// The hunks of the raw head (base side) against the converted head (head
+/// side), walked once for converted lines that never decrease, as Git
+/// prints the hunks of one file.
+struct Alignment<'a> {
+    rest: &'a [Hunk],
+    raw_end: u32,
+    converted_end: u32,
+}
+
+impl<'a> Alignment<'a> {
+    fn new(hunks: &'a [Hunk]) -> Self {
+        Self {
+            rest: hunks,
+            raw_end: 0,
+            converted_end: 0,
+        }
+    }
+
+    /// Passes the alignment hunks that end before converted `line`.
+    fn seek(
+        &mut self,
+        line: u32,
+    ) -> Option<&'a Hunk> {
+        while let Some((a, rest)) = self.rest.split_first()
+            && last_line(a.head_start, a.head_count) < line
+        {
+            self.raw_end = last_line(a.base_start, a.base_count);
+            self.converted_end = last_line(a.head_start, a.head_count);
+            self.rest = rest;
+        }
+        self.rest.first()
+    }
+
+    fn land(
+        &mut self,
+        line: u32,
+    ) -> Landing {
+        match self.seek(line) {
+            Some(a) if spans(a, line) => {
+                let raw = first_line(a.base_start, a.base_count);
+                if a.base_count == a.head_count {
+                    Landing::line(raw + line - first_line(a.head_start, a.head_count))
+                } else if a.base_count == 0 {
+                    Landing::After(a.base_start)
+                } else {
+                    Landing::Lines {
+                        first: raw,
+                        last: raw + a.base_count - 1,
+                    }
+                }
+            },
+            _ => Landing::line(self.raw_end + line - self.converted_end),
+        }
+    }
+
+    /// The raw head range of a hunk over converted lines: from the first to
+    /// the last raw line its lines land on, or a deletion point when none
+    /// does.
+    fn land_added(
+        &mut self,
+        start: u32,
+        count: u32,
+    ) -> (u32, u32) {
+        let point = self.land(start).after();
+        let mut span = None;
+        for line in start..start + count {
+            if let Landing::Lines { first, last } = self.land(line) {
+                span = Some(span.map_or((first, last), |(first, _)| (first, last)));
+            }
+        }
+        span.map_or((point, 0), |(first, last)| (first, last + 1 - first))
+    }
+
+    /// A deletion point after converted line `k`. When `k` and `k + 1` share
+    /// one unequal alignment hunk, the deletion fell inside the raw lines
+    /// that hunk rewrote, so they count as changed.
+    fn land_deletion(
+        &mut self,
+        k: u32,
+    ) -> (u32, u32) {
+        let point = self.land(k).after();
+        match self.rest.first() {
+            Some(a) if a.base_count != a.head_count && spans(a, k) && spans(a, k + 1) => {
+                (a.base_start, a.base_count)
+            },
+            _ => (point, 0),
+        }
+    }
+}
+
+/// Renumbers the head side of `hunks`, taken over the converted head, onto
+/// the raw head through `alignment`. Base numbers stay as they are.
+fn remap(
+    hunks: Vec<Hunk>,
+    alignment: &[Hunk],
+) -> Vec<Hunk> {
+    let mut alignment = Alignment::new(alignment);
+    hunks
+        .into_iter()
+        .map(|hunk| {
+            let (head_start, head_count) = if hunk.head_count == 0 {
+                alignment.land_deletion(hunk.head_start)
+            } else {
+                alignment.land_added(hunk.head_start, hunk.head_count)
+            };
+            Hunk {
+                head_start,
+                head_count,
+                ..hunk
+            }
+        })
+        .collect()
+}
+
+/// A temporary object directory that borrows the repository's objects as
+/// an alternate, so hashing the working tree writes nothing into the
+/// user's object store. Removed on drop.
+#[derive(Debug)]
+struct Scratch {
+    dir: PathBuf,
+    alternates: OsString,
+}
+
+impl Scratch {
+    fn new(objects: &Path) -> io::Result<Self> {
+        Self::in_dir(&temp_root(), &NEXT_TEMP, objects)
+    }
+
+    fn in_dir(
+        parent: &Path,
+        next: &AtomicU64,
+        objects: &Path,
+    ) -> io::Result<Self> {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(false);
+        // Loose objects of private source in a shared temp directory.
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        for _ in 0..TEMP_ATTEMPTS {
+            let dir = parent.join(scratch_name(next.fetch_add(1, Ordering::Relaxed)));
+            match builder.create(&dir) {
+                Ok(()) => {
+                    return Ok(Self {
+                        dir,
+                        alternates: quoted_alternate(objects),
+                    });
+                },
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {},
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::ErrorKind::AlreadyExists.into())
+    }
+
+    fn command(
+        &self,
+        program: &str,
+        root: &Path,
+    ) -> Command {
+        let mut git = command(program, root);
+        git.env("GIT_OBJECT_DIRECTORY", &self.dir)
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &self.alternates);
+        git
+    }
+}
+
+impl Drop for Scratch {
+    // Git writes loose objects read-only. On Windows the standard library's
+    // `remove_dir_all` removes read-only files too: the reconciled hunk
+    // tests check on every platform that no store is left behind.
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The temporary directory made absolute: Git runs from the worktree root,
+/// so a relative `TMPDIR` would name another directory there.
+fn temp_root() -> PathBuf {
+    let dir = std::env::temp_dir();
+    // Only an empty path has no absolute form, and it stays as it was.
+    std::path::absolute(&dir).unwrap_or(dir)
+}
+
+fn scratch_name(n: u64) -> String {
+    format!("cargo-crap-git-{}-{n}.objects", std::process::id())
+}
+
+/// Git splits `GIT_ALTERNATE_OBJECT_DIRECTORIES` on the platform's path
+/// separator unless an entry is a C-style quoted string, so the one entry
+/// is always quoted.
+fn quoted_alternate(objects: &Path) -> OsString {
+    let mut quoted = vec![b'"'];
+    for &byte in objects.as_os_str().as_encoded_bytes() {
+        if matches!(byte, b'"' | b'\\') {
+            quoted.push(b'\\');
+        }
+        quoted.push(byte);
+    }
+    quoted.push(b'"');
+    // The object directory came from Git's output through `path_from_bytes`,
+    // and escaping inserts ASCII only, so the bytes still form a path.
+    path_from_bytes(quoted)
+        .expect("an escaped object directory is a path")
+        .into_os_string()
+}
+
 /// Git records a regular file as executable by its owner execute bit.
 fn is_executable(meta: &fs::Metadata) -> bool {
     #[cfg(unix)]
@@ -571,8 +941,8 @@ fn file_prefix(path: &Path) -> io::Result<Vec<u8>> {
     Ok(prefix)
 }
 
-/// The base side of a pair whose new side is not in the index, which only
-/// `git diff --no-index` can compare. Removed on drop.
+/// The empty side an untracked file with no base is compared with, which
+/// only `git diff --no-index` can do. Removed on drop.
 #[derive(Debug)]
 struct TempFile(PathBuf);
 
@@ -584,7 +954,7 @@ const TEMP_ATTEMPTS: usize = 100;
 
 impl TempFile {
     fn with(bytes: &[u8]) -> io::Result<Self> {
-        Self::in_dir(&std::env::temp_dir(), &NEXT_TEMP, bytes)
+        Self::in_dir(&temp_root(), &NEXT_TEMP, bytes)
     }
 
     fn in_dir(
@@ -907,6 +1277,21 @@ impl Blobs<'_> {
         self.repo.blob(commit, path)
     }
 
+    /// [`Repo::hunks`], with any stored base it rebuilds from read through
+    /// this reader instead of one `git cat-file blob` per change.
+    ///
+    /// # Errors
+    ///
+    /// As [`Repo::hunks`].
+    pub fn hunks(
+        &mut self,
+        base: &CommitId,
+        change: &Change,
+    ) -> Result<Vec<Hunk>, GitError> {
+        let repo = self.repo;
+        repo.hunks_reading(base, change, |path| self.read(base, path))
+    }
+
     /// The first [`BINARY_PROBE`] bytes of a blob, holding no more of it in
     /// memory.
     fn prefix(
@@ -987,10 +1372,37 @@ const PATCH_FLAGS: [&str; 5] = [
 /// regardless of repository size or user configuration.
 const RENAME_FLAGS: [&str; 2] = ["--find-renames=50%", "-l0"];
 
+/// How `Repo::hunks` reads a change.
+enum Reading<'a> {
+    /// Out of the index, with a regular old side at the same path.
+    Reconciled(&'a Side, &'a Side),
+    /// Out of the index with no old side.
+    Untracked,
+    /// In the index, with a regular new side and no old side or a regular one.
+    Aligned(&'a Side),
+    /// Any other change, whose hunks Git prints with nothing to renumber.
+    AsPrinted,
+}
+
+impl<'a> Reading<'a> {
+    fn of(change: &'a Change) -> Self {
+        let regular = |side: &Side| side.mode.is_regular();
+        match (change.untracked, &change.old, &change.new) {
+            (true, Some(old), Some(new)) => Self::Reconciled(old, new),
+            (true, ..) => Self::Untracked,
+            (false, old, Some(new)) if regular(new) && old.as_ref().is_none_or(regular) => {
+                Self::Aligned(new)
+            },
+            _ => Self::AsPrinted,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Repo {
     root: PathBuf,
     program: &'static str,
+    objects: OnceLock<PathBuf>,
     /// Set when a batch reader failed to start or stalled, so the rest of
     /// the run reads blobs one command at a time instead of waiting again.
     batch_disabled: Arc<AtomicBool>,
@@ -1020,6 +1432,7 @@ impl Repo {
                 Ok(root) => Ok(Self {
                     root,
                     program,
+                    objects: OnceLock::new(),
                     batch_disabled: Arc::default(),
                 }),
                 Err(bytes) => Err(GitError::Unexpected {
@@ -1284,15 +1697,55 @@ impl Repo {
         Ok(())
     }
 
-    /// The zero-context hunks of one change. Both paths go in the pathspec,
-    /// since with the new path alone Git reports a renamed file as added. A
-    /// new side outside the index is compared with the base blob, or with
-    /// nothing when there is no old side, through `git diff --no-index`.
+    /// The zero-context hunks of one change, with the head side numbered on
+    /// the lines on disk. A change in the index with a regular new side and
+    /// no old side or a regular one takes Git's own diff of the base with
+    /// the working tree, renumbered through the head Git compared. A
+    /// reconciled change has no index-aware diff, so its base blob is
+    /// compared with its working-tree bytes converted at the new path. A new
+    /// side outside the index with no old side is compared with nothing
+    /// through `git diff --no-index`. Any other change takes Git's hunks as
+    /// they are.
     pub fn hunks(
         &self,
         base: &CommitId,
         change: &Change,
     ) -> Result<Vec<Hunk>, GitError> {
+        self.hunks_reading(base, change, |path| self.blob(base, path))
+    }
+
+    /// [`Repo::hunks`], reading a stored base at `base` through `read`.
+    fn hunks_reading(
+        &self,
+        base: &CommitId,
+        change: &Change,
+        read: impl FnOnce(&Path) -> Result<Vec<u8>, GitError>,
+    ) -> Result<Vec<Hunk>, GitError> {
+        match Reading::of(change) {
+            Reading::Reconciled(old, new) => self.reconciled_hunks(base, old, new),
+            Reading::Untracked => self.untracked_hunks(change),
+            Reading::Aligned(new) => self.aligned_hunks(base, change, new, read),
+            Reading::AsPrinted => self.tracked_hunks(base, change),
+        }
+    }
+
+    fn tracked_hunks(
+        &self,
+        base: &CommitId,
+        change: &Change,
+    ) -> Result<Vec<Hunk>, GitError> {
+        let (patch, command) = self.tracked_patch(base, change)?;
+        parse_hunks(&patch).map_err(|output| GitError::Unexpected { command, output })
+    }
+
+    /// The patch of `git diff <base>` over the change's paths, and the
+    /// command that printed it. Both paths go in the pathspec, since with
+    /// the new path alone Git reports a renamed file as added.
+    fn tracked_patch(
+        &self,
+        base: &CommitId,
+        change: &Change,
+    ) -> Result<(Vec<u8>, String), GitError> {
         let mut paths: Vec<&OsStr> = [&change.old, &change.new]
             .into_iter()
             .flatten()
@@ -1300,10 +1753,7 @@ impl Repo {
             .collect();
         // With no pathspec the diff would cover the whole repository.
         if paths.is_empty() {
-            return Ok(Vec::new());
-        }
-        if change.untracked {
-            return self.untracked_hunks(base, change);
+            return Ok((Vec::new(), String::new()));
         }
         paths.dedup();
         let mut args: Vec<&OsStr> = vec![OsStr::new("diff")];
@@ -1313,22 +1763,199 @@ impl Repo {
         args.extend(paths);
         let ran = self.run(args)?;
         let command = ran.command.clone();
+        Ok((ran.bytes()?, command))
+    }
+
+    /// Git's own diff of the base with the working tree, renumbered onto the
+    /// lines on disk. The stored base and the patch rebuild the exact head
+    /// Git compared: the index blob of a stat-clean entry, or the working
+    /// tree as Git converted it with the index at hand. Converting the file
+    /// again would miss an entry staged under another clean filter and
+    /// attributes Git read from the index.
+    fn aligned_hunks(
+        &self,
+        base: &CommitId,
+        change: &Change,
+        new: &Side,
+        read: impl FnOnce(&Path) -> Result<Vec<u8>, GitError>,
+    ) -> Result<Vec<Hunk>, GitError> {
+        let (patch, command) = self.tracked_patch(base, change)?;
+        let unexpected = |output| GitError::Unexpected {
+            command: command.clone(),
+            output,
+        };
+        let edits = parse_patch(&patch).map_err(unexpected)?;
+        if edits.is_empty() {
+            return Ok(Vec::new());
+        }
+        let stored = stored(change.old.as_ref(), read)?;
+        let compared = rebuild(&stored, &edits).ok_or_else(|| unexpected(lossy(&patch)))?;
+        let hunks = edits.iter().map(|edit| edit.hunk).collect();
+        self.onto_disk(hunks, &self.working_bytes(new)?, &compared)
+    }
+
+    /// Renumbers `hunks`, taken over `head`, onto the lines of `disk`.
+    fn onto_disk(
+        &self,
+        hunks: Vec<Hunk>,
+        disk: &[u8],
+        head: &[u8],
+    ) -> Result<Vec<Hunk>, GitError> {
+        if same_lines(disk, head) {
+            return Ok(hunks);
+        }
+        let scratch = self.scratch()?;
+        let raw = self.hash(&scratch, disk, None)?;
+        let head = self.hash(&scratch, head, None)?;
+        Ok(remap(hunks, &self.alignment(&scratch, &raw, &head)?))
+    }
+
+    /// The stored base gets no conversion: a clean filter that is not
+    /// idempotent would otherwise touch every line.
+    fn reconciled_hunks(
+        &self,
+        base: &CommitId,
+        old: &Side,
+        new: &Side,
+    ) -> Result<Vec<Hunk>, GitError> {
+        let disk = self.working_bytes(new)?;
+        let scratch = self.scratch()?;
+        let converted = self.hash(&scratch, &disk, Some(&new.path))?;
+        let mut stored = OsString::from(format!("{base}:"));
+        stored.push(&old.path);
+        let hunks = self.blob_hunks(&scratch, &[], &stored, converted.as_os_str())?;
+        if hunks.is_empty() {
+            return Ok(hunks);
+        }
+        let raw = self.hash(&scratch, &disk, None)?;
+        if raw == converted {
+            return Ok(hunks);
+        }
+        Ok(remap(hunks, &self.alignment(&scratch, &raw, &converted)?))
+    }
+
+    fn working_bytes(
+        &self,
+        side: &Side,
+    ) -> Result<Vec<u8>, GitError> {
+        let file = self.root.join(&side.path);
+        fs::read(&file).map_err(io_error(&file))
+    }
+
+    fn scratch(&self) -> Result<Scratch, GitError> {
+        Scratch::new(self.objects()?).map_err(io_error(&std::env::temp_dir()))
+    }
+
+    /// The repository's object directory, absolute, which a linked worktree
+    /// shares with its main one.
+    fn objects(&self) -> Result<&Path, GitError> {
+        if let Some(objects) = self.objects.get() {
+            return Ok(objects);
+        }
+        let ran = self.run(["rev-parse", "--git-path", "objects"])?;
+        let command = ran.command.clone();
+        let mut path = ran.bytes()?;
+        if path.last() == Some(&b'\n') {
+            path.pop();
+        }
+        let objects = path_from_bytes(path).map_err(|bytes| GitError::Unexpected {
+            command,
+            output: String::from_utf8_lossy(&bytes).into_owned(),
+        })?;
+        Ok(self.objects.get_or_init(|| self.root.join(objects)))
+    }
+
+    /// Writes `bytes` into the scratch store and returns the object id:
+    /// converted as Git would store them at `path`, or unconverted.
+    /// `core.safecrlf` would refuse mixed line endings that `git diff`
+    /// only warns about.
+    fn hash(
+        &self,
+        scratch: &Scratch,
+        bytes: &[u8],
+        path: Option<&Path>,
+    ) -> Result<ObjectId, GitError> {
+        let mut args: Vec<OsString> = ["-c", "core.safecrlf=false", "hash-object", "-w", "--stdin"]
+            .map(OsString::from)
+            .into();
+        args.push(match path {
+            Some(path) => {
+                let mut at = OsString::from("--path=");
+                at.push(path);
+                at
+            },
+            None => OsString::from("--no-filters"),
+        });
+        let command = describe(&args);
+        let mut git = scratch.command(self.program, &self.root);
+        git.args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = git
+            .spawn()
+            .map_err(|e| spawn_error(&e, &self.root, command.clone()))?;
+        let stdin = child.stdin.take();
+        let output = std::thread::scope(|scope| {
+            // A child that stops reading early reports why through its exit
+            // status and stderr, so a broken pipe here says nothing more.
+            scope.spawn(move || stdin.map(|mut pipe| pipe.write_all(bytes)));
+            child.wait_with_output()
+        })
+        .map_err(|e| GitError::Failed {
+            command: command.clone(),
+            stderr: e.to_string(),
+        })?;
+        Ran { command, output }.object_id()
+    }
+
+    /// The hunks of the raw head against the head the hunks number. Line
+    /// endings move no line, so a CR before a line feed is ignored.
+    fn alignment(
+        &self,
+        scratch: &Scratch,
+        raw: &ObjectId,
+        head: &ObjectId,
+    ) -> Result<Vec<Hunk>, GitError> {
+        self.blob_hunks(
+            scratch,
+            &["--ignore-cr-at-eol"],
+            raw.as_os_str(),
+            head.as_os_str(),
+        )
+    }
+
+    /// `--` keeps a file in the worktree root named like an object id from
+    /// being read as a path.
+    fn blob_hunks(
+        &self,
+        scratch: &Scratch,
+        options: &[&str],
+        before: &OsStr,
+        after: &OsStr,
+    ) -> Result<Vec<Hunk>, GitError> {
+        let mut args: Vec<&OsStr> = vec![OsStr::new("diff")];
+        args.extend(
+            OUTPUT_FLAGS
+                .iter()
+                .chain(&PATCH_FLAGS)
+                .chain(options)
+                .map(OsStr::new),
+        );
+        args.extend([before, after, OsStr::new("--")]);
+        let ran = spawn(scratch.command(self.program, &self.root), &self.root, args)?;
+        let command = ran.command.clone();
         parse_hunks(&ran.bytes()?).map_err(|output| GitError::Unexpected { command, output })
     }
 
     fn untracked_hunks(
         &self,
-        base: &CommitId,
         change: &Change,
     ) -> Result<Vec<Hunk>, GitError> {
         let Some(new) = &change.new else {
             return Ok(Vec::new());
         };
-        let before = match &change.old {
-            Some(old) => self.blob(base, &old.path)?,
-            None => Vec::new(),
-        };
-        let temp = TempFile::with(&before).map_err(io_error(&std::env::temp_dir()))?;
+        let temp = TempFile::with(&[]).map_err(io_error(&std::env::temp_dir()))?;
         // Absolute, so a file named `-` is never read as standard input.
         let after = self.root.join(&new.path);
         let mut args: Vec<&OsStr> = vec![OsStr::new("diff"), OsStr::new("--no-index")];
@@ -1417,6 +2044,14 @@ impl Repo {
     }
 }
 
+/// The base bytes of a side, read through `read`, or none without one.
+fn stored(
+    old: Option<&Side>,
+    read: impl FnOnce(&Path) -> Result<Vec<u8>, GitError>,
+) -> Result<Vec<u8>, GitError> {
+    old.map_or_else(|| Ok(Vec::new()), |old| read(&old.path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1433,6 +2068,7 @@ mod tests {
         Repo {
             root: dir.path().to_path_buf(),
             program: GIT,
+            objects: OnceLock::new(),
             batch_disabled: Arc::default(),
         }
     }
@@ -1462,6 +2098,7 @@ mod tests {
         let repo = Repo {
             root: dir.path().to_path_buf(),
             program: MISSING,
+            objects: OnceLock::new(),
             batch_disabled: Arc::default(),
         };
         let err = repo.resolve_commit("-x").expect_err("leading dash");
@@ -2276,6 +2913,21 @@ mod tests {
     }
 
     #[test]
+    fn hunks_read_their_stored_base_through_the_batch() {
+        let (dir, repo, head) = committed(&[("a.ts", b"a\nb\nc\n")]);
+        fs::write(dir.path().join("repo/a.ts"), b"a\nB\nc\nd\n").expect("edit");
+        let changes = repo.changes(&head).expect("changes");
+        let [change] = changes.as_slice() else {
+            panic!("one change, got {changes:?}");
+        };
+        let mut blobs = repo.blobs();
+        let hunks = blobs.hunks(&head, change).expect("hunks");
+        assert_eq!(hunks, repo.hunks(&head, change).expect("hunks"));
+        assert_eq!(hunks.len(), 2, "{hunks:?}");
+        assert_eq!((blobs.spawns, blobs.fallbacks), (1, 0));
+    }
+
+    #[test]
     fn a_blob_far_past_the_probe_restarts_the_batch_after_its_prefix() {
         let huge = vec![b'y'; BINARY_PROBE + (1 << 20) + 1];
         let (_dir, repo, head) = committed(&[("huge.ts", &huge), ("a.ts", b"a\n")]);
@@ -2341,6 +2993,7 @@ mod tests {
         let repo = Repo {
             root: dir.path().to_path_buf(),
             program: MISSING,
+            objects: OnceLock::new(),
             batch_disabled: Arc::default(),
         };
         let mut blobs = repo.blobs();
@@ -2755,6 +3408,540 @@ mod tests {
         );
         assert!(std::error::Error::source(&err).is_some());
         assert!(std::error::Error::source(&GitError::UnbornHead).is_none());
+    }
+
+    fn scratch_in(
+        dir: &Path,
+        next: &AtomicU64,
+    ) -> io::Result<Scratch> {
+        Scratch::in_dir(dir, next, Path::new("/objects"))
+    }
+
+    #[test]
+    fn a_scratch_store_skips_names_already_taken_and_is_removed_on_drop() {
+        let dir = TempDir::new().expect("temp dir");
+        for n in 0..5 {
+            fs::create_dir(dir.path().join(scratch_name(n))).expect("taken");
+        }
+        let next = AtomicU64::new(0);
+        let scratch = scratch_in(dir.path(), &next).expect("scratch");
+        assert_eq!(scratch.dir, dir.path().join(scratch_name(5)));
+        assert!(scratch.dir.is_dir());
+        fs::create_dir_all(scratch.dir.join("ab")).expect("fan-out dir");
+        fs::write(scratch.dir.join("ab/cdef"), "object").expect("object");
+        let path = scratch.dir.clone();
+        drop(scratch);
+        assert!(!path.exists());
+        assert!(dir.path().join(scratch_name(0)).is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scratch_store_is_open_to_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().expect("temp dir");
+        let scratch = scratch_in(dir.path(), &AtomicU64::new(0)).expect("scratch");
+        let mode = fs::metadata(&scratch.dir)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn a_scratch_store_in_a_missing_directory_fails_at_once() {
+        let dir = TempDir::new().expect("temp dir");
+        let next = AtomicU64::new(0);
+        let err = scratch_in(&dir.path().join("absent"), &next).expect_err("no dir");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(next.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_scratch_store_gives_up_when_every_name_is_taken() {
+        let dir = TempDir::new().expect("temp dir");
+        for n in 0..TEMP_ATTEMPTS as u64 {
+            fs::create_dir(dir.path().join(scratch_name(n))).expect("taken");
+        }
+        let next = AtomicU64::new(0);
+        let err = scratch_in(dir.path(), &next).expect_err("exhausted");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(next.load(Ordering::Relaxed), TEMP_ATTEMPTS as u64);
+        assert!(Scratch::new(Path::new("/objects")).is_ok());
+    }
+
+    #[test]
+    fn a_scratch_command_points_git_at_the_store_and_borrows_the_repository_objects() {
+        let dir = TempDir::new().expect("temp dir");
+        let scratch = scratch_in(dir.path(), &AtomicU64::new(0)).expect("scratch");
+        let git = scratch.command(GIT, Path::new("."));
+        let set: HashMap<&OsStr, Option<&OsStr>> = git.get_envs().collect();
+        assert_eq!(
+            set[OsStr::new("GIT_OBJECT_DIRECTORY")],
+            Some(scratch.dir.as_os_str())
+        );
+        assert_eq!(
+            set[OsStr::new("GIT_ALTERNATE_OBJECT_DIRECTORIES")],
+            Some(OsStr::new("\"/objects\""))
+        );
+        assert_eq!(set[OsStr::new("GIT_DIR")], None);
+    }
+
+    #[test]
+    fn an_alternate_is_one_quoted_entry_with_quotes_and_backslashes_escaped() {
+        assert_eq!(
+            quoted_alternate(Path::new("/r:o;o\"t\\x/objects")),
+            OsString::from("\"/r:o;o\\\"t\\\\x/objects\"")
+        );
+        assert_eq!(quoted_alternate(Path::new("")), OsString::from("\"\""));
+    }
+
+    #[test]
+    fn the_object_directory_is_asked_for_once() {
+        let dir = TempDir::new().expect("temp dir");
+        let mut repo = outside(&dir);
+        repo.program = MISSING;
+        assert!(matches!(repo.objects(), Err(GitError::GitMissing)));
+        repo.objects
+            .set(PathBuf::from("/cached"))
+            .expect("empty cache");
+        assert_eq!(repo.objects().expect("cached"), Path::new("/cached"));
+    }
+
+    /// A `git` that logs each argument list before running the real one.
+    #[cfg(unix)]
+    fn logging_git(dir: &Path) -> (&'static str, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let log = dir.join("git.log");
+        let script = dir.join("git");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec git \"$@\"\n",
+                log.display()
+            ),
+        )
+        .expect("script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let program = script.to_str().expect("utf-8 temp path").to_owned();
+        (Box::leak(program.into_boxed_str()), log)
+    }
+
+    /// The Git commands `run` started, by subcommand, and the log cleared.
+    /// A hash that converts at a path is marked `hash-object --path`.
+    #[cfg(unix)]
+    fn commands_of(
+        log: &Path,
+        run: impl FnOnce(),
+    ) -> Vec<String> {
+        let _ = fs::remove_file(log);
+        run();
+        let calls = fs::read_to_string(log).unwrap_or_default();
+        calls
+            .lines()
+            .map(|line| {
+                let words: Vec<&str> = line.split(' ').collect();
+                let at = words
+                    .iter()
+                    .position(|w| ["diff", "hash-object", "rev-parse", "cat-file"].contains(w))
+                    .unwrap_or_else(|| panic!("no subcommand in {line}"));
+                if words.iter().any(|w| w.starts_with("--path=")) {
+                    format!("{} --path", words[at])
+                } else {
+                    words[at].to_owned()
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pair_runs_git_only_for_the_hunks_it_has() {
+        use std::os::unix::fs::PermissionsExt;
+        let three = b"a\nb\nc\n";
+        let (dir, repo, head) = committed(&[
+            (".gitattributes", b"e.ts filter=cr\n"),
+            ("a.ts", three),
+            ("b.ts", three),
+            ("c.ts", three),
+            ("d.ts", three),
+            ("e.ts", three),
+        ]);
+        repo.run(["config", "filter.cr.clean", "tr '\\015' '\\012'"])
+            .expect("config")
+            .bytes()
+            .expect("filter");
+        let (program, log) = logging_git(dir.path());
+        let repo = Repo { program, ..repo };
+        for name in ["a.ts", "c.ts"] {
+            fs::write(repo.root().join(name), "a\nB\nc\n").expect("edit");
+        }
+        fs::write(repo.root().join("e.ts"), "a\rB\nc\n").expect("split edit");
+        fs::set_permissions(repo.root().join("b.ts"), fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        repo.run(["rm", "-q", "--cached", "c.ts", "d.ts"])
+            .expect("rm --cached")
+            .bytes()
+            .expect("untracked");
+        let changes = repo.changes(&head).expect("changes");
+        let named = |name: &str| {
+            changes
+                .iter()
+                .find(|c| c.new.as_ref().is_some_and(|s| s.path == Path::new(name)))
+                .expect(name)
+        };
+        let edited = [hunk(2, 1, 2, 1)];
+        let cost = |name: &str, hunks: &[Hunk]| {
+            commands_of(&log, || {
+                assert_eq!(
+                    repo.hunks(&head, named(name)).expect("hunks"),
+                    hunks,
+                    "{name}"
+                );
+            })
+        };
+        assert_eq!(cost("b.ts", &[]), ["diff"]);
+        assert_eq!(cost("a.ts", &edited), ["diff", "cat-file"]);
+        let split = [hunk(2, 1, 1, 1)];
+        assert_eq!(
+            cost("e.ts", &split),
+            [
+                "diff",
+                "cat-file",
+                "rev-parse",
+                "hash-object",
+                "hash-object",
+                "diff"
+            ]
+        );
+        assert_eq!(
+            cost("e.ts", &split),
+            ["diff", "cat-file", "hash-object", "hash-object", "diff"]
+        );
+        assert_eq!(
+            cost("c.ts", &edited),
+            ["hash-object --path", "diff", "hash-object"]
+        );
+        assert_eq!(cost("d.ts", &[]), ["hash-object --path", "diff"]);
+    }
+
+    fn edit(
+        hunk: Hunk,
+        added: &[&'static [u8]],
+    ) -> Edit<'static> {
+        Edit {
+            hunk,
+            added: added.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_patch_is_read_by_its_counts() {
+        let patch = b"diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n\
+            @@ -1 +1,2 @@\n-a\n+++ x\n+b\n@@ -3,0 +5 @@ heading\n+z\n\
+            \\ No newline at end of file\n";
+        assert_eq!(
+            parse_patch(patch).expect("patch"),
+            [
+                edit(hunk(1, 1, 1, 2), &[b"++ x\n", b"b\n"]),
+                edit(hunk(3, 0, 5, 1), &[b"z"]),
+            ]
+        );
+        let unterminated_base = b"@@ -2 +2 @@\n-b\n\\ No newline at end of file\n+B\n";
+        assert_eq!(
+            parse_patch(unterminated_base).expect("patch"),
+            [edit(hunk(2, 1, 2, 1), &[b"B\n"])]
+        );
+        assert_eq!(parse_patch(b"").expect("empty"), []);
+    }
+
+    #[test]
+    fn a_patch_with_two_files_or_a_hunk_that_disagrees_with_its_counts_is_refused() {
+        for (patch, refused) in [
+            (
+                &b"diff --git a/x b/x\ndiff --git a/y b/y\n"[..],
+                "diff --git a/y b/y\n",
+            ),
+            (b"@@ -1 +1 @@\n-a\n", "@@ -1 +1 @@"),
+            (b"@@ -1 +1 @@\n-a\n-b\n", "-b\n"),
+            (b"@@ -1 +1 @@\n+a\n+b\n", "+b\n"),
+            (b"@@ -1 +1 @@\n a\n", " a\n"),
+            (b"@@ -x +1 @@\n", "@@ -x +1 @@"),
+        ] {
+            assert_eq!(parse_patch(patch), Err(refused.to_owned()), "{refused}");
+        }
+    }
+
+    #[test]
+    fn rebuilding_applies_each_hunk_to_the_base() {
+        let base = b"a\nb\nc\nd";
+        for (edits, head) in [
+            (
+                vec![edit(hunk(0, 0, 1, 1), &[b"x\n"])],
+                &b"x\na\nb\nc\nd"[..],
+            ),
+            (vec![edit(hunk(1, 1, 0, 0), &[])], b"b\nc\nd"),
+            (vec![edit(hunk(4, 1, 4, 1), &[b"D\n"])], b"a\nb\nc\nD\n"),
+            (vec![edit(hunk(4, 0, 5, 1), &[b"e"])], b"a\nb\nc\nde"),
+            (
+                vec![
+                    edit(hunk(2, 0, 3, 1), &[b"x\n"]),
+                    edit(hunk(3, 1, 4, 1), &[b"C\n"]),
+                ],
+                b"a\nb\nx\nC\nd",
+            ),
+        ] {
+            assert_eq!(rebuild(base, &edits).as_deref(), Some(head), "{edits:?}");
+        }
+        assert_eq!(
+            rebuild(b"", &[edit(hunk(0, 0, 1, 2), &[b"x\n", b"y"])]).as_deref(),
+            Some(&b"x\ny"[..])
+        );
+        for edits in [
+            vec![edit(hunk(3, 1, 3, 0), &[]), edit(hunk(1, 1, 1, 0), &[])],
+            vec![edit(hunk(2, 1, 2, 0), &[]), edit(hunk(2, 1, 2, 0), &[])],
+            vec![edit(hunk(4, 2, 4, 0), &[])],
+            vec![edit(hunk(5, 0, 5, 1), &[b"x"])],
+            vec![edit(hunk(0, 1, 0, 0), &[])],
+        ] {
+            assert_eq!(rebuild(base, &edits), None, "{edits:?}");
+        }
+    }
+
+    #[test]
+    fn lines_match_when_only_a_cr_before_a_line_feed_differs() {
+        assert!(same_lines(b"a\r\nb\n", b"a\nb\r\n"));
+        assert!(same_lines(b"a\nb", b"a\nb"));
+        assert!(same_lines(b"", b""));
+        for (a, b) in [
+            (&b"a\r"[..], &b"a"[..]),
+            (b"a\n", b"a"),
+            (b"a\nb\n", b"a\n"),
+            (b"a\r\r\n", b"a\n"),
+            (b"a\n", b"b\n"),
+        ] {
+            assert!(!same_lines(a, b), "{a:?} {b:?}");
+            assert!(!same_lines(b, a), "{b:?} {a:?}");
+        }
+    }
+
+    fn text() -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::strategy::Strategy;
+        let line = proptest::sample::select(
+            &["a", "b", "a\r", "++ b", "--- a", "\\ x", "@@ -1 +1 @@", ""][..],
+        );
+        (proptest::collection::vec(line, 0..7), proptest::bool::ANY).prop_map(|(lines, end)| {
+            let mut text = lines.join("\n");
+            if end && !text.is_empty() {
+                text.push('\n');
+            }
+            text
+        })
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+        #[test]
+        fn a_patch_and_its_base_rebuild_the_head_git_compared(base in text(), head in text()) {
+            let dir = TempDir::new().expect("temp dir");
+            fs::write(dir.path().join("base"), &base).expect("base");
+            fs::write(dir.path().join("head"), &head).expect("head");
+            let out = isolate_git(&mut Command::new(GIT), dir.path())
+                .args(["-c", "core.autocrlf=false", "diff", "--no-index"])
+                .args(OUTPUT_FLAGS)
+                .args(PATCH_FLAGS)
+                .args(["--", "base", "head"])
+                .current_dir(dir.path())
+                .output()
+                .expect("git diff --no-index");
+            let edits = parse_patch(&out.stdout).expect("patch");
+            proptest::prop_assert_eq!(rebuild(base.as_bytes(), &edits), Some(head.into_bytes()));
+        }
+    }
+
+    fn hunk(
+        base_start: u32,
+        base_count: u32,
+        head_start: u32,
+        head_count: u32,
+    ) -> Hunk {
+        Hunk {
+            base_start,
+            base_count,
+            head_start,
+            head_count,
+        }
+    }
+
+    #[test]
+    fn remapping_follows_the_alignment_of_each_spec_row() {
+        // "a" CR "A" after base line 1 and "f" appended, with raw line 1
+        // holding the two converted lines "a" and "A".
+        let split = [hunk(1, 1, 1, 2)];
+        assert_eq!(
+            remap(vec![hunk(1, 0, 2, 1), hunk(5, 0, 7, 1)], &split),
+            [hunk(1, 0, 1, 1), hunk(5, 0, 6, 1)]
+        );
+        assert_eq!(remap(vec![hunk(2, 1, 1, 0)], &split), [hunk(2, 1, 1, 1)]);
+        assert_eq!(remap(vec![hunk(4, 1, 3, 0)], &split), [hunk(4, 1, 2, 0)]);
+        // A clean filter that drops raw line 2.
+        assert_eq!(
+            remap(vec![hunk(3, 1, 3, 1)], &[hunk(2, 1, 1, 0)]),
+            [hunk(3, 1, 4, 1)]
+        );
+        // A filter that inserts converted line 2: an added line with no raw
+        // line is a deletion point after the raw line before it.
+        assert_eq!(
+            remap(vec![hunk(1, 0, 2, 1)], &[hunk(1, 0, 2, 1)]),
+            [hunk(1, 0, 1, 0)]
+        );
+        assert_eq!(remap(vec![hunk(1, 1, 0, 0)], &split), [hunk(1, 1, 0, 0)]);
+    }
+
+    /// Runs of equal lines and changed blocks, from which both the alignment
+    /// hunks Git would print and the converted-to-raw oracle follow.
+    #[derive(Debug)]
+    struct Model {
+        alignment: Vec<Hunk>,
+        /// The raw lines each converted line holds, indexed from line 1.
+        raw_of: Vec<BTreeSet<u32>>,
+        /// Unequal blocks: their raw lines, their first converted line
+        /// and their converted count.
+        unequal: Vec<(BTreeSet<u32>, u32, u32)>,
+        raw_lines: u32,
+    }
+
+    fn model(
+        lead: u32,
+        blocks: &[(u32, u32, u32)],
+        trail: u32,
+    ) -> Model {
+        let mut m = Model {
+            alignment: Vec::new(),
+            raw_of: vec![BTreeSet::new()],
+            unequal: Vec::new(),
+            raw_lines: 0,
+        };
+        let mut converted = 0;
+        let same = |m: &mut Model, converted: &mut u32, n: u32| {
+            for _ in 0..n {
+                m.raw_lines += 1;
+                *converted += 1;
+                m.raw_of.push(BTreeSet::from([m.raw_lines]));
+            }
+        };
+        same(&mut m, &mut converted, lead);
+        for (i, &(gap, raw, conv)) in blocks.iter().enumerate() {
+            same(&mut m, &mut converted, if i == 0 { gap } else { gap + 1 });
+            let (raw_before, conv_before) = (m.raw_lines, converted);
+            m.alignment.push(hunk(
+                raw_before + u32::from(raw > 0),
+                raw,
+                conv_before + u32::from(conv > 0),
+                conv,
+            ));
+            let lines: BTreeSet<u32> = (raw_before + 1..=raw_before + raw).collect();
+            for k in 0..conv {
+                m.raw_of.push(if raw == conv {
+                    BTreeSet::from([raw_before + 1 + k])
+                } else {
+                    lines.clone()
+                });
+            }
+            if raw != conv {
+                m.unequal.push((lines, conv_before + 1, conv));
+            }
+            m.raw_lines += raw;
+            converted += conv;
+        }
+        same(&mut m, &mut converted, trail);
+        m
+    }
+
+    /// Sorted, separated hunks over `converted` lines: a length of 0 is a
+    /// deletion point.
+    fn edits(
+        picks: &[(u32, u32)],
+        converted: u32,
+    ) -> Vec<Hunk> {
+        let mut hunks = Vec::new();
+        let mut next = 0;
+        for (i, &(gap, len)) in (0u32..).zip(picks) {
+            let start = next + gap + u32::from(len > 0);
+            let last = start + len.saturating_sub(1);
+            if (len == 0 && start > converted) || (len > 0 && last > converted) {
+                break;
+            }
+            hunks.push(hunk(i + 1, i % 3, start, len));
+            next = last + 1;
+        }
+        hunks
+    }
+
+    /// Whether unequal block `block` holds an added line of `edit` or the
+    /// deletion point it is.
+    fn holds(
+        block: &(BTreeSet<u32>, u32, u32),
+        edit: &Hunk,
+    ) -> bool {
+        let &(_, first, count) = block;
+        let added = edit.head_start..edit.head_start + edit.head_count;
+        if count == 0 {
+            // Between converted lines `first - 1` and `first`.
+            added.contains(&(first - 1)) && added.contains(&first)
+        } else if edit.head_count == 0 {
+            let k = edit.head_start;
+            first <= k && k + 1 < first + count
+        } else {
+            (first..first + count).any(|line| added.contains(&line))
+        }
+    }
+
+    fn blocks() -> impl proptest::strategy::Strategy<Value = Vec<(u32, u32, u32)>> {
+        use proptest::strategy::Strategy;
+        proptest::collection::vec((0u32..3, 0u32..4, 0u32..4), 0..6)
+            .prop_map(|v| v.into_iter().filter(|&(_, r, c)| r + c > 0).collect())
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn remapping_keeps_every_edited_working_tree_line_and_adds_only_lines_that_hold_an_edit(
+            lead in 0u32..3,
+            blocks in blocks(),
+            trail in 0u32..3,
+            picks in proptest::collection::vec((0u32..3, 0u32..4), 0..8),
+        ) {
+            let m = model(lead, &blocks, trail);
+            let converted = u32::try_from(m.raw_of.len() - 1).expect("small");
+            let hunks = edits(&picks, converted);
+            let mapped = remap(hunks.clone(), &m.alignment);
+            proptest::prop_assert_eq!(mapped.len(), hunks.len());
+            if blocks.iter().all(|&(_, r, c)| r == c) {
+                proptest::prop_assert_eq!(&mapped, &hunks);
+            }
+            for (edit, out) in hunks.iter().zip(&mapped) {
+                proptest::prop_assert_eq!(
+                    (out.base_start, out.base_count),
+                    (edit.base_start, edit.base_count)
+                );
+                let range = out.head_start..out.head_start + out.head_count;
+                proptest::prop_assert!(out.head_start + out.head_count <= m.raw_lines + 1);
+                let added = edit.head_start..edit.head_start + edit.head_count;
+                for line in added.clone() {
+                    for raw in &m.raw_of[line as usize] {
+                        proptest::prop_assert!(range.contains(raw), "{raw} of {line} not in {out:?}");
+                    }
+                }
+                for raw in range {
+                    let edited = added.clone().any(|line| m.raw_of[line as usize].contains(&raw));
+                    let rewritten = m
+                        .unequal
+                        .iter()
+                        .any(|block| block.0.contains(&raw) && holds(block, edit));
+                    proptest::prop_assert!(edited || rewritten, "{raw} in {out:?} holds no edit");
+                }
+            }
+        }
     }
 
     proptest::proptest! {

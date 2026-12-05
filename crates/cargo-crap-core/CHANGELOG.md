@@ -13,6 +13,8 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   match it. A batch that cannot start or stalls is not tried again by the same
   `Repo`. `Repo::changes` probes base sides for NUL bytes through one such
   reader.
+- `git::Blobs::hunks` returns the hunks of `Repo::hunks` and reads the stored
+  base it rebuilds a head from through the same batch reader.
 - `CacheKey::with_identity` builds a triage cache key that also covers
   front-end identity fields, such as function names and positions, for
   excerpts that do not identify the functions they were taken from. An empty
@@ -30,6 +32,17 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Fixed
 
+- `git::Repo::hunks` numbers the head side of a change with a regular new side
+  on the lines on disk. A tracked change keeps Git's own diff of the base with
+  the working tree and aligns the working tree with the head that diff
+  compared, rebuilt from the base blob and the patch. A reconciled pair
+  compares the stored base blob with its working-tree bytes converted at the
+  new path. Any hashing goes to a temporary object directory, so the
+  repository's object store is unchanged, no smudge command runs and a failing
+  required filter is an error. A reconciled file that vanished before its hunks
+  are read is now `GitError::Io` naming the file, not `GitError::Failed`. The
+  signature is unchanged
+  ([#186](https://github.com/minikin/cargo-crap/issues/186)).
 - On Windows, a cache read that is denied access while another writer
   replaces the entry is retried with a doubling pause for 62 ms in all, up
   from 8 ms, so a busy machine no longer reads a cached triage verdict as a
