@@ -336,11 +336,19 @@ jobs:
       - name: Run security audit
         run: cargo audit
 
+  # Pull requests and main pushes mutate only changed lines (`just
+  # mutants-diff`), dealt round-robin to eight runners: on one runner a pull
+  # request with 178 mutants took three hours. Full workspace sweeps run in
+  # mutants-full.yml.
   mutants:
-    name: Mutation tests
+    name: Mutation shard ${{ matrix.shard }}/8
     needs: [changes]
     if: needs.changes.outputs.src == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -350,30 +358,82 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants,cargo-nextest
-      # Pull requests and main pushes mutate only changed lines (`just
-      # mutants-diff`). Full workspace sweeps run sharded in mutants-full.yml
-      # so a single runner never hits GitHub's 6-hour job timeout.
       - name: Run mutation tests (changed lines only, PRs)
         if: github.event_name == 'pull_request'
         env:
           BASE_REF: ${{ github.base_ref }}
-        run: bash scripts/gates/mutants-diff.sh --base "origin/$BASE_REF"
+          SHARD: ${{ matrix.shard }}
+        run: bash scripts/gates/mutants-diff.sh --base "origin/$BASE_REF" --shard "$SHARD/8"
       - name: Run mutation tests (changed lines only, main)
         if: github.event_name == 'push'
         env:
           BEFORE_SHA: ${{ github.event.before }}
+          SHARD: ${{ matrix.shard }}
         run: |
           if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git rev-parse -q --verify "$BEFORE_SHA^{commit}" > /dev/null; then
-            bash scripts/gates/mutants-diff.sh --base "$BEFORE_SHA"
+            bash scripts/gates/mutants-diff.sh --base "$BEFORE_SHA" --shard "$SHARD/8"
           else
-            bash scripts/gates/mutants-diff.sh --base HEAD~1
+            bash scripts/gates/mutants-diff.sh --base HEAD~1 --shard "$SHARD/8"
           fi
+      # A re-run of a failed shard uploads under the same name.
       - name: Upload mutants output
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: mutants-out
+          name: mutants-out-shard-${{ matrix.shard }}
           path: mutants.out/
+          overwrite: true
+      - name: Record the finished shard
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          mkdir -p shard-done
+          echo "$SHARD" > "shard-done/shard-$SHARD"
+      - name: Upload the finished shard
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-shard-done-${{ matrix.shard }}
+          path: shard-done/
+          overwrite: true
+
+  # The required "Mutation tests" check: green when every shard passed or the
+  # change touched no source, red otherwise. A matrix can report success for
+  # a job no runner picked up, so each shard also leaves a marker.
+  mutants-gate:
+    name: Mutation tests
+    needs: [changes, mutants]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the finished shards
+        if: needs.mutants.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: mutants-shard-done-*
+          path: shard-done
+          merge-multiple: true
+      - name: Every shard passed
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          SHARDS: ${{ needs.mutants.result }}
+        run: |
+          if [ "$CHANGES" != success ]; then
+            echo "change detection: $CHANGES"
+            exit 1
+          fi
+          echo "mutation shards: $SHARDS"
+          case "$SHARDS" in
+            skipped) ;;
+            success)
+              for k in 0 1 2 3 4 5 6 7; do
+                if [ ! -f "shard-done/shard-$k" ]; then
+                  echo "shard $k/8 left no marker"
+                  exit 1
+                fi
+              done
+              ;;
+            *) exit 1 ;;
+          esac
 
   # Dogfood: run cargo-crap against its own source, gate on threshold 15.
   # On main: also save a JSON baseline as a CI artifact for PR regression gating.

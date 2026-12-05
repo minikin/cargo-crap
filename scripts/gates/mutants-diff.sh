@@ -3,21 +3,36 @@
 #                                 else the last commit (`just mutants-diff`)
 #   mutants-diff.sh --base <ref>  the changes since the merge base of <ref>
 #                                 and HEAD, and nothing else (CI)
+#   --shard <k/n>                 only shard k of n, dealt round-robin (CI)
 #
 # Runs in the caller's directory, which is the repository it measures.
 set -euo pipefail
 
 usage() {
-    echo "usage: mutants-diff.sh [--base <ref>]" >&2
+    echo "usage: mutants-diff.sh [--base <ref>] [--shard <k/n>]" >&2
     exit 2
 }
 base_ref=""
-case "$#:${1:-}" in
-    0:) ;;
-    2:--base) base_ref="$2" ;;
-    *) usage ;;
-esac
-if [ "$#" -eq 2 ] && [ -z "$base_ref" ]; then usage; fi
+has_base=0
+shard=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --base)
+            if [ "$#" -lt 2 ] || [ -z "$2" ] || [ "$has_base" -eq 1 ]; then usage; fi
+            base_ref="$2"
+            has_base=1
+            shift 2
+            ;;
+        --shard)
+            # Four digits keep both numbers inside the shell's integers.
+            if [ "$#" -lt 2 ] || [ -n "$shard" ] || ! [[ "$2" =~ ^[0-9]{1,4}/[1-9][0-9]{0,3}$ ]]; then usage; fi
+            shard="$2"
+            shift 2
+            ;;
+        *) usage ;;
+    esac
+done
+if [ -n "$shard" ] && [ "${shard%%/*}" -ge "${shard##*/}" ]; then usage; fi
 
 # `:(glob)` keeps `*` inside one path component: a plain pathspec `*` also
 # crosses `/`, so `crates/*/src/*.rs` would match a member's
@@ -95,5 +110,7 @@ if [ ! -s "$diff_file" ]; then
     echo "No src/ or crates/*/src/ changes: outside the mutation gate's reach, nothing was measured"
     exit 0
 fi
+args=(--workspace --in-diff "$diff_file")
+if [ -n "$shard" ]; then args+=(--shard "$shard" --sharding round-robin); fi
 echo "Running mutants on changed lines (--in-diff)"
-cargo mutants --workspace --in-diff "$diff_file"
+cargo mutants "${args[@]}"
