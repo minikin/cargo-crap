@@ -1452,6 +1452,8 @@ fn zero_context_hunks_git_rm_cached_then_replacing_line_3() {
         f.write("src/five.ts", "a\nb\nC\nd\ne\n");
     });
     assert_eq!(hunks, [(3, 1, 3, 1)]);
+    // Git writes the scratch objects read-only, which Windows CI checks.
+    assert_eq!(own_temp_files(), 0);
 }
 
 #[test]
@@ -1648,7 +1650,7 @@ fn own_temp_files() -> usize {
 }
 
 #[test]
-fn a_reconciled_file_that_vanished_is_a_failed_comparison() {
+fn a_reconciled_file_that_vanished_is_an_io_error_naming_it() {
     isolate!();
     let (fixture, repo, base) = five();
     fixture.git(&["rm", "-q", "--cached", "src/five.ts"]);
@@ -1658,11 +1660,11 @@ fn a_reconciled_file_that_vanished_is_a_failed_comparison() {
 
     let err = repo.hunks(&base, reconciled).expect_err("vanished");
 
-    let GitError::Failed { command, stderr } = &err else {
-        panic!("expected Failed, got {err:?}");
+    let GitError::Io { path, source } = &err else {
+        panic!("expected Io, got {err:?}");
     };
-    assert!(command.contains("--no-index"), "{command}");
-    assert_ne!(stderr.trim(), "");
+    assert_eq!(path, &repo.root().join("src/five.ts"));
+    assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
     assert_eq!(own_temp_files(), 0);
 }
 
@@ -1714,6 +1716,535 @@ fn a_diff_attribute_does_not_hide_the_hunks_of_two_text_sides() {
     assert_eq!(
         quad(&repo.hunks(&base, pair).expect("hunks")),
         [(4, 1, 4, 1)]
+    );
+}
+
+const SPLIT: &str = "a\rA\nb\nc\nd\ne\nf\n";
+const CR_TO_LF: &str = "tr '\\015' '\\012'";
+
+/// `src/five.ts` holding `stored` at B under `attributes`, with
+/// `core.autocrlf=false` unless `config` sets it before the commit and
+/// `after` applied once B exists.
+fn converted(
+    stored: &str,
+    attributes: Option<&str>,
+    config: &[(&str, &str)],
+    after: &[(&str, &str)],
+) -> (Fixture, Repo, CommitId) {
+    let fixture = Fixture::new();
+    fixture.git(&["init", "-q", "-b", "main"]);
+    fixture.git(&["config", "core.autocrlf", "false"]);
+    for (key, value) in config {
+        fixture.git(&["config", key, value]);
+    }
+    if let Some(attributes) = attributes {
+        fixture.write(".gitattributes", attributes);
+    }
+    fixture.write("src/five.ts", stored);
+    fixture.commit("B");
+    for (key, value) in after {
+        fixture.git(&["config", key, value]);
+    }
+    let repo = Repo::open(&fixture.root()).expect("open");
+    let base = repo.head().expect("head");
+    (fixture, repo, base)
+}
+
+fn hunks_of_five(
+    repo: &Repo,
+    base: &CommitId,
+) -> Vec<(u32, u32, u32, u32)> {
+    let changes = repo.changes(base).expect("changes");
+    let pair = only(&changes, &["src/five.ts"]);
+    quad(&repo.hunks(base, pair).expect("hunks"))
+}
+
+#[cfg(unix)]
+fn append_config(
+    fixture: &Fixture,
+    bytes: &[u8],
+) {
+    use std::io::Write as _;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(fixture.root().join(".git/config"))
+        .expect("config")
+        .write_all(bytes)
+        .expect("append config");
+}
+
+/// The working copy that splits line 1 under a CR-to-LF clean filter,
+/// reached in `state`, with the filter driver set up by `configure`.
+#[cfg(unix)]
+fn split_line_hunks(
+    attributes: Option<&str>,
+    configure: impl FnOnce(&Fixture),
+    state: &str,
+) -> Vec<(u32, u32, u32, u32)> {
+    let (fixture, repo, base) = converted(five_lines(), attributes, &[], &[]);
+    configure(&fixture);
+    fixture.write("src/five.ts", SPLIT);
+    match state {
+        "unstaged" => {},
+        "committed" => fixture.commit("H"),
+        "reconciled" => {
+            fixture.git(&["rm", "-q", "--cached", "src/five.ts"]);
+        },
+        other => panic!("no state {other}"),
+    }
+    hunks_of_five(&repo, &base)
+}
+
+#[cfg(unix)]
+fn clean_driver(driver: &'static str) -> impl FnOnce(&Fixture) {
+    move |fixture| {
+        fixture.git(&["config", &format!("filter.{driver}.clean"), CR_TO_LF]);
+    }
+}
+
+// Without a Windows `tr` the filter cannot run there. The rows that set
+// Git's own environment run in children of their own.
+#[cfg(unix)]
+#[test]
+fn hunks_count_the_working_tree_lines_when_a_clean_filter_splits_a_line() {
+    let empty = Path::new(env!("CARGO_TARGET_TMPDIR")).join("git-config-empty");
+    fs::write(&empty, "").expect("empty config");
+    let attributes = Path::new(env!("CARGO_TARGET_TMPDIR")).join("git-attributes-split");
+    fs::write(&attributes, "src/*.ts -text filter=cr\n").expect("attributes file");
+    if std::env::var_os(ISOLATED).is_none() {
+        isolated(test_name!(), &[]);
+        isolated(test_name!(), &[("GIT_CONFIG", empty.into_os_string())]);
+        // `isolate_git` names an absent `core.attributesFile` as key 1, and
+        // a later key of the command scope outranks it.
+        isolated(
+            test_name!(),
+            &[
+                ("GIT_CONFIG_COUNT", OsString::from("4")),
+                ("GIT_CONFIG_KEY_3", OsString::from("core.attributesFile")),
+                ("GIT_CONFIG_VALUE_3", attributes.into_os_string()),
+            ],
+        );
+        return;
+    }
+    let split = [(1, 0, 1, 1), (5, 0, 6, 1)];
+    if std::env::var_os("GIT_CONFIG").is_some() {
+        let hunks = split_line_hunks(
+            Some("*.ts -text filter=cr\n"),
+            clean_driver("cr"),
+            "unstaged",
+        );
+        assert_eq!(hunks, split, "GIT_CONFIG");
+        return;
+    }
+    if std::env::var_os("GIT_CONFIG_KEY_3").is_some() {
+        assert_eq!(
+            std::env::var_os("GIT_CONFIG_KEY_3"),
+            Some(OsString::from("core.attributesFile"))
+        );
+        let hunks = split_line_hunks(None, clean_driver("cr"), "unstaged");
+        assert_eq!(hunks, split, "core.attributesFile");
+        return;
+    }
+    for state in ["unstaged", "committed", "reconciled"] {
+        let hunks = split_line_hunks(Some("*.ts -text filter=cr\n"), clean_driver("cr"), state);
+        assert_eq!(hunks, split, "{state}");
+    }
+    for driver in ["set", "unset", "unspecified"] {
+        let attributes = format!("*.ts -text filter={driver}\n");
+        let hunks = split_line_hunks(Some(&attributes), clean_driver(driver), "unstaged");
+        assert_eq!(hunks, split, "{driver}");
+    }
+    let hunks = split_line_hunks(
+        Some("*.ts -text filter=a=b\n"),
+        |f| append_config(f, b"[filter \"a=b\"]\n\tclean = tr '\\\\015' '\\\\012'\n"),
+        "unstaged",
+    );
+    assert_eq!(hunks, split, "a=b");
+    let hunks = split_line_hunks(
+        Some("*.ts -text filter=cr\n"),
+        |f| {
+            clean_driver("cr")(f);
+            append_config(f, b"[filter \"\xff\xfe\"]\n\tclean = cat\n");
+        },
+        "unstaged",
+    );
+    assert_eq!(hunks, split, "non-UTF-8 driver");
+}
+
+/// Stages `path` with a modification time an hour old, so the index entry
+/// stays stat-clean and Git diffs its stored blob instead of the file.
+#[cfg(unix)]
+fn stage_clean(
+    fixture: &Fixture,
+    path: &str,
+) {
+    let hour = std::time::Duration::from_secs(3600);
+    fs::File::options()
+        .write(true)
+        .open(fixture.root().join(path))
+        .expect("open")
+        .set_modified(std::time::SystemTime::now() - hour)
+        .expect("mtime");
+    fixture.git(&["add", "--", path]);
+}
+
+/// The head object id `git diff-index` records for `path`, which reads the
+/// index without refreshing it: all zeros when Git must hash the file.
+#[cfg(unix)]
+fn head_id(
+    fixture: &Fixture,
+    base: &CommitId,
+    path: &str,
+) -> String {
+    let raw = fixture.git(&["diff-index", "--no-abbrev", base.as_str(), "--", path]);
+    raw.split(' ').nth(3).expect("head id").to_owned()
+}
+
+#[cfg(unix)]
+fn split_under_cr() -> (Fixture, Repo, CommitId) {
+    let (fixture, repo, base) = converted(
+        five_lines(),
+        Some("*.ts -text filter=cr\n"),
+        &[],
+        &[("filter.cr.clean", CR_TO_LF)],
+    );
+    fixture.write("src/five.ts", SPLIT);
+    (fixture, repo, base)
+}
+
+#[cfg(unix)]
+#[test]
+fn hunks_align_the_working_tree_with_the_head_git_compared() {
+    isolate!();
+    let (fixture, repo, base) = converted(five_lines(), Some("*.ts -text filter=cr\n"), &[], &[]);
+    fixture.write("src/five.ts", SPLIT);
+    stage_clean(&fixture, "src/five.ts");
+    clean_driver("cr")(&fixture);
+    assert_ne!(
+        head_id(&fixture, &base, "src/five.ts").trim_matches('0'),
+        ""
+    );
+    assert_eq!(
+        hunks_of_five(&repo, &base),
+        [(1, 1, 1, 1), (5, 0, 6, 1)],
+        "staged before the clean command existed"
+    );
+
+    let (fixture, repo, base) = split_under_cr();
+    stage_clean(&fixture, "src/five.ts");
+    fixture.git(&["config", "filter.cr.clean", "cat"]);
+    assert_ne!(
+        head_id(&fixture, &base, "src/five.ts").trim_matches('0'),
+        ""
+    );
+    assert_eq!(
+        hunks_of_five(&repo, &base),
+        [(1, 0, 1, 1), (5, 0, 6, 1)],
+        "staged under a clean command that then changed"
+    );
+
+    let (fixture, repo, base) = split_under_cr();
+    fs::remove_file(fixture.root().join(".gitattributes")).expect("remove attributes");
+    assert_eq!(
+        head_id(&fixture, &base, "src/five.ts").trim_matches('0'),
+        ""
+    );
+    assert_eq!(
+        hunks_of_five(&repo, &base),
+        [(1, 0, 1, 1), (5, 0, 6, 1)],
+        ".gitattributes only in the index"
+    );
+    assert_eq!(own_temp_files(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_staged_new_file_counts_its_working_tree_lines() {
+    isolate!();
+    let (fixture, repo, base) = split_under_cr();
+    fixture.write("src/six.ts", "a\rA\nb\n");
+    fixture.git(&["add", "src/six.ts"]);
+    let changes = repo.changes(&base).expect("changes");
+    let added = only(&changes, &["src/six.ts"]);
+    assert_eq!(added.status, ChangeStatus::Added);
+    assert!(!added.untracked);
+    assert_eq!(
+        quad(&repo.hunks(&base, added).expect("hunks")),
+        [(0, 0, 1, 2)]
+    );
+}
+
+#[test]
+fn a_root_file_named_like_an_object_id_is_not_read_as_a_path() {
+    isolate!();
+    let (fixture, repo, base) = five();
+    fixture.git(&["rm", "-q", "--cached", "src/five.ts"]);
+    fixture.write("src/five.ts", "a\nb\nC\nd\ne\n");
+    let head = fixture.git(&["hash-object", "--path=src/five.ts", "src/five.ts"]);
+    fixture.write(head.trim(), "x\n");
+    assert_eq!(hunks_of_five(&repo, &base), [(3, 1, 3, 1)]);
+}
+
+struct ConvertedRow {
+    stored: &'static str,
+    attributes: Option<&'static str>,
+    config: &'static [(&'static str, &'static str)],
+    after: &'static [(&'static str, &'static str)],
+    working: &'static str,
+    hunks: &'static [(u32, u32, u32, u32)],
+}
+
+const SPACED: &str = " a\n b\n c\n d\n e\n";
+
+#[test]
+fn hunks_compare_the_stored_base_with_the_converted_working_tree() {
+    isolate!();
+    let mut rows = vec![
+        ConvertedRow {
+            stored: five_lines(),
+            attributes: Some("*.ts -text filter=absent\n"),
+            config: &[],
+            after: &[],
+            working: "a\nb\nC\nd\ne\n",
+            hunks: &[(3, 1, 3, 1)],
+        },
+        ConvertedRow {
+            stored: five_lines(),
+            attributes: None,
+            config: &[("core.autocrlf", "true")],
+            after: &[("core.safecrlf", "true")],
+            working: "a\r\nb\nC\nd\ne\n",
+            hunks: &[(3, 1, 3, 1)],
+        },
+        ConvertedRow {
+            stored: "a\r\nb\r\nc\r\nd\r\ne\r\n",
+            attributes: None,
+            config: &[],
+            after: &[("core.autocrlf", "true")],
+            working: "a\r\nb\r\nC\r\nd\r\ne\r\n",
+            hunks: &[(3, 1, 3, 1)],
+        },
+    ];
+    // Filter commands run through the shell, which Windows runners lack.
+    if cfg!(unix) {
+        rows.extend([
+            ConvertedRow {
+                stored: SPACED,
+                attributes: Some("*.ts -text filter=tab\n"),
+                config: &[],
+                after: &[("filter.tab.clean", "tr '\\011' ' '")],
+                working: "\ta\n\tb\n\tC\n\td\n\te\n",
+                hunks: &[(3, 1, 3, 1)],
+            },
+            ConvertedRow {
+                stored: SPACED,
+                attributes: Some("*.ts -text filter=ind\n"),
+                config: &[],
+                after: &[("filter.ind.clean", "sed 's/^/ /'")],
+                working: "a\nb\nC\nd\ne\n",
+                hunks: &[(3, 1, 3, 1)],
+            },
+            ConvertedRow {
+                stored: five_lines(),
+                attributes: Some("*.ts -text filter=dbg\n"),
+                config: &[],
+                after: &[("filter.dbg.clean", "sed '/DEBUG/d'")],
+                working: "a\nDEBUG\nb\nC\nd\ne\n",
+                hunks: &[(3, 1, 4, 1)],
+            },
+            ConvertedRow {
+                stored: five_lines(),
+                attributes: Some("*.ts -text filter=cr\n"),
+                config: &[],
+                after: &[("filter.cr.clean", CR_TO_LF)],
+                working: "a\rc\nd\ne\n",
+                hunks: &[(2, 1, 1, 1)],
+            },
+            ConvertedRow {
+                stored: five_lines(),
+                attributes: Some("*.ts -text filter=cr\n"),
+                config: &[],
+                after: &[("filter.cr.clean", CR_TO_LF)],
+                working: "a\rb\nc\ne\n",
+                hunks: &[(4, 1, 2, 0)],
+            },
+            ConvertedRow {
+                stored: five_lines(),
+                attributes: Some("*.ts -text filter=cr\n"),
+                config: &[],
+                after: &[("filter.cr.clean", "exit 1")],
+                working: SPLIT,
+                hunks: &[(1, 1, 1, 1), (5, 0, 6, 1)],
+            },
+        ]);
+    }
+    for row in rows {
+        let (fixture, repo, base) = converted(row.stored, row.attributes, row.config, row.after);
+        fixture.write("src/five.ts", row.working);
+        assert_eq!(
+            hunks_of_five(&repo, &base),
+            row.hunks,
+            "{:?} under {:?}",
+            row.working,
+            row.after
+        );
+        assert_eq!(own_temp_files(), 0, "{:?}", row.working);
+    }
+}
+
+/// Every file under `dir`, with its bytes, in path order.
+fn tree_of(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).expect("read dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push((path.clone(), fs::read(&path).expect("read file")));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+#[cfg(unix)]
+#[test]
+fn the_reader_runs_no_smudge_command_and_leaves_the_object_store_unchanged() {
+    isolate!();
+    let (fixture, repo, base) = converted(
+        five_lines(),
+        Some("*.ts -text filter=cr\n"),
+        &[],
+        &[("filter.cr.clean", CR_TO_LF)],
+    );
+    let marker = fixture.dir.path().join("smudged");
+    fixture.git(&[
+        "config",
+        "filter.cr.smudge",
+        &format!("touch '{}'; cat", marker.display()),
+    ]);
+    fixture.git(&["config", "filter.cr.required", "true"]);
+    fixture.write("src/five.ts", SPLIT);
+    let objects = fixture.root().join(".git/objects");
+    let before = tree_of(&objects);
+
+    assert_eq!(hunks_of_five(&repo, &base), [(1, 0, 1, 1), (5, 0, 6, 1)]);
+    assert_eq!(
+        repo.blob(&base, Path::new("src/five.ts")).expect("blob"),
+        five_lines().as_bytes()
+    );
+
+    assert!(!marker.exists(), "a smudge command ran");
+    assert_eq!(tree_of(&objects), before);
+    assert_eq!(own_temp_files(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn changes_without_two_regular_sides_keep_gits_hunks_under_a_filter_attribute() {
+    isolate!();
+    let (fixture, _, _) = converted(
+        five_lines(),
+        Some("* filter=cr\n"),
+        &[("filter.cr.clean", CR_TO_LF)],
+        &[],
+    );
+    let link = fixture.root().join("src/link.ts");
+    std::os::unix::fs::symlink("five.ts", &link).expect("link");
+    let vendor = fixture.root().join("src/vendor");
+    fs::create_dir(&vendor).expect("vendor dir");
+    fixture.git_in(&vendor, &["init", "-q"]);
+    fixture.git_in(&vendor, &["commit", "-q", "--allow-empty", "-m", "N1"]);
+    fixture.commit("links");
+    let repo = Repo::open(&fixture.root()).expect("open");
+    let base = repo.head().expect("head");
+    fs::remove_file(&link).expect("remove link");
+    std::os::unix::fs::symlink("six.ts", &link).expect("relink");
+    fixture.git_in(&vendor, &["commit", "-q", "--allow-empty", "-m", "N2"]);
+
+    let changes = repo.changes(&base).expect("changes");
+    for path in ["src/link.ts", "src/vendor"] {
+        let change = only(&changes, &[path]);
+        assert_eq!(
+            quad(&repo.hunks(&base, change).expect("hunks")),
+            [(1, 1, 1, 1)],
+            "{path}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_required_clean_filter_that_fails_names_its_command_and_stderr() {
+    isolate!();
+    let (fixture, repo, base) = converted(five_lines(), Some("*.ts -text filter=req\n"), &[], &[]);
+    fixture.write("src/five.ts", "a\nb\nC\nd\ne\n");
+    let changes = repo.changes(&base).expect("changes");
+    fixture.git(&["config", "filter.req.clean", "echo refused >&2; exit 1"]);
+    fixture.git(&["config", "filter.req.required", "true"]);
+    let pair = only(&changes, &["src/five.ts"]);
+
+    let err = repo.hunks(&base, pair).expect_err("required filter failed");
+
+    let GitError::Failed { command, stderr } = &err else {
+        panic!("expected Failed, got {err:?}");
+    };
+    assert!(command.starts_with("git diff "), "{command}");
+    assert!(stderr.contains("refused"), "{stderr}");
+    assert!(stderr.contains("src/five.ts"), "{stderr}");
+    assert_eq!(own_temp_files(), 0);
+}
+
+#[test]
+fn hunks_of_a_linked_worktree_read_the_shared_object_store() {
+    isolate!();
+    let (fixture, _, _) = five();
+    let linked = fixture.dir.path().join("linked");
+    fixture.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "feat",
+        linked.to_str().expect("utf-8 temp path"),
+    ]);
+    fs::write(linked.join("src/five.ts"), "a\nb\nC\nd\ne\n").expect("edit");
+    let repo = Repo::open(&linked).expect("open");
+    let base = repo.head().expect("head");
+    let objects = fixture.root().join(".git/objects");
+    let before = tree_of(&objects);
+
+    assert_eq!(hunks_of_five(&repo, &base), [(3, 1, 3, 1)]);
+    assert_eq!(tree_of(&objects), before);
+    assert_eq!(own_temp_files(), 0);
+}
+
+// Windows refuses a quote or a backslash in a file name.
+#[cfg(unix)]
+#[test]
+fn hunks_of_a_repository_whose_path_holds_a_separator_a_quote_and_a_backslash() {
+    isolate!();
+    let fixture = Fixture::new();
+    let root = fixture.dir.path().join("a:b;\"c\\d");
+    fs::create_dir(&root).expect("repo dir");
+    fixture.git_in(&root, &["init", "-q", "-b", "main"]);
+    fs::write(root.join("five.ts"), five_lines()).expect("write");
+    fixture.git_in(&root, &["add", "-A"]);
+    fixture.git_in(&root, &["commit", "-q", "-m", "B"]);
+    // Reconciled, so `<base>:five.ts` resolves through the alternate.
+    fixture.git_in(&root, &["rm", "-q", "--cached", "five.ts"]);
+    fs::write(root.join("five.ts"), "a\nb\nC\nd\ne\n").expect("edit");
+    let repo = Repo::open(&root).expect("open");
+    let base = repo.head().expect("head");
+    let changes = repo.changes(&base).expect("changes");
+    let pair = only(&changes, &["five.ts"]);
+    assert!(pair.untracked);
+    assert_eq!(
+        quad(&repo.hunks(&base, pair).expect("hunks")),
+        [(3, 1, 3, 1)]
     );
 }
 

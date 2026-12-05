@@ -297,9 +297,11 @@ fn read_sides(
         .into_iter()
         .map(|planned| {
             let edits = match &planned.change {
-                Some(change) => {
-                    FileEdits::Hunks(repo.hunks(merge_base, change).map_err(|e| base_error(&e))?)
-                },
+                Some(change) => FileEdits::Hunks(
+                    blobs
+                        .hunks(merge_base, change)
+                        .map_err(|e| base_error(&e))?,
+                ),
                 None => FileEdits::Added,
             };
             let base = planned
