@@ -4,8 +4,14 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-05
+
 ### Added
 
+- `git::scrub(&mut Command)` drops the inherited Git environment variables
+  that would point `git` at another repository, index, object or reference
+  store, rewrite the history it reads, or turn on pathspec magic. `git::Repo`
+  applies it to every command, and crapts discovery uses the same list.
 - `git::Repo::blobs` returns a `git::Blobs` reader that serves many blob reads
   through one `git cat-file --batch` process. A path with a line break, a NUL
   or a non-ASCII byte, a missing object, an unexpected reply or a reply that
@@ -23,6 +29,14 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Changed
 
+- **Breaking library API.** `FileCoverage::coverage_in_span` now returns
+  `Option<f64>`. It returns `None` when no LCOV `DA` records fall in the span,
+  or when `start > end` or `start > u32::MAX`. Both `coverage_in_span` and
+  `uncovered_ranges_in_span` clamp oversized `end` bounds to `u32::MAX` instead
+  of wrapping or panicking.
+- `duplicates::find_pairs` skips a pair whose size ratio is below the
+  threshold before computing its Jaccard similarity, which cannot exceed that
+  ratio. The pairs returned are unchanged.
 - `paths::assign` and `paths::assign_by_key` index sources by their trailing
   path components instead of comparing every coverage key with every source.
   The index holds only the suffix lengths the keys need and is not built when
@@ -32,6 +46,26 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Fixed
 
+- `git::Repo` no longer fails when the caller's environment sets
+  `GIT_GLOB_PATHSPECS` or `GIT_ICASE_PATHSPECS`, which Git refuses next to
+  `--literal-pathspecs`, and `GIT_SHALLOW_FILE`, `GIT_GRAFT_FILE` or
+  `GIT_REFERENCE_BACKEND` no longer change the history or references it reads.
+- `parse_lcov` and `parse_lcov_with` now saturate repeated `DA` hit counts at
+  `u64::MAX` instead of panicking in debug builds or wrapping a covered line to
+  zero in release builds, matching `FileCoverage::merge_from`.
+- `delta::load_crapts_baseline` now admits a crapts delta report with a
+  negative `threshold`, as it already did for absolute reports. NaN and
+  infinities are still refused
+  ([#179](https://github.com/minikin/cargo-crap/issues/179)).
+- `git::Repo` now passes `-l0` on rename diffs so a user `diff.renameLimit`
+  setting cannot split renames into separate add and delete records, and passes
+  `-c core.fsmonitor=false` so scanning a repository never runs a configured
+  `fsmonitor` hook.
+- Markdown, PR-comment, and signal-reason tables now escape pipes, backticks,
+  and newlines in function names and file paths, and `SourceLinks`
+  percent-encodes reserved characters in `commit_ref`. Delta renderers no
+  longer panic when a caller-built `DeltaEntry` omits `delta`, and `--format
+  github` no longer warns on every row when given a `NaN` threshold.
 - `git::Repo::hunks` numbers the head side of a change with a regular new side
   on the lines on disk. A tracked change keeps Git's own diff of the base with
   the working tree and aligns the working tree with the head that diff
@@ -47,31 +81,6 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   replaces the entry is retried with a doubling pause for 62 ms in all, up
   from 8 ms, so a busy machine no longer reads a cached triage verdict as a
   miss.
-
-## [0.3.0] - 2026-12-02
-
-### Changed
-
-- **Breaking library API.** `FileCoverage::coverage_in_span` now returns
-  `Option<f64>`. It returns `None` when no LCOV `DA` records fall in the span,
-  or when `start > end` or `start > u32::MAX`. Both `coverage_in_span` and
-  `uncovered_ranges_in_span` clamp oversized `end` bounds to `u32::MAX` instead
-  of wrapping or panicking.
-
-### Fixed
-
-- `parse_lcov` and `parse_lcov_with` now saturate repeated `DA` hit counts at
-  `u64::MAX` instead of panicking in debug builds or wrapping a covered line to
-  zero in release builds, matching `FileCoverage::merge_from`.
-- `git::Repo` now passes `-l0` on rename diffs so a user `diff.renameLimit`
-  setting cannot split renames into separate add and delete records, and passes
-  `-c core.fsmonitor=false` so scanning a repository never runs a configured
-  `fsmonitor` hook.
-- Markdown, PR-comment, and signal-reason tables now escape pipes, backticks,
-  and newlines in function names and file paths, and `SourceLinks`
-  percent-encodes reserved characters in `commit_ref`. Delta renderers no
-  longer panic when a caller-built `DeltaEntry` omits `delta`, and `--format
-  github` no longer warns on every row when given a `NaN` threshold.
 
 ## [0.2.1] - 2026-11-25
 

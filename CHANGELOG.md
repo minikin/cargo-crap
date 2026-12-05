@@ -7,28 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-
-- `duplicates::triage::run_with` takes a prebuilt `SharedLines` index, and
-  `duplicates::extract::function_spans` returns each function's lines and
-  columns. `triage::run` keeps its two-argument form and builds the index
-  from the files the pairs reference.
-
-### Fixed
-
-- `--duplicates` triage no longer reuses one cached verdict for different
-  pairs whose functions share lines with other functions. A function's
-  source is sent as whole lines, so pairs `(a, b)` and `(x, y)` defined on
-  the same lines of two files sent identical excerpts and got one cache key,
-  though the requests named different functions. When either side shares a
-  line with another function in its file, the key now also covers both
-  names and the columns where each function starts and ends in its excerpt.
-  Pairs that still match in all of these send the model the same code and
-  share a verdict. Every other key is unchanged, so existing cached verdicts
-  stay valid (spec 30,
-  [#180](https://github.com/minikin/cargo-crap/issues/180)).
-
-## [0.11.0] - 2026-12-02
+## [0.11.0] - 2026-12-05
 
 Functions whose spans contain no LCOV `DA` records, such as `#[cfg]`-disabled
 code or `#[coverage(off)]` functions, now follow `--missing` instead of
@@ -39,6 +18,13 @@ non-finite numeric settings, the Markdown and PR-comment renderers escape pipes,
 backticks, and newlines, and `SourceLinks` percent-encodes reserved commit-ref
 characters.
 
+### Added
+
+- `duplicates::triage::run_with` takes a prebuilt `SharedLines` index, and
+  `duplicates::extract::function_spans` returns each function's lines and
+  columns. `triage::run` keeps its two-argument form and builds the index
+  from the files the pairs reference.
+
 ### Changed
 
 - **Breaking library API.** `FileCoverage::coverage_in_span` now returns
@@ -46,6 +32,14 @@ characters.
   `start > end` or `start > u32::MAX`). Both `coverage_in_span` and
   `uncovered_ranges_in_span` clamp oversized `end` bounds to `u32::MAX`. Bumped
   `cargo-crap-core` to `0.3.0`.
+- Reports written to stdout are buffered, as `--output` already was, so a
+  pretty JSON report no longer costs one write per line. A 533 KB report
+  redirected to a file went from 77.5 ms to 11.4 ms.
+  `--print-signal-regressions` now ends its count with a newline and flushes
+  it, so a closed stdout exits 2 instead of losing the count.
+- `--duplicates` skips a pair whose size ratio is below `--dup-threshold`
+  before intersecting the two fingerprint sets, since the similarity cannot
+  exceed that ratio. The pairs reported are unchanged.
 
 ### Fixed
 
@@ -81,7 +75,17 @@ characters.
   without the extra condition enabled. `#[cfg(test)]` on a single function or
   `impl` is still scored, and so is the file behind an out-of-line
   `#[cfg(test)] mod name;` declaration.
-
+- `--duplicates` triage no longer reuses one cached verdict for different
+  pairs whose functions share lines with other functions. A function's
+  source is sent as whole lines, so pairs `(a, b)` and `(x, y)` defined on
+  the same lines of two files sent identical excerpts and got one cache key,
+  though the requests named different functions. When either side shares a
+  line with another function in its file, the key now also covers both
+  names and the columns where each function starts and ends in its excerpt.
+  Pairs that still match in all of these send the model the same code and
+  share a verdict. Every other key is unchanged, so existing cached verdicts
+  stay valid (spec 30,
+  [#180](https://github.com/minikin/cargo-crap/issues/180)).
 
 ## [0.10.0] - 2026-11-25
 
