@@ -50,6 +50,20 @@ every line and it scores 12, its complexity. Savoia and Evans introduced the
 metric in 2007. [The CRAP metric](docs/explanation/crap-metric.md) covers the
 formula's properties and history.
 
+## Give this to your coding agent
+
+Copy this prompt, and replace the last line with your task:
+
+```text
+Use cargo-crap (Rust) or crapts (TypeScript and JavaScript) in this project.
+First read this guide and follow it:
+https://raw.githubusercontent.com/minikin/cargo-crap/main/docs/agent-guide.md
+Ask me before you add a gate to CI, change a threshold, or exclude any code.
+My task: find the riskiest untested function here and add real tests for it.
+```
+
+You still have to review the tests it writes and decide whether a score may block a merge.
+
 ## Install
 
 ```bash

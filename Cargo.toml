@@ -11,9 +11,11 @@ homepage.workspace = true
 documentation = "https://docs.rs/cargo-crap"
 readme = "README.md"
 exclude = [
+    "AGENTS.md",
     "CLAUDE.md",
     "KEELER.md",
     "Justfile",
+    "llms.txt",
     ".cargo/mutants.toml",
     ".cargo-crap.toml",
     ".claude/",

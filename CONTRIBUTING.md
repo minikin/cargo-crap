@@ -62,7 +62,8 @@ once, under coverage, and that run also produces the LCOV the score reads.
 broken. Fix it by writing the test that catches it, never by reshaping the
 code until the mutant goes away. A diff that touches only Markdown can skip
 both commands, unless a test reads the file: `README.md`, anything under
-`docs/`, `specs/44-golden-outputs.md` and the changelogs need `just dev`.
+`docs/`, `AGENTS.md`, `llms.txt`, `specs/44-golden-outputs.md` and the changelogs
+need `just dev`.
 
 `just cov` prints line coverage and fails below 90%. It is not part of
 `just dev`, but new code should have no uncovered lines.
@@ -104,7 +105,8 @@ CI runs the same gates and adds:
   `crates/cargo-crap-core/tests/acceptance.rs` does the same for the core,
   and crapts scenarios live in `crates/crapts/tests/` by topic.
 - `tests/docs.rs` and `crates/crapts/tests/docs.rs` check the
-  documentation against the binaries.
+  documentation against the binaries. `tests/agent_guide.rs` checks the pages
+  for coding agents, and `just agent-guide-test` runs the guide's example.
 - `tests/cli.rs` runs the binary end to end with `assert_cmd`.
 - `tests/integration.rs` runs the whole pipeline on
   `tests/fixtures/sample_project/`. It is the test that catches a path
@@ -126,6 +128,7 @@ CI runs the same gates and adds:
 | `schemas/`              | the published JSON Schemas for `--format json`; consumers pin these |
 | `reviews/`              | the review record for each spec task                                |
 | `Justfile`              | the local gates. CI adds the corpus, npm and Action runs            |
+| `AGENTS.md`             | the short version of this page, for any coding agent                |
 | `CLAUDE.md`, `.claude/` | instructions for Claude Code, which the maintainer works with       |
 | `KEELER.md`             | the spec-first workflow those instructions follow                   |
 

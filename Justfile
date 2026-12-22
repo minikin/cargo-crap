@@ -121,7 +121,7 @@ crap-delta-main:
 # instead of a plain nextest run followed by an instrumented one. Note `cov`
 # is NOT part of it: the `crap` recipe runs llvm-cov to produce lcov.info
 # but never applies the 90% line bar; run `just cov` for that.
-dev: fmt lint _test-default _test-doc crap action-test release-test gates-test bench-test parser-guard
+dev: fmt lint _test-default _test-doc crap action-test release-test gates-test bench-test agent-guide-test parser-guard
 
 # The GitHub Action's shell pieces: their tests, and shellcheck when it is
 # installed.
@@ -164,6 +164,11 @@ release-test:
 gates-test:
     bash scripts/gates/test.sh
     if command -v shellcheck > /dev/null; then shellcheck -x scripts/gates/*.sh; fi
+
+# The worked example of docs/agent-guide.md, run as written
+agent-guide-test:
+    cargo build --release
+    bash scripts/gates/agent-guide.sh target/release/cargo-crap
 
 # No package links another front end's parser, and the core links none
 parser-guard:

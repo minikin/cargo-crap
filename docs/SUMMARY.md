@@ -4,6 +4,7 @@
 
 - [Install](install.md)
 - [Getting started](getting-started.md)
+- [Guide for coding agents](agent-guide.md)
 
 # Guides
 
