@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-22
+
+A pull request can now be gated on the functions it edits, with `--base` and
+`--fail-changed`, and no stored baseline. `--coverage-plan` tells beforehand
+whether a coverage run can change that verdict. In the GitHub Action,
+`fail-changed: true` does both, and skips the tests under coverage when they
+cannot matter. The release uses `cargo-crap-core` 0.4.0.
+
 ### Added
 
 - `--base <REV>` compares the working tree with the merge base of `REV` and
@@ -1246,7 +1254,8 @@ output points at v2.
 
 <!-- Version links -->
 
-[Unreleased]: https://github.com/minikin/cargo-crap/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/minikin/cargo-crap/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/minikin/cargo-crap/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/minikin/cargo-crap/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/minikin/cargo-crap/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/minikin/cargo-crap/compare/v0.8.0...v0.9.0
