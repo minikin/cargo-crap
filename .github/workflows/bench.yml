@@ -29,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: ${{ fromJSON(inputs.projects || '["rayon"]') }}
+        project: ${{ fromJSON(inputs.projects || '["tokio", "axum", "hyper", "clap", "bat", "fd", "ripgrep", "rayon", "itertools", "cargo-crap"]') }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -57,6 +57,11 @@ jobs:
         env:
           PROJECT: ${{ matrix.project }}
           RUNS: ${{ inputs.runs || '10' }}
+      - name: Print the results
+        if: always()
+        run: for f in replay time; do echo "RESULT $f $(jq -c . "$BENCH_DIR/$PROJECT/$f.json")"; done
+        env:
+          PROJECT: ${{ matrix.project }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:

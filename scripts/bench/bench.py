@@ -29,6 +29,7 @@ RESULTS = HERE / "results"
 PROJECTS = json.loads((HERE / "projects.json").read_text())
 THRESHOLDS = (30, 15)
 MODES = ("cold", "cached")
+SETUPS = ("own-step", "one-step")
 # Never inside this repository: Cargo would take a checkout there for a member
 # of this workspace, and cargo-crap would read this project's config.
 WORK = Path(os.environ.get("BENCH_DIR") or Path(tempfile.gettempdir()) / "cargo-crap-bench")
@@ -69,6 +70,9 @@ def pulls(name, work, count):
             ["git", "clone", "-q", f"https://github.com/{slug}", str(repo)], check=True
         )
     branch = git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    # One ref the server does not have fails a fetch of all the others.
+    served = {line.split("\t")[1] for line in
+              git(repo, "ls-remote", "origin", "refs/pull/*/head").splitlines()}
     found = []
     for page in range(1, 11):
         listing = json.loads(
@@ -77,10 +81,11 @@ def pulls(name, work, count):
                  "-f", f"base={branch}", "-F", "per_page=100", "-F", f"page={page}"]
             )
         )
-        merged = [p for p in listing if p["merged_at"]]
+        merged = [p for p in listing
+                  if p["merged_at"] and f"refs/pull/{p['number']}/head" in served]
         if merged:
             refs = [f"refs/pull/{p['number']}/head" for p in merged]
-            git(repo, "fetch", "-q", "--no-tags", "origin", *refs, check=False)
+            git(repo, "fetch", "-q", "--no-tags", "origin", *refs)
         for pull in merged:
             head = pull["head"]["sha"]
             parent = git(repo, "rev-parse", "-q", "--verify",
@@ -181,7 +186,9 @@ def errors(output):
 class Bench:
     def __init__(self, name, work):
         self.repo, self.env = work / name / "repo", environment(work, name)
-        self.target = work / name / "target"
+        # A build directory for each side. Some tests build into it on their
+        # own (trybuild), so one side's work must not help the other.
+        self.targets = {side: work / name / f"target-{side}" for side in ("always", "planned")}
         self.lcov = work / name / "lcov.info"
         self.args = PROJECTS[name]["args"]
 
@@ -200,7 +207,7 @@ class Bench:
              "--fail-changed"], self.repo, self.env)
         if code > 1:
             raise RuntimeError(f"gate: {text.strip()[-600:]}")
-        return seconds + gate, failed_tests(out), code
+        return {"seconds": seconds + gate, "failed_tests": failed_tests(out), "verdict": code}
 
     def tests(self):
         seconds, code, out = run(
@@ -208,33 +215,27 @@ class Bench:
         failed = failed_tests(out)
         if code and not failed:
             raise RuntimeError(f"tests: {errors(out)}")
-        return seconds, failed
+        return {"seconds": seconds, "failed_tests": failed, "verdict": 0}
 
     def planned(self, pull):
         """Ask first, and measure coverage only when it matters."""
-        plan, code, text = run(plan_command(pull["base"], 30), self.repo, self.env)
+        asked, code, text = run(plan_command(pull["base"], 30), self.repo, self.env)
         if code > 1:
             raise RuntimeError(f"plan: {text.strip()[-600:]}")
-        if code == 0:
-            seconds, failed = self.tests()
-            return plan + seconds, failed, 0
-        seconds, failed, verdict = self.coverage(pull)
-        return plan + seconds, failed, verdict
+        row = self.coverage(pull) if code else self.tests()
+        return dict(row, seconds=asked + row["seconds"], plan=asked)
 
-    def reset(self, mode, covered):
-        """Cold: this side has nothing built. Cached: its dependencies are
-        built, and every workspace file is newer than its build, as a CI cache
-        leaves it. `cargo llvm-cov` builds in a directory of its own, so the
-        two sides keep separate builds."""
-        for entry in self.target.iterdir() if self.target.exists() else ():
-            instrumented = entry.name == "llvm-cov-target"
-            if entry.name == "cargo-crap" or (mode == "cold" and instrumented == covered):
-                shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
-        if mode == "cached":
-            for file in git(self.repo, "ls-files", "-z", "*.rs").split("\0"):
-                path = self.repo / file
-                if path.is_file() and not path.is_symlink():
-                    path.touch()
+    def reset(self, mode, target):
+        """Cold: nothing built. Cached: the dependencies are built, and every
+        workspace file is newer than its build, as a CI cache leaves it."""
+        if mode == "cold":
+            shutil.rmtree(target, ignore_errors=True)
+            return
+        shutil.rmtree(target / "cargo-crap", ignore_errors=True)
+        for file in git(self.repo, "ls-files", "-z", "*.rs").split("\0"):
+            path = self.repo / file
+            if path.is_file() and not path.is_symlink():
+                path.touch()
 
     def measure(self, pull, coverage_first):
         checkout(self.repo, pull["head"])
@@ -247,11 +248,9 @@ class Bench:
         for mode in MODES:
             row[mode] = {}
             for side, pipeline in sides:
-                self.reset(mode, covered=side == "always" or row["decision"] != "pass")
-                seconds, failed, verdict = pipeline(pull)
-                row[mode][side] = round(seconds, 2)
-                row[mode][side + "_failed_tests"] = failed
-                row[mode][side + "_verdict"] = verdict
+                self.reset(mode, self.targets[side])
+                self.env["CARGO_TARGET_DIR"] = str(self.targets[side])
+                row[mode][side] = {k: round(v, 2) for k, v in pipeline(pull).items()}
         return row
 
 
@@ -267,6 +266,13 @@ def machine():
             "rust": versions[0], "llvm_cov": versions[1]}
 
 
+def spaced(pulls, count):
+    """The pull requests in the order to time them: `count` of them spread over
+    the whole list, then the ones after those, in case some do not build."""
+    step = max(1, len(pulls) // count)
+    return [pull for start in range(step) for pull in pulls[start::step]]
+
+
 def timing(name, work, count, minutes):
     listed = json.loads((work / name / "replay.json").read_text())
     usable = [p for p in listed["pulls"] if p["decision"]["30"] != "error"]
@@ -274,8 +280,8 @@ def timing(name, work, count, minutes):
     deadline = time.monotonic() + minutes * 60
     result = {"repo": listed["repo"], "args": bench.args, "machine": machine(),
               "runs": rows, "dropped": dropped}
-    for pull in usable:
-        if len(rows) >= count or len(dropped) >= count or time.monotonic() > deadline:
+    for pull in spaced(usable, count):
+        if len(rows) >= count or len(dropped) >= 2 * count or time.monotonic() > deadline:
             break
         try:
             rows.append(bench.measure(pull, coverage_first=len(rows) % 2 == 0))
@@ -308,12 +314,23 @@ def summary(name, results):
         passed = sum(p["decision"][str(threshold)] == "pass" for p in known)
         out[threshold] = (passed, len(known))
     for mode in MODES:
-        always = [r[mode]["always"] for r in timed["runs"]]
-        planned = [r[mode]["planned"] for r in timed["runs"]]
-        out[mode] = {"always": always, "planned": planned,
-                     "saved": 1 - sum(planned) / sum(always)}
+        always = [r[mode]["always"]["seconds"] for r in timed["runs"]]
+        out[mode] = {"always": always}
+        for setup in SETUPS:
+            now = [after(r, mode, setup) for r in timed["runs"]]
+            out[mode][setup] = {"now": now, "saved": 1 - sum(now) / sum(always)}
     out["timed_skips"] = sum(r["decision"] == "pass" for r in timed["runs"])
     return out
+
+
+def after(row, mode, setup):
+    """The time with the plan asked first. `own-step`: the tests also run in a
+    step of their own, as the Action's guide says, so a skipped coverage run
+    costs only the plan. `one-step`: they run plain in its place."""
+    planned = row[mode]["planned"]
+    if setup == "own-step" and row["decision"] == "pass":
+        return planned["plan"]
+    return planned["seconds"]
 
 
 def percent(part, whole):
@@ -322,23 +339,26 @@ def percent(part, whole):
 
 def tables(results):
     rows = [summary(n, results) for n in PROJECTS if (results / n / "time.json").exists()]
-    rows.sort(key=lambda r: -r["cached"]["saved"])
-    short = ["| Project | Coverage skipped | Time before | Time now | Saved |",
-             "|---|---:|---:|---:|---:|"]
+    rows.sort(key=lambda r: -r["cached"]["own-step"]["saved"])
+    short = ["| Project | Coverage skipped | Before | Now | Saved |", "|---|---:|---:|---:|---:|"]
     for r in rows:
-        mean = {s: statistics.mean(r["cached"][s]) for s in ("always", "planned")}
-        short.append(f"| {r['name']} | {percent(*r[30])} of {r[30][1]} | {seconds(mean['always'])} "
-                     f"| {seconds(mean['planned'])} | {100 * r['cached']['saved']:.0f}% |")
+        before = statistics.mean(r["cached"]["always"])
+        now = statistics.mean(r["cached"]["own-step"]["now"])
+        short.append(f"| {r['name']} | {percent(*r[30])} | {seconds(before)} | {seconds(now)} "
+                     f"| {100 * r['cached']['own-step']['saved']:.0f}% |")
     rates = ["| Project | Pull requests | Skipped at 30 | Skipped at 15 |", "|---|---:|---:|---:|"]
     rates += [f"| {r['name']} | {r[30][1]} | {r[30][0]} ({percent(*r[30])}) "
               f"| {r[15][0]} ({percent(*r[15])}) |" for r in rows]
-    full = {}
-    for mode in MODES:
-        full[mode] = ["| Project | Runs | Skipped | Before | Now | Saved |", "|---|---:|---:|---:|---:|---:|"]
-        full[mode] += [f"| {r['name']} | {r['runs']} | {r['timed_skips']} "
-                       f"| {spread(r[mode]['always'])} | {spread(r[mode]['planned'])} "
-                       f"| {100 * r[mode]['saved']:.0f}% |" for r in rows]
-    return {"summary": short, "rates": rates, **full}
+    blocks = {"summary": short, "rates": rates}
+    for setup in SETUPS:
+        for mode in MODES:
+            table = ["| Project | Runs | Skipped | Before | Now | Saved |",
+                     "|---|---:|---:|---:|---:|---:|"]
+            table += [f"| {r['name']} | {r['runs']} | {r['timed_skips']} "
+                      f"| {spread(r[mode]['always'])} | {spread(r[mode][setup]['now'])} "
+                      f"| {100 * r[mode][setup]['saved']:.0f}% |" for r in rows]
+            blocks[f"{setup}-{mode}"] = table
+    return blocks
 
 
 def fill(text, blocks):
