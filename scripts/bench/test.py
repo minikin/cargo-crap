@@ -25,6 +25,11 @@ class BenchTest(unittest.TestCase):
         self.assertEqual(bench.base_of(pull("h"), "parent"), "recorded")
         self.assertEqual(bench.base_of(pull("m"), None), "recorded")
 
+    def test_a_renamed_default_branch_keeps_its_older_pull_requests(self):
+        self.assertTrue(bench.into_default("master", "main"))
+        self.assertTrue(bench.into_default("trunk", "trunk"))
+        self.assertFalse(bench.into_default("v3-maintenance", "main"))
+
     def test_failed_tests_are_summed_over_every_target(self):
         output = (
             "test result: FAILED. 3 passed; 2 failed; 0 ignored; 0 measured\n"

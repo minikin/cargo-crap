@@ -65,6 +65,12 @@ def base_of(pull, first_parent):
     return first_parent
 
 
+def into_default(base, branch):
+    """A pull request keeps the branch name it was merged into, so after a
+    rename the older ones still say `master`."""
+    return base in (branch, "master", "main")
+
+
 def pulls(name, work, count):
     slug = PROJECTS[name]["repo"]
     repo = work / name / "repo"
@@ -82,11 +88,12 @@ def pulls(name, work, count):
         listing = json.loads(
             subprocess.check_output(
                 ["gh", "api", "-X", "GET", f"repos/{slug}/pulls", "-f", "state=closed",
-                 "-f", f"base={branch}", "-F", "per_page=100", "-F", f"page={page}"]
+                 "-F", "per_page=100", "-F", f"page={page}"]
             )
         )
         merged = [p for p in listing
-                  if p["merged_at"] and f"refs/pull/{p['number']}/head" in served]
+                  if p["merged_at"] and into_default(p["base"]["ref"], branch)
+                  and f"refs/pull/{p['number']}/head" in served]
         if merged:
             refs = [f"refs/pull/{p['number']}/head" for p in merged]
             git(repo, "fetch", "-q", "--no-tags", "origin", *refs)
