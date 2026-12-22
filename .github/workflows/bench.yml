@@ -1,0 +1,64 @@
+name: Benchmark
+
+# How much time the coverage plan saves on other projects' pull requests
+# (docs/benchmarks.md). Started by hand: it takes hours of runner time.
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: Pull requests to time per project
+        default: "10"
+  # Only while the benchmark is being added, removed before the merge.
+  pull_request:
+    paths: [ "scripts/bench/bench.py", "scripts/bench/projects.json", ".github/workflows/bench.yml" ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    name: Benchmark ${{ matrix.project }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [ tokio, axum, hyper, clap, bat, fd, ripgrep, rayon, itertools, cargo-crap ]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Build cargo-crap
+        run: cargo build --release
+      # The only step with a token. The later ones run other projects' code.
+      - name: List the pull requests
+        run: python3 scripts/bench/bench.py pulls "$PROJECT"
+        env:
+          PROJECT: ${{ matrix.project }}
+          GH_TOKEN: ${{ github.token }}
+      - name: Ask the plan about each
+        run: python3 scripts/bench/bench.py replay "$PROJECT"
+        env:
+          PROJECT: ${{ matrix.project }}
+      - name: Time some of them both ways
+        run: python3 scripts/bench/bench.py time "$PROJECT" --runs "$RUNS"
+        env:
+          PROJECT: ${{ matrix.project }}
+          RUNS: ${{ inputs.runs || '10' }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-${{ matrix.project }}
+          path: |
+            target/bench/${{ matrix.project }}/replay.json
+            target/bench/${{ matrix.project }}/time.json

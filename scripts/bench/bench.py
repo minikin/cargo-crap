@@ -1,0 +1,379 @@
+#!/usr/bin/env python3
+"""How much time the coverage plan saves on real, merged pull requests.
+
+    bench.py pulls  <project>   list the pull requests and fetch their commits
+    bench.py replay <project>   ask the plan about each of them
+    bench.py time   <project>   run the tests and the gate both ways on some
+    bench.py report             write the tables from scripts/bench/results/
+
+`just bench <project>` runs the first three. Only `pulls` talks to the GitHub
+API (through `gh`), so the token stays away from the steps that run a
+project's code. docs/benchmarks.md describes the method.
+"""
+
+import argparse
+import json
+import os
+import platform
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+RESULTS = HERE / "results"
+PROJECTS = json.loads((HERE / "projects.json").read_text())
+THRESHOLDS = (30, 15)
+MODES = ("cold", "cached")
+
+
+def git(repo, *args, check=True):
+    done = subprocess.run(
+        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=False
+    )
+    if check and done.returncode:
+        raise RuntimeError(f"git {' '.join(args[:3])}: {done.stderr.strip()}")
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def save(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, indent=1) + "\n")
+
+
+# --- pulls -------------------------------------------------------------------
+
+
+def base_of(pull, first_parent):
+    """The commit the pull request was merged onto. The base GitHub records is
+    where the branch was opened, so comparing with it can count other people's
+    merges. A merge commit that is the head itself was a fast-forward."""
+    if first_parent is None or pull["merge_commit_sha"] == pull["head"]["sha"]:
+        return pull["base"]["sha"]
+    return first_parent
+
+
+def pulls(name, work, count):
+    slug = PROJECTS[name]["repo"]
+    repo = work / name / "repo"
+    if not repo.exists():
+        repo.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["git", "clone", "-q", f"https://github.com/{slug}", str(repo)], check=True
+        )
+    branch = git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    found = []
+    for page in range(1, 11):
+        listing = json.loads(
+            subprocess.check_output(
+                ["gh", "api", "-X", "GET", f"repos/{slug}/pulls", "-f", "state=closed",
+                 "-f", f"base={branch}", "-F", "per_page=100", "-F", f"page={page}"]
+            )
+        )
+        merged = [p for p in listing if p["merged_at"]]
+        if merged:
+            refs = [f"refs/pull/{p['number']}/head" for p in merged]
+            git(repo, "fetch", "-q", "--no-tags", "origin", *refs, check=False)
+        for pull in merged:
+            head = pull["head"]["sha"]
+            parent = git(repo, "rev-parse", "-q", "--verify",
+                         f"{pull['merge_commit_sha']}^1", check=False)
+            base = base_of(pull, parent)
+            changed = git(repo, "diff", "--name-only", f"{base}...{head}", check=False)
+            if changed and any(f.endswith(".rs") for f in changed.splitlines()):
+                found.append({"number": pull["number"], "head": head, "base": base})
+        if len(found) >= count or len(listing) < 100:
+            break
+    save(work / name / "pulls.json", {"repo": slug, "pulls": found[:count]})
+    print(f"{name}: {len(found[:count])} merged pull requests that touch Rust files")
+
+
+# --- replay and time ---------------------------------------------------------
+
+
+def tool():
+    return os.environ.get("CARGO_CRAP", str(ROOT / "target/release/cargo-crap"))
+
+
+def environment(work, name):
+    env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
+    env.update(
+        CARGO_TARGET_DIR=str(work / name / "target"),
+        CARGO_INCREMENTAL="0",
+        CARGO_TERM_COLOR="never",
+        # Not the toolchain a project pins: every one is measured with the same.
+        RUSTUP_TOOLCHAIN=os.environ.get("BENCH_TOOLCHAIN", "stable"),
+    )
+    return env
+
+
+def run(cmd, repo, env):
+    start = time.monotonic()
+    done = subprocess.run(
+        cmd, cwd=repo, env=env, text=True, check=False,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, errors="replace",
+    )
+    return time.monotonic() - start, done.returncode, done.stdout
+
+
+def checkout(repo, commit):
+    git(repo, "checkout", "-q", "-f", "--detach", commit)
+
+
+def plan_command(base, threshold):
+    return [tool(), "--workspace", "--base", base, "--coverage-plan",
+            "--threshold", str(threshold)]
+
+
+def replay(name, work):
+    repo, env = work / name / "repo", environment(work, name)
+    listed = json.loads((work / name / "pulls.json").read_text())
+    rows = []
+    for pull in listed["pulls"]:
+        checkout(repo, pull["head"])
+        row = dict(pull, seconds=[], decision={})
+        for threshold in THRESHOLDS:
+            seconds, code, out = run(
+                [*plan_command(pull["base"], threshold), "--format", "json"], repo, env
+            )
+            decision = "error"
+            if code in (0, 1):
+                report = json.loads(out[out.index("{"):])
+                decision = report["decision"]
+                row["touched"] = report["counts"]["touched"]
+                row["seconds"].append(round(seconds, 3))
+            else:
+                print(f"{name} #{pull['number']}: {out.strip()[-200:]}")
+            row["decision"][str(threshold)] = decision
+        rows.append(row)
+    save(work / name / "replay.json", {"repo": listed["repo"], "pulls": rows})
+    skipped = sum(r["decision"]["30"] == "pass" for r in rows)
+    print(f"{name}: {skipped} of {len(rows)} pull requests need no coverage run")
+
+
+def failed_tests(output):
+    """How many tests failed, over every `test result:` line."""
+    total = 0
+    for line in output.splitlines():
+        if line.startswith("test result: "):
+            total += int(line.split(" failed;")[0].split()[-1])
+    return total
+
+
+class Bench:
+    def __init__(self, name, work):
+        self.repo, self.env = work / name / "repo", environment(work, name)
+        self.target = work / name / "target"
+        self.lcov = work / name / "lcov.info"
+        self.args = PROJECTS[name]["args"]
+
+    def coverage(self, pull):
+        """The tests under coverage, then the gate."""
+        self.lcov.unlink(missing_ok=True)
+        # `--tests` on both sides: stable Rust cannot measure doc tests.
+        seconds, _, out = run(
+            ["cargo", "llvm-cov", *self.args, "--tests", "--ignore-run-fail",
+             "--lcov", "--output-path", str(self.lcov)],
+            self.repo, self.env)
+        if not self.lcov.exists() or not self.lcov.stat().st_size:
+            raise RuntimeError(f"no coverage: {out.strip()[-600:]}")
+        gate, code, text = run(
+            [tool(), "--workspace", "--lcov", str(self.lcov), "--base", pull["base"],
+             "--fail-changed"], self.repo, self.env)
+        if code > 1:
+            raise RuntimeError(f"gate: {text.strip()[-600:]}")
+        return seconds + gate, failed_tests(out), code
+
+    def tests(self):
+        seconds, code, out = run(
+            ["cargo", "test", *self.args, "--tests", "--no-fail-fast"], self.repo, self.env)
+        failed = failed_tests(out)
+        if code and not failed:
+            raise RuntimeError(f"tests: {out.strip()[-600:]}")
+        return seconds, failed
+
+    def planned(self, pull):
+        """Ask first, and measure coverage only when it matters."""
+        plan, code, text = run(plan_command(pull["base"], 30), self.repo, self.env)
+        if code > 1:
+            raise RuntimeError(f"plan: {text.strip()[-600:]}")
+        if code == 0:
+            seconds, failed = self.tests()
+            return plan + seconds, failed, 0
+        seconds, failed, verdict = self.coverage(pull)
+        return plan + seconds, failed, verdict
+
+    def reset(self, mode, covered):
+        """Cold: this side has nothing built. Cached: its dependencies are
+        built, and every workspace file is newer than its build, as a CI cache
+        leaves it. `cargo llvm-cov` builds in a directory of its own, so the
+        two sides keep separate builds."""
+        for entry in self.target.iterdir() if self.target.exists() else ():
+            instrumented = entry.name == "llvm-cov-target"
+            if entry.name == "cargo-crap" or (mode == "cold" and instrumented == covered):
+                shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
+        if mode == "cached":
+            for file in git(self.repo, "ls-files", "-z", "*.rs").split("\0"):
+                path = self.repo / file
+                if path.is_file() and not path.is_symlink():
+                    path.touch()
+
+    def measure(self, pull, coverage_first):
+        checkout(self.repo, pull["head"])
+        # Downloads are no part of either side.
+        run(["cargo", "fetch"], self.repo, self.env)
+        row = {"number": pull["number"], "decision": pull["decision"]["30"]}
+        sides = [("always", self.coverage), ("planned", self.planned)]
+        if not coverage_first:
+            sides.reverse()
+        for mode in MODES:
+            row[mode] = {}
+            for side, pipeline in sides:
+                self.reset(mode, covered=side == "always" or row["decision"] != "pass")
+                seconds, failed, verdict = pipeline(pull)
+                row[mode][side] = round(seconds, 2)
+                row[mode][side + "_failed_tests"] = failed
+                row[mode][side + "_verdict"] = verdict
+        return row
+
+
+def machine():
+    cpu = ""
+    if Path("/proc/cpuinfo").exists():
+        cpu = next((line.split(":", 1)[1].strip()
+                    for line in Path("/proc/cpuinfo").read_text().splitlines()
+                    if line.startswith("model name")), "")
+    versions = [subprocess.run(c, capture_output=True, text=True, check=False).stdout.strip()
+                for c in (["rustc", "+stable", "--version"], ["cargo", "llvm-cov", "--version"])]
+    return {"system": platform.platform(), "cpu": cpu, "cores": os.cpu_count(),
+            "rust": versions[0], "llvm_cov": versions[1]}
+
+
+def timing(name, work, count, minutes):
+    listed = json.loads((work / name / "replay.json").read_text())
+    usable = [p for p in listed["pulls"] if p["decision"]["30"] != "error"]
+    bench, rows, dropped = Bench(name, work), [], []
+    deadline = time.monotonic() + minutes * 60
+    result = {"repo": listed["repo"], "args": bench.args, "machine": machine(),
+              "runs": rows, "dropped": dropped}
+    for pull in usable:
+        if len(rows) >= count or len(dropped) >= count or time.monotonic() > deadline:
+            break
+        try:
+            rows.append(bench.measure(pull, coverage_first=len(rows) % 2 == 0))
+            print(name, json.dumps(rows[-1]), flush=True)
+        except RuntimeError as error:
+            dropped.append({"number": pull["number"], "reason": str(error)[-300:]})
+            print(f"{name} #{pull['number']} dropped: {error}", flush=True)
+        save(work / name / "time.json", result)
+    print(f"{name}: timed {len(rows)} pull requests, dropped {len(dropped)}")
+    return 0 if rows else 1
+
+
+# --- report ------------------------------------------------------------------
+
+
+def seconds(value):
+    return f"{value:.0f} s" if value >= 10 else f"{value:.1f} s"
+
+
+def spread(values):
+    return f"{seconds(statistics.median(values))} ({min(values):.0f}–{max(values):.0f})"
+
+
+def summary(name, results):
+    replayed = json.loads((results / name / "replay.json").read_text())["pulls"]
+    timed = json.loads((results / name / "time.json").read_text())
+    out = {"name": name, "runs": len(timed["runs"]), "timed": timed}
+    for threshold in THRESHOLDS:
+        known = [p for p in replayed if p["decision"][str(threshold)] != "error"]
+        passed = sum(p["decision"][str(threshold)] == "pass" for p in known)
+        out[threshold] = (passed, len(known))
+    for mode in MODES:
+        always = [r[mode]["always"] for r in timed["runs"]]
+        planned = [r[mode]["planned"] for r in timed["runs"]]
+        out[mode] = {"always": always, "planned": planned,
+                     "saved": 1 - sum(planned) / sum(always)}
+    out["timed_skips"] = sum(r["decision"] == "pass" for r in timed["runs"])
+    return out
+
+
+def percent(part, whole):
+    return f"{100 * part / whole:.0f}%" if whole else "—"
+
+
+def tables(results):
+    rows = [summary(n, results) for n in PROJECTS if (results / n / "time.json").exists()]
+    rows.sort(key=lambda r: -r["cached"]["saved"])
+    short = ["| Project | Coverage skipped | Time before | Time now | Saved |",
+             "|---|---:|---:|---:|---:|"]
+    for r in rows:
+        mean = {s: statistics.mean(r["cached"][s]) for s in ("always", "planned")}
+        short.append(f"| {r['name']} | {percent(*r[30])} of {r[30][1]} | {seconds(mean['always'])} "
+                     f"| {seconds(mean['planned'])} | {100 * r['cached']['saved']:.0f}% |")
+    rates = ["| Project | Pull requests | Skipped at 30 | Skipped at 15 |", "|---|---:|---:|---:|"]
+    rates += [f"| {r['name']} | {r[30][1]} | {r[30][0]} ({percent(*r[30])}) "
+              f"| {r[15][0]} ({percent(*r[15])}) |" for r in rows]
+    full = {}
+    for mode in MODES:
+        full[mode] = ["| Project | Runs | Skipped | Before | Now | Saved |", "|---|---:|---:|---:|---:|---:|"]
+        full[mode] += [f"| {r['name']} | {r['runs']} | {r['timed_skips']} "
+                       f"| {spread(r[mode]['always'])} | {spread(r[mode]['planned'])} "
+                       f"| {100 * r[mode]['saved']:.0f}% |" for r in rows]
+    return {"summary": short, "rates": rates, **full}
+
+
+def fill(text, blocks):
+    """Put each block between its `<!-- bench:name -->` markers, if present."""
+    for name, lines in blocks.items():
+        start, end = f"<!-- bench:{name} -->\n", f"<!-- /bench:{name} -->"
+        if start in text:
+            before, rest = text.split(start, 1)
+            text = before + start + "\n" + "\n".join(lines) + "\n\n" + end + rest.split(end, 1)[1]
+    return text
+
+
+def report(check):
+    blocks, stale = tables(RESULTS), []
+    for file in (ROOT / "README.md", ROOT / "docs/benchmarks.md"):
+        text = file.read_text()
+        filled = fill(text, blocks)
+        if filled != text:
+            stale.append(file.name)
+            if not check:
+                file.write_text(filled)
+    if check and stale:
+        print(f"{', '.join(stale)}: not what `just bench-report` writes", file=sys.stderr)
+        return 1
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("command", choices=("pulls", "replay", "time", "report"))
+    parser.add_argument("project", nargs="?", choices=PROJECTS)
+    parser.add_argument("--work", type=Path, default=ROOT / "target/bench")
+    parser.add_argument("--pulls", type=int, default=100, help="pull requests to replay")
+    parser.add_argument("--runs", type=int, default=10, help="pull requests to time")
+    parser.add_argument("--minutes", type=int, default=300, help="start no run after this")
+    parser.add_argument("--check", action="store_true", help="report: fail when a table is stale")
+    args = parser.parse_args()
+    if args.command == "report":
+        return report(args.check)
+    if not args.project:
+        parser.error("name a project")
+    work = args.work.resolve()
+    if args.command == "pulls":
+        pulls(args.project, work, args.pulls)
+    elif args.command == "replay":
+        replay(args.project, work)
+    else:
+        return timing(args.project, work, args.runs, args.minutes)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
