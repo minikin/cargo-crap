@@ -47,6 +47,10 @@
       "minimum": 0,
       "maximum": 100,
       "description": "The weight each `?` operator added to cyclomatic complexity when the entries were scored (`try-weight` in `.cargo-crap.toml`). Present only when it is not the default 1.0; absent means 1.0."
+    },
+    "changed": {
+      "$ref": "changed-v1.json",
+      "description": "The functions touched since the merge base with `--base`. Present only on `--base` runs."
     }
   },
   "definitions": {

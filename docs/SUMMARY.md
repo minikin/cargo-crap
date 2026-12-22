@@ -10,6 +10,7 @@
 - [Integrating with CI](guides/ci.md)
 - [GitHub Action](guides/github-action.md)
 - [Regression gate](guides/regression-gate.md)
+- [Changed-function gate](guides/changed-gate.md)
 - [PR comment bot](guides/pr-comment.md)
 - [Workspaces and changed-package CI](guides/workspaces.md)
 - [Shields.io badge](guides/badge.md)

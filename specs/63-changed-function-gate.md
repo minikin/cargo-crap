@@ -1,6 +1,6 @@
 # Spec 63: Changed-function gate (`--base`, `--fail-changed`)
 
-**Status:** Draft
+**Status:** Implemented
 **Effort:** Medium
 **Module:** `src/changed.rs` (new), `src/main.rs`, `src/config.rs`, `src/tool.rs`, `crates/cargo-crap-core/src/{run,report}.rs`, `schemas/{changed-v1,report-v1,delta-v2}.json`
 
@@ -262,7 +262,10 @@ And   touched equals the entries plus the allowed and skipped counts
 
 ## Tasks
 
-_Written by /keeler:tasks after approval._
+- [x] **T1 - Report the walked and unparsable files, and select touched functions from the diff.** Scenarios: _Only functions the branch edits are selected_, _Committed, staged, unstaged and untracked edits all count_, _An edit touches a function only inside its own lines_, _A renamed file selects only its edited functions_, _A diff without a scored function selects nothing and passes_, _Changed Rust files outside the analyzed scope are listed_, _Workspace members are selected by the same diff_. Tests: unit + property (touch rule against a line-by-line model) + acceptance.
+- [x] **T2 - Judge touched functions and trip the gate.** Scenarios: _The gate fails exactly the touched functions above the threshold_, _Coverage counts toward a touched function's score_, _Allowed functions are counted and never fail_, _Functions dropped by `--missing skip` are counted_, _Display limits change neither the changed section nor the verdict_, _The changed gate and the baseline gate trip independently_, _`fail-changed` in the config waits for `--base`_, _The gate equals the threshold over touched rows_. Tests: unit + property + acceptance. Needs: T1.
+- [x] **T3 - Refuse a comparison that cannot be made.** Scenarios: _A comparison that cannot be made exits 2 and leaves the output file alone_, _A changed file that does not parse exits 2_, _An unchanged file that does not parse stays a warning_. Tests: acceptance. Needs: T1.
+- [x] **T4 - Render the changed section.** Scenarios: _The JSON report carries the changed object_, _Text formats lead with the changed functions_, _A run without `--base` is unchanged_. Tests: unit + acceptance + the spec 44 goldens. Also the docs and changelogs. Needs: T2.
 
 ---
 

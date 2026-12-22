@@ -36,7 +36,7 @@ fail a build when a score crosses the threshold or goes up.
 | Tool | `cargo-crap` | `crapts` |
 | Coverage input | LCOV | LCOV or Istanbul JSON |
 | Run | `cargo crap --lcov lcov.info` | `crapts --coverage coverage/lcov.info` |
-| Pull request gate | a saved baseline | a saved baseline, or `--base` with none |
+| Pull request gate | a saved baseline, or `--base` with none | a saved baseline, or `--base` with none |
 | Structural signals | yes | yes |
 | Duplicates and triage | yes | yes |
 
@@ -190,11 +190,11 @@ for its inputs, and [#119](https://github.com/minikin/cargo-crap/pull/119)
 for it live on the hero's demo crate, duplicates triaged by OpenAI included.
 
 Elsewhere, the exit code carries the verdict: 0 when no gate tripped, 1 when
-`--fail-above` or `--fail-regression` tripped, 2 when the run itself failed
+`--fail-above`, `--fail-regression` or `--fail-changed` tripped, 2 when the run itself failed
 (see [Exit codes](docs/reference/exit-codes.md)).
 [Integrating with CI](docs/guides/ci.md) shows the commands, the
 [regression gate](docs/guides/regression-gate.md) compares against a saved
-baseline, and SARIF upload for GitHub Code Scanning is there too.
+baseline, the [changed-function gate](docs/guides/changed-gate.md) needs none, and SARIF upload for GitHub Code Scanning is there too.
 
 For TypeScript and JavaScript, the GitHub step is
 `minikin/cargo-crap/actions/crapts@crapts-v1`. It installs crapts from npm and
@@ -268,6 +268,7 @@ explains what each one counts and why there is no single score.
 
 - Guides: [integrating with CI](docs/guides/ci.md), [the GitHub Action](docs/guides/github-action.md),
   [regression gate](docs/guides/regression-gate.md),
+  [changed-function gate](docs/guides/changed-gate.md),
   [PR comment bot](docs/guides/pr-comment.md),
   [workspaces and changed-package CI](docs/guides/workspaces.md),
   [Shields.io badge](docs/guides/badge.md).

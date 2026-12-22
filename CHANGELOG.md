@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `--base <REV>` compares the working tree with the merge base of `REV` and
+  `HEAD` and reports the functions whose own lines changed. `--fail-changed`,
+  or `fail-changed = true` in the config, exits 1 when one of them scores
+  above `--threshold`. No stored baseline is needed. The JSON envelopes gain
+  an optional `changed` object, described by `schemas/changed-v1.json`. See
+  the [changed-function gate](docs/guides/changed-gate.md)
+  ([#205](https://github.com/minikin/cargo-crap/issues/205)).
+- `--coverage-plan` with `--base` reports whether a coverage run can change
+  the verdict of `--fail-changed`, from complexity alone. It exits 0 only when
+  every touched function passes whatever its coverage, so a script can skip
+  the instrumented test run. `--format json` follows
+  `schemas/coverage-plan-v1.json`.
+- `complexity::walk_tree` returns the walked and unparsable files with the
+  functions, and `merge::score_functions` returns one scored slot per input
+  function, in input order.
+
 ## [0.11.0] - 2026-12-05
 
 Functions whose spans contain no LCOV `DA` records, such as `#[cfg]`-disabled

@@ -148,7 +148,7 @@ mod tests {
                 }
                 let parent = self.scope;
                 self.scope = if matches!(parent, Scope::Root)
-                    && matches!(item, syn::Item::Fn(f) if f.sig.ident == "merge")
+                    && matches!(item, syn::Item::Fn(f) if f.sig.ident == "score_functions")
                 {
                     Scope::Merge
                 } else {
@@ -230,20 +230,20 @@ mod tests {
 
     #[test]
     fn merge_delegation_guard_checks_the_production_call_and_policy() {
-        let valid = "fn merge() { paths::assign(&s, &k, TiePolicy::PerSource); }";
+        let valid = "fn score_functions() { paths::assign(&s, &k, TiePolicy::PerSource); }";
         assert!(merge_delegates(&format!(
             "{valid} #[cfg(test)] mod tests {{ fn probe() {{ path.canonicalize(); }} }}"
         )));
         for wrong in [
-            "fn merge() {} mod helpers { fn merge() { paths::assign(&s,&k,TiePolicy::PerSource); } }",
-            "fn merge() { fn merge() { paths::assign(&s,&k,TiePolicy::PerSource); } }",
-            "fn merge() { #[cfg(test)] { paths::assign(&s,&k,TiePolicy::PerSource); } }",
-            "fn merge() {} #[cfg(test)] mod tests { fn merge() { paths::assign(&s,&k,TiePolicy::PerSource); } }",
-            "fn merge() { paths::assign(&s,&k,TiePolicy::Unmatched); }",
-            "fn merge() { other::assign(&s,&k,TiePolicy::PerSource); }",
-            "fn merge() { wrong::paths::assign(&s,&k,TiePolicy::PerSource); }",
-            "fn merge() { #[cfg(test)] paths::assign(&s,&k,TiePolicy::PerSource); }",
-            "#[cfg(test)] fn merge() { paths::assign(&s,&k,TiePolicy::PerSource); }",
+            "fn score_functions() {} mod helpers { fn score_functions() { paths::assign(&s,&k,TiePolicy::PerSource); } }",
+            "fn score_functions() { fn score_functions() { paths::assign(&s,&k,TiePolicy::PerSource); } }",
+            "fn score_functions() { #[cfg(test)] { paths::assign(&s,&k,TiePolicy::PerSource); } }",
+            "fn score_functions() {} #[cfg(test)] mod tests { fn score_functions() { paths::assign(&s,&k,TiePolicy::PerSource); } }",
+            "fn score_functions() { paths::assign(&s,&k,TiePolicy::Unmatched); }",
+            "fn score_functions() { other::assign(&s,&k,TiePolicy::PerSource); }",
+            "fn score_functions() { wrong::paths::assign(&s,&k,TiePolicy::PerSource); }",
+            "fn score_functions() { #[cfg(test)] paths::assign(&s,&k,TiePolicy::PerSource); }",
+            "#[cfg(test)] fn score_functions() { paths::assign(&s,&k,TiePolicy::PerSource); }",
             "fn elsewhere() { paths::assign(&s,&k,TiePolicy::PerSource); }",
         ] {
             assert!(!merge_delegates(wrong), "{wrong}");

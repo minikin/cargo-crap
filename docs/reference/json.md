@@ -9,18 +9,21 @@ generate types from the schema.
 | Absolute (no `--baseline`) | [`schemas/report-v1.json`](https://raw.githubusercontent.com/minikin/cargo-crap/main/schemas/report-v1.json) |
 | Delta (with `--baseline`)  | [`schemas/delta-v2.json`](https://raw.githubusercontent.com/minikin/cargo-crap/main/schemas/delta-v2.json)   |
 
-Both reference the definitions they share, the duplicate pairs, groups and
+Both reference the `changed` object of a `--base` run in
+[`schemas/changed-v1.json`](https://raw.githubusercontent.com/minikin/cargo-crap/main/schemas/changed-v1.json),
+and the definitions they share, the duplicate pairs, groups and
 triage verdicts, in
 [`schemas/duplicates-v1.json`](https://raw.githubusercontent.com/minikin/cargo-crap/main/schemas/duplicates-v1.json).
-A validator that follows references fetches it on its own. The reference
-is relative, so it resolves against the envelope schema's `$id`, its
-published URL. To validate offline, give the validator `duplicates-v1.json`
-under
+A validator that follows references fetches both on its own. The references
+are relative, so they resolve against the envelope schema's `$id`, its
+published URL. To validate offline, give the validator each file under its
+published URL, such as `duplicates-v1.json` under
 `https://raw.githubusercontent.com/minikin/cargo-crap/main/schemas/duplicates-v1.json`,
 not as a file beside the envelope schema. With Python's `jsonschema`, that
-is a `referencing.Registry` holding it under that URL. With `ajv` 8, add
+is a `referencing.Registry` holding both under those URLs. With `ajv` 8, add
 the `uri` format from `ajv-formats` (or pass `strict: false`), then
-`ajv.addSchema(duplicates)` before compiling the envelope.
+`ajv.addSchema(duplicates)` and `ajv.addSchema(changed)` before compiling
+the envelope.
 
 ```jsonc
 // cargo crap --format json
@@ -71,6 +74,35 @@ the `uri` format from `ajv-formats` (or pass `strict: false`), then
   ]
 }
 ```
+
+With `--base`, either envelope also carries the functions the branch edited:
+
+```jsonc
+// cargo crap --format json --base main
+{
+  "changed": {
+    "base": { "rev": "main", "commit": "…", "merge_base": "…" },
+    "head": { "commit": "…", "dirty": true },  // dirty: uncommitted edits
+    "threshold": 30.0,
+    "entries": [
+      {
+        "file": "src/lib.rs", "function": "do_thing", "line": 12, "end_line": 29,
+        "cyclomatic": 4.0, "coverage": 75.0, "crap": 4.25,
+        "verdict": "pass"          // or "fail", above the threshold
+      }
+    ],
+    "skipped": ["tests/api.rs"],   // changed .rs files outside the analysis
+    "counts": { "touched": 1, "fail": 0, "allowed": 0, "missing_skipped": 0 }
+  }
+}
+```
+
+`skipped` paths are relative to the repository root. `--top` and `--min` do
+not narrow `changed.entries`. See
+[Changed-function gate](../guides/changed-gate.md).
+
+`--coverage-plan --format json` writes a document of its own, described by
+[`schemas/coverage-plan-v1.json`](https://raw.githubusercontent.com/minikin/cargo-crap/main/schemas/coverage-plan-v1.json).
 
 A new function over a `[signals.limits]` ceiling has a reason with no
 `baseline` and with `limit`, the ceiling it passed.

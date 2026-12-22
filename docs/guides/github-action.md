@@ -121,7 +121,10 @@ refuses them before the `--` delimiter in `args`, just as it
 refuses `--help` and `--version`. `--fail-above` and `--fail-regression`
 there work as the inputs set to `true`, and `--fail-regression` has no
 effect without something to compare with. `--summary` and
-`--show-unchanged` reach only the report. When the base commit is scored,
+`--show-unchanged` reach only the report. `args` does not support `--base`,
+`--fail-changed` or `--coverage-plan`: run the
+[changed-function gate](changed-gate.md) in a step of its own. When the base
+commit is scored,
 an absolute path in `args` or `coverage-args` that points into your
 checkout fails the step, since the base run would read your files through
 it: give it relative to `working-directory`. `lcov` on a pull request leaves the base commit with no

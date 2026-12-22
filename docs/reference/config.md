@@ -4,7 +4,8 @@ Most flags can be set persistently in `.cargo-crap.toml` at the project root
 or any parent directory. The tool walks up until it finds one. CLI flags
 always take precedence. The per-run selectors are flags only: `--path`,
 `--lcov`, `--format`, `--output`, `--summary`, `--workspace`, `-p`/`--package`,
-`--baseline`, `--no-default-excludes`, `--repo-url` and `--commit-ref`.
+`--baseline`, `--base`, `--coverage-plan`, `--no-default-excludes`,
+`--repo-url` and `--commit-ref`.
 `uncovered-hints` and `try-weight` go the other way, config only, no flag.
 
 ```toml
@@ -28,6 +29,7 @@ sort    = "file"          # entry ordering: crap (default) | file
 min     = 5.0             # hide entries scoring below this
 top     = 20              # keep only the N worst offenders
 fail-regression = true    # exit 1 when a score or gated signal rises against --baseline
+fail-changed    = true    # exit 1 when a function edited since --base exceeds the threshold
 show_unchanged = false    # list Unchanged rows in --baseline mode
 # Append an Uncovered column (per-function uncovered line ranges, e.g.
 # `142–158, 171, 180–184 +2 more`) to the human, markdown, and pr-comment
@@ -81,7 +83,8 @@ All keys are optional. Unknown keys are rejected to catch typos.
 
 Every multi-word key above accepts both the kebab-case house spelling and
 its snake_case alias (`show-unchanged` / `show_unchanged`), except
-`fail-above`, `fail-regression` and `try-weight`, which are kebab-case only.
+`fail-above`, `fail-regression`, `fail-changed` and `try-weight`, which are
+kebab-case only. `fail-changed` has no effect on a run without `--base`.
 
 | Flag                  | Config key             |
 | --------------------- | ---------------------- |
@@ -96,6 +99,7 @@ its snake_case alias (`show-unchanged` / `show_unchanged`), except
 | `--epsilon`           | `epsilon`              |
 | `--jobs`              | `jobs`                 |
 | `--fail-regression`   | `fail-regression`      |
+| `--fail-changed`      | `fail-changed`         |
 | `--show-unchanged`    | `show-unchanged`       |
 | `--no-cache`          | `cache` (as `false`)   |
 | `--duplicates`        | `duplicates.enabled`   |
@@ -105,7 +109,7 @@ its snake_case alias (`show-unchanged` / `show_unchanged`), except
 | *(no flag)*           | `uncovered-hints`      |
 | *(no flag)*           | `try-weight`           |
 | *(no flag)*           | `signals.*`            |
-| *(no key)*            | `--path`, `--lcov`, `--format`, `--output`, `--summary`, `--workspace`, `-p`/`--package`, `--baseline`, `--no-default-excludes`, `--repo-url`, `--commit-ref` |
+| *(no key)*            | `--path`, `--lcov`, `--format`, `--output`, `--summary`, `--workspace`, `-p`/`--package`, `--baseline`, `--base`, `--coverage-plan`, `--no-default-excludes`, `--repo-url`, `--commit-ref` |
 
 `default-excludes` has no flag that does the same job, since it *replaces*
 the built-in default list where `--no-default-excludes` empties it.

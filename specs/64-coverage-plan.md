@@ -1,6 +1,6 @@
 # Spec 64: Coverage plan for changed functions (`--coverage-plan`)
 
-**Status:** Draft
+**Status:** Implemented
 **Effort:** Small
 **Module:** `src/plan.rs` (new), `src/main.rs`, `crates/cargo-crap-core/src/score.rs`, `schemas/coverage-plan-v1.json`
 **Needs:** Spec 63 (`--base`, `--fail-changed`).
@@ -174,7 +174,9 @@ And   a plan of `fail` implies the gate fails
 
 ## Tasks
 
-_Written by /keeler:tasks after approval._
+- [x] **T1 - Classify a function from its score bounds.** Scenarios: _The bound is exact at the threshold_, _Under `--missing skip` no function fails without coverage_, _A decided plan always matches the gate_. Tests: unit + property + acceptance.
+- [x] **T2 - Plan the touched functions and exit on the decision.** Scenarios: _The plan classifies each touched function_, _A diff without a scored function needs no coverage_, _Untouched functions do not ask for coverage_, _Allowed functions do not ask for coverage_, _A configured try weight changes the bound_, _Options the plan cannot honour exit 2_, _A changed file that does not parse exits 2_. Tests: acceptance. Needs: T1.
+- [x] **T3 - Render the plan.** Scenarios: _The human plan names what needs coverage_, _The JSON plan is versioned and names crates_. Tests: unit + acceptance. Also the docs, changelogs and the timing comparison. Needs: T2.
 
 ---
 

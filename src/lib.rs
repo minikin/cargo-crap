@@ -145,6 +145,8 @@
 //! | Module | Role |
 //! |---|---|
 //! | [`cache`] | What is kept on disk between runs, under `<target>/cargo-crap/`. |
+//! | [`changed`] | Functions touched since a merge base: selection, verdicts and the report section. |
+//! | [`plan`] | Whether a coverage run can change the changed-function gate. |
 //! | [`score`] | The CRAP formula and the `Clean`/`Crappy` classifier. No I/O. |
 //! | [`complexity`] | `syn`-based AST walker. Produces `(file, function, span, CC)` per function. |
 //! | [`signals::model`], [`signals::config`], [`signals::compute`](mod@signals::compute) | Signal measurements, configuration and Rust syntax walker. |
@@ -167,9 +169,11 @@ pub use cargo_crap_core::{
 };
 
 pub mod cache;
+pub mod changed;
 pub mod complexity;
 pub mod config;
 pub mod duplicates;
 pub mod merge;
+pub mod plan;
 pub mod signals;
 pub mod tool;

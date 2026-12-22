@@ -44,6 +44,15 @@ and ends with one line counting the rest:
 - The summary line, the per-crate rollup, the exit code and every other
   format still count every function.
 
+## The changed-function section
+
+With `--base`, `human`, `markdown` and `pr-comment` put the functions the
+branch edited ahead of the usual report, failures first. `pr-comment` lists
+at most 25 of them. `github` adds one annotation per function above the
+threshold, and `json` carries them in a `changed` object. `shields` does not
+change, and `sarif` refuses `--base`. See
+[Changed-function gate](../guides/changed-gate.md).
+
 ## Fitting the width
 
 *Since 0.7.0.*

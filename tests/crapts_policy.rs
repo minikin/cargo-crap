@@ -2382,7 +2382,7 @@ fn a_present_section_can_omit_a_failure_count() {
 }
 
 #[test]
-fn cargo_craps_closed_json_envelope_has_no_section_slot() {
+fn cargo_craps_json_envelope_has_a_slot_for_the_changed_section_only() {
     let allow = AllowSet::compile(&[]).unwrap();
     let signals = SignalSettings::default();
     let settings = json_settings(&allow, &signals, false, false, false);
@@ -2393,7 +2393,7 @@ fn cargo_craps_closed_json_envelope_has_no_section_slot() {
         duplicate_groups: None,
     });
     let section = TestSection {
-        key: "changed",
+        key: "extra",
         raw: "{}",
         text: "changed result",
         github: None,
@@ -2417,12 +2417,9 @@ fn cargo_craps_closed_json_envelope_has_no_section_slot() {
             &RenderExtras::default(),
             &mut bad_out,
         )
-        .expect_err("CargoCrapV1 JSON must refuse sections")
+        .expect_err("CargoCrapV1 JSON must refuse an unknown section")
         .to_string();
-        assert!(
-            err.contains("changed") && err.contains("CargoCrapV1"),
-            "{err}"
-        );
+        assert!(err.contains("no section slot for \"extra\""), "{err}");
         assert_eq!(bad_out, [] as [u8; 0]);
 
         let mut ok_out = Vec::new();

@@ -542,18 +542,58 @@ pub fn analyze_tree_matching(
     excludes: &ExcludeMatcher,
     try_weight: f64,
 ) -> Vec<FunctionComplexity> {
-    // Phase 2: analyze files in parallel. Each file is independent so rayon
-    // can schedule them across all available cores with no synchronization.
-    rust_files_matching(root, excludes)
+    walk_tree(root, excludes, try_weight, None).functions
+}
+
+/// What [`walk_tree`] found, with the files it covered.
+#[derive(Debug, Default)]
+pub struct TreeWalk {
+    /// Every function, in walk order.
+    pub functions: Vec<FunctionComplexity>,
+    /// One record per file analysed to store in the next cache: see
+    /// [`CachedAnalysis::records`]. Empty without a cache.
+    pub records: Vec<FileRecord>,
+    /// Every file walked, spelled as in [`FunctionComplexity::file`],
+    /// whether or not it holds a function.
+    pub files: Vec<PathBuf>,
+    /// The files among them that could not be read or parsed. Each was
+    /// reported on stderr.
+    pub failed: Vec<PathBuf>,
+}
+
+/// Analyze every `.rs` file under `root` that `excludes` leaves in, serving
+/// unchanged files from `cache` when there is one. A cache computes under
+/// its own `?` weight, which is expected to equal `try_weight`.
+#[must_use]
+pub fn walk_tree(
+    root: &Path,
+    excludes: &ExcludeMatcher,
+    try_weight: f64,
+    cache: Option<&ComplexityCache>,
+) -> TreeWalk {
+    let files = rust_files_matching(root, excludes);
+    let canonical_root = cache.and_then(|_| std::fs::canonicalize(root).ok());
+    // Each file is independent, so rayon can schedule them across all
+    // available cores with no synchronization.
+    let analysed: Vec<Option<AnalysedFile>> = files
         .par_iter()
-        .flat_map_iter(|path| match analyze_file_weighted(path, try_weight) {
-            Ok(fns) => fns,
-            Err(err) => {
-                eprintln!("warning: could not analyze {}: {err}", path.display());
-                vec![]
-            },
+        .map(|path| {
+            let entry = cache.zip(cache_key(path, root, canonical_root.as_deref()));
+            analyze_walked_file(path, try_weight, entry)
         })
-        .collect()
+        .collect();
+    let mut walk = TreeWalk::default();
+    for (path, analysed) in files.iter().zip(analysed) {
+        match analysed {
+            Some((functions, record)) => {
+                walk.functions.extend(functions);
+                walk.records.extend(record);
+            },
+            None => walk.failed.push(path.clone()),
+        }
+    }
+    walk.files = files;
+    walk
 }
 
 /// What [`analyze_tree_cached`] found: the functions, in walk order, and one
@@ -580,22 +620,9 @@ pub fn analyze_tree_cached(
     excludes: &ExcludeMatcher,
     cache: &ComplexityCache,
 ) -> CachedAnalysis {
-    let try_weight = cache.try_weight();
-    let paths = rust_files_matching(root, excludes);
-    let canonical_root = std::fs::canonicalize(root).ok();
-    let analysed: Vec<(Vec<FunctionComplexity>, Option<FileRecord>)> = paths
-        .par_iter()
-        .map(|path| {
-            let key = cache_key(path, root, canonical_root.as_deref());
-            analyze_file_cached(path, key, try_weight, cache)
-        })
-        .collect();
-    let mut functions = Vec::new();
-    let mut records = Vec::new();
-    for (fns, record) in analysed {
-        functions.extend(fns);
-        records.extend(record);
-    }
+    let TreeWalk {
+        functions, records, ..
+    } = walk_tree(root, excludes, cache.try_weight(), Some(cache));
     CachedAnalysis { functions, records }
 }
 
@@ -617,39 +644,38 @@ fn cache_key(
     })
 }
 
-/// One file of [`analyze_tree_cached`]: a hit, a fresh parse, or a warning
-/// worded as an uncached walk words it.
-fn analyze_file_cached(
+/// One file's functions, and its record when it was looked up in a cache.
+type AnalysedFile = (Vec<FunctionComplexity>, Option<FileRecord>);
+
+/// One file of [`walk_tree`], looked up in the cache under its key when it
+/// has both. `None` when the file could not be read or parsed, after a
+/// warning on stderr.
+fn analyze_walked_file(
     path: &Path,
-    key: Option<PathBuf>,
     try_weight: f64,
-    cache: &ComplexityCache,
-) -> (Vec<FunctionComplexity>, Option<FileRecord>) {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            let err =
-                anyhow::Error::new(err).context(format!("reading source file {}", path.display()));
-            eprintln!("warning: could not analyze {}: {err}", path.display());
-            return (Vec::new(), None);
-        },
-    };
-    if let Some(hit) = key.as_ref().and_then(|key| cache.lookup(key, &bytes, path)) {
-        return (hit.functions, Some(hit.record));
+    entry: Option<(&ComplexityCache, PathBuf)>,
+) -> Option<AnalysedFile> {
+    analyze_bytes(path, try_weight, entry)
+        .inspect_err(|err| eprintln!("warning: could not analyze {}: {err}", path.display()))
+        .ok()
+}
+
+fn analyze_bytes(
+    path: &Path,
+    try_weight: f64,
+    entry: Option<(&ComplexityCache, PathBuf)>,
+) -> Result<AnalysedFile> {
+    let context = || format!("reading source file {}", path.display());
+    let bytes = std::fs::read(path).with_context(context)?;
+    if let Some((cache, key)) = &entry
+        && let Some(hit) = cache.lookup(key, &bytes, path)
+    {
+        return Ok((hit.functions, Some(hit.record)));
     }
-    let parsed = std::str::from_utf8(&bytes)
-        .with_context(|| format!("reading source file {}", path.display()))
-        .and_then(|source| analyze_source(path, source, try_weight));
-    match parsed {
-        Ok(fns) => {
-            let record = key.map(|key| FileRecord::new(key, &bytes, &fns));
-            (fns, record)
-        },
-        Err(err) => {
-            eprintln!("warning: could not analyze {}: {err}", path.display());
-            (Vec::new(), None)
-        },
-    }
+    let source = std::str::from_utf8(&bytes).with_context(context)?;
+    let functions = analyze_source(path, source, try_weight)?;
+    let record = entry.map(|(_, key)| FileRecord::new(key, &bytes, &functions));
+    Ok((functions, record))
 }
 
 /// Every `.rs` file under `root` that survives `excludes` and `.gitignore`.
@@ -1770,17 +1796,20 @@ fn allowed() -> i32 { 42 }
             },
             try_weight: 1.0,
         });
-        let (functions, record) = analyze_file_cached(&path, Some(path.clone()), 1.0, &cache);
-        assert!(functions.is_empty());
-        assert!(record.is_none());
+        assert!(analyze_walked_file(&path, 1.0, Some((&cache, path.clone()))).is_none());
     }
 
     #[test]
-    fn a_file_with_no_key_is_parsed_and_not_stored() {
+    fn a_walk_names_every_file_and_the_ones_that_failed() {
         use crate::cache::complexity::{ComplexityCache, Executable, Header};
         let dir = tempfile::tempdir().expect("temp dir");
-        let file = dir.path().join("a.rs");
-        std::fs::write(&file, "fn a() { if true {} }\n").expect("write");
+        for (name, source) in [
+            ("empty.rs", ""),
+            ("good.rs", "fn a() {}\n"),
+            ("broken.rs", "fn b() {\n"),
+        ] {
+            std::fs::write(dir.path().join(name), source).expect("write");
+        }
         let cache = ComplexityCache::empty(Header {
             executable: Executable {
                 path: "/x".to_owned(),
@@ -1789,7 +1818,23 @@ fn allowed() -> i32 { 42 }
             },
             try_weight: 1.0,
         });
-        let (fns, record) = analyze_file_cached(&file, None, 1.0, &cache);
+        for (cache, records) in [(None, 0), (Some(&cache), 2)] {
+            let mut walk = walk_tree(dir.path(), &ExcludeMatcher::default(), 1.0, cache);
+            walk.files.sort();
+            let files = ["broken.rs", "empty.rs", "good.rs"].map(|name| dir.path().join(name));
+            assert_eq!(walk.files, files);
+            assert_eq!(walk.failed, files[..1]);
+            assert_eq!(walk.functions.len(), 1);
+            assert_eq!(walk.records.len(), records);
+        }
+    }
+
+    #[test]
+    fn a_file_with_no_key_is_parsed_and_not_stored() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("a.rs");
+        std::fs::write(&file, "fn a() { if true {} }\n").expect("write");
+        let (fns, record) = analyze_walked_file(&file, 1.0, None).expect("parses");
         assert_eq!(fns.len(), 1);
         assert!((fns[0].cyclomatic - 2.0).abs() < f64::EPSILON);
         assert!(record.is_none());

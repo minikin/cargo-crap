@@ -159,7 +159,8 @@ fn write_reason_annotations(
 
 /// Percent-encode characters that are special inside GitHub Actions
 /// workflow-command values (`%`, carriage return, newline).
-pub(crate) fn gha_escape(s: &str) -> String {
+#[must_use]
+pub fn gha_escape(s: &str) -> String {
     s.replace('%', "%25")
         .replace('\r', "%0D")
         .replace('\n', "%0A")
@@ -167,7 +168,8 @@ pub(crate) fn gha_escape(s: &str) -> String {
 
 /// Percent-encode the additional delimiters that are special inside GitHub
 /// Actions workflow-command properties.
-fn gha_escape_property(s: &str) -> String {
+#[must_use]
+pub fn gha_escape_property(s: &str) -> String {
     gha_escape(s).replace(':', "%3A").replace(',', "%2C")
 }
 

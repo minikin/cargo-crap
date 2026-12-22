@@ -4,6 +4,19 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ## [Unreleased]
 
+### Added
+
+- `score::Bound` tells whether complexity alone puts a score on one side of
+  the threshold.
+- `SourceLinks::wrap` links any text to a source line, and `report` exports
+  `cc_display`, `code_span`, `gha_escape` and `gha_escape_property`.
+
+### Changed
+
+- The `CargoCrapV1` JSON envelopes embed a section whose key is `changed`.
+  They refused every section before, and still refuse any other key.
+- **Breaking library API.** `RenderOptions` has a new field, `changed`.
+
 ## [0.3.0] - 2026-12-05
 
 ### Added
