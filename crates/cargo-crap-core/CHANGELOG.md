@@ -4,6 +4,8 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+
 ### Added
 
 - `score::Bound` tells whether complexity alone puts a score on one side of
@@ -140,7 +142,8 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 - `Excerpts.locations` accepts explicit source locations for both sides.
   Set `locations: None` in existing literals to use the members' line ranges.
 
-[Unreleased]: https://github.com/minikin/cargo-crap/compare/cargo-crap-core-v0.3.0...HEAD
+[Unreleased]: https://github.com/minikin/cargo-crap/compare/cargo-crap-core-v0.4.0...HEAD
+[0.4.0]: https://github.com/minikin/cargo-crap/compare/cargo-crap-core-v0.3.0...cargo-crap-core-v0.4.0
 [0.3.0]: https://github.com/minikin/cargo-crap/compare/cargo-crap-core-v0.2.1...cargo-crap-core-v0.3.0
 [0.2.1]: https://github.com/minikin/cargo-crap/compare/cargo-crap-core-v0.2.0...cargo-crap-core-v0.2.1
 [0.2.0]: https://github.com/minikin/cargo-crap/releases/tag/cargo-crap-core-v0.2.0

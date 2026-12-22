@@ -1,0 +1,29 @@
+# cargo-crap and crapts
+
+> Command-line tools that find functions which are both complex and untested, using the CRAP score (Change Risk Anti-Patterns). cargo-crap scores Rust. crapts scores TypeScript and JavaScript. Both read a coverage file that your test runner writes.
+
+## Start here
+
+- [Guide for coding agents](https://raw.githubusercontent.com/minikin/cargo-crap/main/docs/agent-guide.md): install, score, fix and gate, with one worked example and the decisions that need a person
+
+## Guides
+
+- [Integrating with CI](https://raw.githubusercontent.com/minikin/cargo-crap/main/docs/guides/ci.md): the commands for any CI
+- [GitHub Action](https://raw.githubusercontent.com/minikin/cargo-crap/main/docs/guides/github-action.md): inputs, outputs and permissions
+- [Regression gate](https://raw.githubusercontent.com/minikin/cargo-crap/main/docs/guides/regression-gate.md): fail when a score rises
+- [Changed-function gate](https://raw.githubusercontent.com/minikin/cargo-crap/main/docs/guides/changed-gate.md): fail on edited functions only
+- [Workspaces](https://raw.githubusercontent.com/minikin/cargo-crap/main/docs/guides/workspaces.md): several crates in one run
+- [crapts](https://raw.githubusercontent.com/minikin/cargo-crap/main/docs/crapts/README.md): TypeScript and JavaScript
+
+## Reference
+
+- [Command line](https://raw.githubusercontent.com/minikin/cargo-crap/main/docs/reference/cli.md): every flag and its default
+- [Configuration file](https://raw.githubusercontent.com/minikin/cargo-crap/main/docs/reference/config.md): every `.cargo-crap.toml` key
+- [JSON output](https://raw.githubusercontent.com/minikin/cargo-crap/main/docs/reference/json.md): the report format for tools
+- [Exit codes](https://raw.githubusercontent.com/minikin/cargo-crap/main/docs/reference/exit-codes.md): 0, 1 and 2
+- [Troubleshooting](https://raw.githubusercontent.com/minikin/cargo-crap/main/docs/troubleshooting.md): missing coverage and other surprises
+
+## Optional
+
+- [The CRAP metric](https://raw.githubusercontent.com/minikin/cargo-crap/main/docs/explanation/crap-metric.md): the formula and its history
+- [Contributing](https://raw.githubusercontent.com/minikin/cargo-crap/main/CONTRIBUTING.md): how to work on the tools themselves

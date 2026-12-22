@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-22
+
+A pull request can now be gated on the functions it edits, with `--base` and
+`--fail-changed`, and no stored baseline. `--coverage-plan` tells beforehand
+whether a coverage run can change that verdict. In the GitHub Action,
+`fail-changed: true` does both, and skips the tests under coverage when they
+cannot matter. The release uses `cargo-crap-core` 0.4.0.
+
 ### Added
 
 - `--base <REV>` compares the working tree with the merge base of `REV` and
@@ -20,13 +28,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the verdict of `--fail-changed`, from complexity alone. It exits 0 only when
   every touched function passes whatever its coverage, so a script can skip
   the instrumented test run. `--format json` follows
-  `schemas/coverage-plan-v1.json`.
+  `schemas/coverage-plan-v1.json`. Its entries also say whether a function is
+  `new` or `edited` and give its complexity at the merge base.
 - The GitHub Action takes `fail-changed: true`, which gates the functions a
   pull request edits. It runs the tests at most once, and not at all when
   coverage cannot change a passing verdict. It takes the place of the
   regression gate unless `fail-regression: true` is set too. New outputs:
   `changed` and `coverage`. See
   [the guide](docs/guides/github-action.md#gating-only-the-changed-functions).
+- `--agent-guide` prints the
+  [guide for coding agents](docs/agent-guide.md) that matches the installed
+  version. The README has a prompt that points an agent at it.
 - `complexity::walk_tree` returns the walked and unparsable files with the
   functions, and `merge::score_functions` returns one scored slot per input
   function, in input order.
@@ -1246,7 +1258,8 @@ output points at v2.
 
 <!-- Version links -->
 
-[Unreleased]: https://github.com/minikin/cargo-crap/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/minikin/cargo-crap/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/minikin/cargo-crap/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/minikin/cargo-crap/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/minikin/cargo-crap/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/minikin/cargo-crap/compare/v0.8.0...v0.9.0

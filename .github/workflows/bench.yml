@@ -1,0 +1,66 @@
+name: Benchmark
+
+# How much time the coverage plan saves on other projects' pull requests
+# (docs/benchmarks.md). Started by hand: it takes hours of runner time.
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: Pull requests to time per project
+        default: "10"
+      projects:
+        description: Which projects, as a JSON list
+        default: '["tokio", "axum", "hyper", "clap", "bat", "fd", "ripgrep", "rayon", "itertools", "cargo-crap"]'
+
+permissions:
+  contents: read
+
+env:
+  BENCH_DIR: /home/runner/bench
+
+jobs:
+  bench:
+    name: Benchmark ${{ matrix.project }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        project: ${{ fromJSON(inputs.projects) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Build cargo-crap
+        run: cargo build --release
+      # The only step with a token. The later ones run other projects' code.
+      - name: List the pull requests
+        run: python3 scripts/bench/bench.py pulls "$PROJECT"
+        env:
+          PROJECT: ${{ matrix.project }}
+          GH_TOKEN: ${{ github.token }}
+      - name: Ask the plan about each
+        run: python3 scripts/bench/bench.py replay "$PROJECT"
+        env:
+          PROJECT: ${{ matrix.project }}
+      - name: Time some of them both ways
+        run: python3 scripts/bench/bench.py time "$PROJECT" --runs "$RUNS"
+        env:
+          PROJECT: ${{ matrix.project }}
+          RUNS: ${{ inputs.runs }}
+      - name: Print the results
+        if: always()
+        run: for f in replay time; do echo "RESULT $f $(jq -c . "$BENCH_DIR/$PROJECT/$f.json")"; done
+        env:
+          PROJECT: ${{ matrix.project }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-${{ matrix.project }}
+          path: |
+            ${{ env.BENCH_DIR }}/${{ matrix.project }}/replay.json
+            ${{ env.BENCH_DIR }}/${{ matrix.project }}/time.json

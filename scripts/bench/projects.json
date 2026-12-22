@@ -1,0 +1,12 @@
+{
+  "tokio": { "repo": "tokio-rs/tokio", "args": ["--workspace", "--all-features"] },
+  "axum": { "repo": "tokio-rs/axum", "args": ["--workspace", "--all-features"] },
+  "hyper": { "repo": "hyperium/hyper", "args": ["--features", "full"] },
+  "clap": { "repo": "clap-rs/clap", "args": ["--workspace"] },
+  "bat": { "repo": "sharkdp/bat", "args": ["--workspace"] },
+  "fd": { "repo": "sharkdp/fd", "args": ["--workspace"] },
+  "ripgrep": { "repo": "BurntSushi/ripgrep", "args": ["--workspace"] },
+  "rayon": { "repo": "rayon-rs/rayon", "args": ["--workspace", "--exclude", "rayon-demo"] },
+  "itertools": { "repo": "rust-itertools/itertools", "args": ["--workspace"] },
+  "cargo-crap": { "repo": "minikin/cargo-crap", "rust": "1.98.0", "args": ["--workspace", "--all-features"] }
+}

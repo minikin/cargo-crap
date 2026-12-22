@@ -4,6 +4,7 @@
 
 - [Install](install.md)
 - [Getting started](getting-started.md)
+- [Guide for coding agents](agent-guide.md)
 
 # Guides
 
@@ -11,6 +12,7 @@
 - [GitHub Action](guides/github-action.md)
 - [Regression gate](guides/regression-gate.md)
 - [Changed-function gate](guides/changed-gate.md)
+- [How much time the plan saves](benchmarks.md)
 - [PR comment bot](guides/pr-comment.md)
 - [Workspaces and changed-package CI](guides/workspaces.md)
 - [Shields.io badge](guides/badge.md)

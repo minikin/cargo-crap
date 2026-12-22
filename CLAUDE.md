@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Guidance for Claude Code (claude.ai/code) when working in this repository.
+Guidance for Claude Code (claude.ai/code) when working in this repository. `AGENTS.md` is the short version for any coding agent. Keep the two in agreement.
 
 ## Specs (THE LAW)
 
@@ -18,7 +18,7 @@ All feature specs live in `specs/`. They are written in Gherkin style (Given/Whe
 Required gates must be clean before any commit. Never commit with a failing CRAP gate or surviving mutants.
 
 Exception: a diff that touches only `.md` files (docs, specs) needs no pre-commit check: `just dev` and `just dev-mutants-diff` can be skipped.
-The exception does not cover a Markdown file that a test reads, and an edit there needs `just dev`. `tests/docs.rs` and `crates/crapts/tests/docs.rs` read `README.md` and everything under `docs/`, `tests/golden.rs` checks the Cases table of `specs/44-golden-outputs.md`, and `scripts/release/test.sh` reads the changelogs.
+The exception does not cover a Markdown file that a test reads, and an edit there needs `just dev`. `tests/docs.rs` and `crates/crapts/tests/docs.rs` read `README.md` and everything under `docs/`, `tests/agent_guide.rs` reads those, `AGENTS.md` and `llms.txt`, `tests/golden.rs` checks the Cases table of `specs/44-golden-outputs.md`, and `scripts/release/test.sh` reads the changelogs.
 
 ## Commands
 

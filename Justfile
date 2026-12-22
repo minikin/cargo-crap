@@ -121,13 +121,33 @@ crap-delta-main:
 # instead of a plain nextest run followed by an instrumented one. Note `cov`
 # is NOT part of it: the `crap` recipe runs llvm-cov to produce lcov.info
 # but never applies the 90% line bar; run `just cov` for that.
-dev: fmt lint _test-default _test-doc crap action-test release-test gates-test parser-guard
+dev: fmt lint _test-default _test-doc crap action-test release-test gates-test bench-test agent-guide-test parser-guard
 
 # The GitHub Action's shell pieces: their tests, and shellcheck when it is
 # installed.
 action-test:
     bash scripts/action/test.sh
     if command -v shellcheck > /dev/null; then shellcheck -x scripts/action/*.sh; fi
+
+# Measure how much time the coverage plan saves on another project's merged
+# pull requests (docs/benchmarks.md): just bench fd. Needs `gh`, and minutes
+# to hours. Results land in $BENCH_DIR, or cargo-crap-bench in the temporary
+# directory.
+bench PROJECT RUNS="10":
+    cargo build --release
+    python3 scripts/bench/bench.py pulls "$PROJECT"
+    python3 scripts/bench/bench.py replay "$PROJECT"
+    python3 scripts/bench/bench.py time "$PROJECT" --runs "$RUNS"
+
+# Write the benchmark tables of README.md and docs/benchmarks.md from
+# scripts/bench/results
+bench-report:
+    python3 -B scripts/bench/bench.py report
+
+# The benchmark script's tests, and that the published tables match the results
+bench-test:
+    python3 -B scripts/bench/test.py
+    python3 -B scripts/bench/bench.py report --check
 
 # Write a release's version everywhere and date the CHANGELOG:
 # just release-prep 0.10.0 (date defaults to today). Prints what is left.
@@ -144,6 +164,11 @@ release-test:
 gates-test:
     bash scripts/gates/test.sh
     if command -v shellcheck > /dev/null; then shellcheck -x scripts/gates/*.sh; fi
+
+# The worked example of docs/agent-guide.md, run as written
+agent-guide-test:
+    cargo build --release
+    bash scripts/gates/agent-guide.sh target/release/cargo-crap
 
 # No package links another front end's parser, and the core links none
 parser-guard:

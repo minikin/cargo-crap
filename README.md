@@ -50,6 +50,21 @@ every line and it scores 12, its complexity. Savoia and Evans introduced the
 metric in 2007. [The CRAP metric](docs/explanation/crap-metric.md) covers the
 formula's properties and history.
 
+## Give this to your coding agent
+
+Copy this prompt, and replace the last line with your task:
+
+```text
+Use cargo-crap (Rust) or crapts (TypeScript and JavaScript) in this project.
+First read this guide and follow it:
+https://raw.githubusercontent.com/minikin/cargo-crap/main/docs/agent-guide.md
+Ask me before you add a gate to CI, change a threshold, or exclude any code.
+My task: find the riskiest untested function here and add real tests for it.
+```
+
+You still have to review the tests it writes and decide whether a score may block a merge.
+Since 0.12.0, `cargo crap --agent-guide` prints the same guide offline.
+
 ## Install
 
 ```bash
@@ -206,28 +221,42 @@ comment.
 
 ### Faster pull requests
 
-*Since 0.12.0.* Tests take longer under coverage, and often the coverage
-cannot change the result: a simple function passes even with no tests at all.
-cargo-crap can tell in about 0.1 seconds, before any test runs, whether a pull
-request is such a case. CI then runs the tests without coverage, which is
-faster.
+*Since 0.12.0.* Often coverage cannot change the result: a simple function
+passes even with no tests at all. cargo-crap can tell in a fraction of a second,
+before anything is built, whether a pull request is such a case. CI then skips
+the coverage run.
 
-Time for the tests and the gate on one pull request, with the CRAP threshold
-at 30, the default:
+Measured on merged pull requests of ten projects, with the CRAP threshold at
+30, the default, and the dependencies already built:
 
-- **Before:** always run the tests with coverage.
-- **Now:** ask cargo-crap first, and measure coverage only when it matters.
+<!-- bench:summary -->
 
-| Project | Before | Now, when coverage is skipped | How often it is skipped | Now, on average |
+| Project | Pull requests that skip coverage | Coverage step before | When skipped | Saved if the tests must run in its place |
 |---|---:|---:|---:|---:|
-| tokio | 124 s | 41 s | 82% of commits | 57 s (55% less) |
-| ripgrep | 20 s | 6 s | 50% of commits | 13 s (33% less) |
-| cargo-crap | 161 s | 102 s | 46% of commits | 133 s (17% less) |
+| itertools | 87% | 22 s | 0.1 s | 14% |
+| tokio | 82% | 117 s | 0.3 s | 11% |
+| rayon | 77% | 205 s | 0.1 s | 61% |
+| axum | 67% | 26 s | 0.1 s | 6% |
+| fd | 62% | 3.1 s | 0.1 s | 8% |
+| clap | 52% | 52 s | 0.1 s | 3% |
+| ripgrep | 51% | 11 s | 0.1 s | 5% |
+| hyper | 40% | 32 s | 0.1 s | 2% |
+| bat | 40% | 19 s | 0.1 s | 7% |
+| cargo-crap | 37% | 92 s | 0.2 s | -1% |
 
-These are medians of three runs on a 4-core Linux machine with the code
-already built, and the averages are calculated from recent commits. Your CI
-will differ. A project that needs coverage on every run anyway, for a coverage
-badge for example, saves nothing.
+<!-- /bench:summary -->
+
+- **Coverage step before:** the tests under coverage, then the gate, on every
+  pull request.
+- **When skipped:** cargo-crap's answer is all that runs. This needs the tests
+  to run in a step of their own.
+- **Saved if the tests must run in its place:** when coverage is your only test
+  run, a plain `cargo test` replaces it. Little is saved, unless coverage slows
+  the tests down a lot, as it does in rayon.
+
+A project that needs coverage on every run anyway, for a coverage badge for
+example, saves nothing. [How it was measured](docs/benchmarks.md) has every
+table and the method.
 
 In the GitHub Action this is `fail-changed: true`. By default the Action runs
 the tests under coverage twice on a pull request. With this input it runs them

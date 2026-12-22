@@ -1,6 +1,6 @@
 [package]
 name = "cargo-crap"
-version = "0.11.0"
+version = "0.12.0"
 edition.workspace = true
 rust-version = "1.88"
 authors.workspace = true
@@ -11,20 +11,25 @@ homepage.workspace = true
 documentation = "https://docs.rs/cargo-crap"
 readme = "README.md"
 exclude = [
+    "AGENTS.md",
     "CLAUDE.md",
     "KEELER.md",
     "Justfile",
+    "llms.txt",
     ".cargo/mutants.toml",
     ".cargo-crap.toml",
     ".claude/",
     ".github/",
     ".idea/",
     "actions/",
-    "docs/",
+    # Spec 66: the binary embeds this one page.
+    "docs/*",
+    "!docs/agent-guide.md",
     "npm/",
     "reviews/",
     "scripts/action/crapts/",
     "scripts/action/test.sh",
+    "scripts/bench/",
     "scripts/corpus/",
     "scripts/gates/",
     "scripts/release/",
@@ -58,7 +63,7 @@ repository = "https://github.com/minikin/cargo-crap"
 homepage = "https://github.com/minikin/cargo-crap"
 
 [workspace.dependencies]
-cargo-crap-core = { path = "crates/cargo-crap-core", version = "=0.3.0" }
+cargo-crap-core = { path = "crates/cargo-crap-core", version = "=0.4.0" }
 anyhow = "1"
 clap = "4.4"
 comfy-table = "7"

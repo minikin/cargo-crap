@@ -12,6 +12,7 @@ use crate::report::cc_display;
 use crate::score::{Bound, crap};
 use anyhow::Result;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -71,6 +72,9 @@ pub struct Entry {
     pub worst: f64,
     pub crate_name: Option<String>,
     pub outcome: Outcome,
+    /// Its complexity at the merge base, or `None` for a function with no
+    /// certain match there.
+    pub base_cyclomatic: Option<f64>,
 }
 
 /// The outcome of every touched function.
@@ -83,17 +87,21 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// `bases` holds what [`changed::base_complexities`] found, and
     /// `crate_of` names the workspace member a file belongs to.
+    ///
+    /// [`changed::base_complexities`]: crate::changed::base_complexities
     #[must_use]
     pub fn new(
         touched: &[Touched],
         rules: Rules<'_>,
+        bases: &HashMap<usize, f64>,
         crate_of: impl Fn(&Path) -> Option<String>,
     ) -> Self {
         let mut entries: Vec<Entry> = touched
             .iter()
             .filter(|touched| !touched.is_allowed(rules.allow))
-            .map(|Touched { function, .. }| Entry {
+            .map(|Touched { position, function }| Entry {
                 file: function.file.clone(),
                 function: function.name.clone(),
                 line: function.start_line,
@@ -102,6 +110,7 @@ impl Plan {
                 worst: crap(function.cyclomatic, 0.0),
                 crate_name: crate_of(&function.file),
                 outcome: Outcome::of(function.cyclomatic, rules.threshold, rules.missing),
+                base_cyclomatic: bases.get(position).copied(),
             })
             .collect();
         entries.sort_by(|a, b| (&a.file, a.line, &a.function).cmp(&(&b.file, b.line, &b.function)));
@@ -231,6 +240,11 @@ impl Plan {
                     worst: entry.worst,
                     crate_name: entry.crate_name.as_deref(),
                     outcome: entry.outcome,
+                    change: match entry.base_cyclomatic {
+                        Some(_) => "edited",
+                        None => "new",
+                    },
+                    base_cyclomatic: entry.base_cyclomatic,
                 })
                 .collect(),
             skipped: &files.skipped,
@@ -281,6 +295,8 @@ struct WireEntry<'a> {
     #[serde(rename = "crate", skip_serializing_if = "Option::is_none")]
     crate_name: Option<&'a str>,
     outcome: Outcome,
+    change: &'static str,
+    base_cyclomatic: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -300,7 +316,6 @@ mod tests {
     use crate::coverage::FileCoverage;
     use crate::merge::score_functions;
     use proptest::prelude::*;
-    use std::collections::HashMap;
 
     fn touched(
         position: usize,
@@ -338,7 +353,7 @@ mod tests {
             missing: MissingCoveragePolicy::Pessimistic,
             allow: &allow(),
         };
-        Plan::new(&touched, rules, |_| None).decision_line()
+        Plan::new(&touched, rules, &HashMap::new(), |_| None).decision_line()
     }
 
     #[test]
@@ -395,7 +410,7 @@ mod tests {
                 })
                 .collect();
             let allow = allow();
-            let plan = Plan::new(&touched, Rules { threshold, missing, allow: &allow }, |_| None);
+            let plan = Plan::new(&touched, Rules { threshold, missing, allow: &allow }, &HashMap::new(), |_| None);
 
             let functions = touched.iter().map(|t| t.function.clone()).collect();
             let coverage = HashMap::from([(

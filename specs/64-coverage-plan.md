@@ -132,6 +132,28 @@ Then  the document validates against `schemas/coverage-plan-v1.json`
 And   the entry for `a` has crate `one`, `best` 4.0 and `worst` 20.0
 ```
 
+### Scenario Outline: An entry tells a new function from an edited one
+
+```
+Given commit `B` with `fn old(20)` in `src/lib.rs`
+And   a working tree that <change>
+When  I run the plan with `--format json`
+Then  the entry for <function> has `change` <kind> and `base_cyclomatic` <base>
+
+Examples:
+| change                                                   | function | kind     | base |
+| appends `fn a(16)`                                       | `a`      | `new`    | null |
+| edits `old` to CC 21                                     | `old`    | `edited` | 20   |
+| renames `old` to `renamed`                               | `renamed` | `new`   | null |
+| moves `old` to another file                              | `old`    | `new`    | null |
+| renames `src/lib.rs`'s module file and edits `old` in it | `old`    | `edited` | 20   |
+| edits `old`, of which the base has two                   | `old`    | `new`    | null |
+| edits `old` and adds a second `old` to the file          | both     | `new`    | null |
+| edits `old`, in a file that does not parse at the base   | `old`    | `new`    | null |
+```
+
+A base function is matched only when the file and the full name are the same and the name occurs once on each side. The base complexity uses the run's try weight. `decision`, `outcome` and the exit code do not depend on either field.
+
 ### Scenario Outline: Options the plan cannot honour exit 2
 
 ```
@@ -177,6 +199,7 @@ And   a plan of `fail` implies the gate fails
 - [x] **T1 - Classify a function from its score bounds.** Scenarios: _The bound is exact at the threshold_, _Under `--missing skip` no function fails without coverage_, _A decided plan always matches the gate_. Tests: unit + property + acceptance.
 - [x] **T2 - Plan the touched functions and exit on the decision.** Scenarios: _The plan classifies each touched function_, _A diff without a scored function needs no coverage_, _Untouched functions do not ask for coverage_, _Allowed functions do not ask for coverage_, _A configured try weight changes the bound_, _Options the plan cannot honour exit 2_, _A changed file that does not parse exits 2_. Tests: acceptance. Needs: T1.
 - [x] **T3 - Render the plan.** Scenarios: _The human plan names what needs coverage_, _The JSON plan is versioned and names crates_. Tests: unit + acceptance. Also the docs, changelogs and the timing comparison. Needs: T2.
+- [x] **T4 - Name the base side of each JSON entry.** Scenarios: _An entry tells a new function from an edited one_. Tests: unit + acceptance. Needs: T3.
 
 ---
 
@@ -185,6 +208,7 @@ And   a plan of `fail` implies the gate fails
 - `score.rs` gains a pure classifier over `crap(c, 0.0)`, `crap(c, 100.0)` and the threshold, compared with `Severity::classify`. The `skip` policy maps "fails" to "needs coverage".
 - The overall decision is `fail` if any function fails, else `needs-coverage` if any needs it, else `pass`.
 - The plan reuses spec 63's selection, so both runs pick the same functions. The promise holds while the sources, `--base`, scope, allow patterns and settings are the same in both runs.
+- Only the JSON plan reads the base side, and only the files that hold a touched function, through the same `git cat-file --batch` session as the hunks. A file Git pairs as renamed is the same file.
 - The plan never prints the ordinary report. `--output` is honoured. The duplicates pass does not run.
 - **Verification.** Time the plan and the full coverage run on this repository for a small diff, and record the commands, hardware and medians in the pull request. A replay of the 41 most recent first-parent commits that touch Rust files found 15 (37%) that need no coverage at threshold 15 and 19 (46%) at threshold 30. In 13 of the 41, no scored function was touched.
 - Document the exit codes, the shell snippet and the scoped-coverage caveat. State that a passing plan does not replace running the tests.
