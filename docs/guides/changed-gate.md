@@ -70,6 +70,7 @@ A coverage run takes minutes, and often cannot change the verdict. The score
 of a function with complexity `c` lies between `c`, at full coverage, and
 `c² + c`, at none. At threshold 30, a function of complexity 5 always passes
 and one of complexity 31 always fails.
+[Why coverage can be skipped](../explanation/skipping-coverage.md) has the math.
 
 `--coverage-plan` applies this to the touched functions and exits 0 only when
 all of them pass whatever their coverage:
