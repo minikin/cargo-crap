@@ -8,6 +8,9 @@ on:
       runs:
         description: Pull requests to time per project
         default: "10"
+      projects:
+        description: Which projects, as a JSON list
+        default: '["tokio", "axum", "hyper", "clap", "bat", "fd", "ripgrep", "rayon", "itertools", "cargo-crap"]'
   # Only while the benchmark is being added, removed before the merge.
   pull_request:
     paths: [ "scripts/bench/bench.py", "scripts/bench/projects.json", ".github/workflows/bench.yml" ]
@@ -18,10 +21,6 @@ permissions:
 env:
   BENCH_DIR: /home/runner/bench
 
-concurrency:
-  group: bench-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   bench:
     name: Benchmark ${{ matrix.project }}
@@ -30,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: [ tokio, axum, hyper, clap, bat, fd, ripgrep, rayon, itertools, cargo-crap ]
+        project: ${{ fromJSON(inputs.projects || '["rayon"]') }}
     steps:
       - uses: actions/checkout@v6
         with:

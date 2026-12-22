@@ -1,5 +1,6 @@
 """Tests for bench.py. Run: python3 -B scripts/bench/test.py"""
 
+import json
 import sys
 import tempfile
 import unittest
@@ -53,8 +54,13 @@ class BenchTest(unittest.TestCase):
 
     def test_the_workflow_measures_every_project(self):
         workflow = (bench.ROOT / ".github/workflows/bench.yml").read_text()
-        listed = workflow.split("project: [", 1)[1].split("]", 1)[0]
-        self.assertEqual({p.strip() for p in listed.split(",")}, set(bench.PROJECTS))
+        listed = workflow.split("default: '[", 1)[1].split("]", 1)[0]
+        self.assertEqual(json.loads(f"[{listed}]"), list(bench.PROJECTS))
+
+    def test_a_failure_is_reported_from_its_first_error(self):
+        output = "Compiling a\nerror[E1]: cause\n --> a.rs\nwarning: build failed\n"
+        self.assertTrue(bench.errors(output).startswith("error[E1]: cause"))
+        self.assertEqual(bench.errors("one\ntwo"), "one\ntwo")
 
 
 if __name__ == "__main__":

@@ -170,6 +170,14 @@ def failed_tests(output):
     return total
 
 
+def errors(output):
+    """What went wrong, from its first error on: Cargo's last lines only say
+    that something did."""
+    lines = output.strip().splitlines()
+    first = next((i for i, line in enumerate(lines) if line.startswith("error")), None)
+    return "\n".join(lines[-10:] if first is None else lines[first:first + 15])
+
+
 class Bench:
     def __init__(self, name, work):
         self.repo, self.env = work / name / "repo", environment(work, name)
@@ -186,7 +194,7 @@ class Bench:
              "--lcov", "--output-path", str(self.lcov)],
             self.repo, self.env)
         if not self.lcov.exists() or not self.lcov.stat().st_size:
-            raise RuntimeError(f"no coverage: {out.strip()[-600:]}")
+            raise RuntimeError(f"no coverage: {errors(out)}")
         gate, code, text = run(
             [tool(), "--workspace", "--lcov", str(self.lcov), "--base", pull["base"],
              "--fail-changed"], self.repo, self.env)
@@ -199,7 +207,7 @@ class Bench:
             ["cargo", "test", *self.args, "--tests", "--no-fail-fast"], self.repo, self.env)
         failed = failed_tests(out)
         if code and not failed:
-            raise RuntimeError(f"tests: {out.strip()[-600:]}")
+            raise RuntimeError(f"tests: {errors(out)}")
         return seconds, failed
 
     def planned(self, pull):
@@ -273,7 +281,7 @@ def timing(name, work, count, minutes):
             rows.append(bench.measure(pull, coverage_first=len(rows) % 2 == 0))
             print(name, json.dumps(rows[-1]), flush=True)
         except RuntimeError as error:
-            dropped.append({"number": pull["number"], "reason": str(error)[-300:]})
+            dropped.append({"number": pull["number"], "reason": str(error)[:600]})
             print(f"{name} #{pull['number']} dropped: {error}", flush=True)
         save(work / name / "time.json", result)
     print(f"{name}: timed {len(rows)} pull requests, dropped {len(dropped)}")
