@@ -147,6 +147,7 @@ bench-report:
 # The benchmark script's tests, and that the published tables match the results
 bench-test:
     python3 -B scripts/bench/test.py
+    python3 -B scripts/bench/bench.py report --check
 
 # Write a release's version everywhere and date the CHANGELOG:
 # just release-prep 0.10.0 (date defaults to today). Prints what is left.

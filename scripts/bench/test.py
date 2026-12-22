@@ -45,7 +45,7 @@ class BenchTest(unittest.TestCase):
             self.assertEqual((row[30], row[15]), ((2, 3), (1, 3)))
             self.assertAlmostEqual(row["cached"]["one-step"]["saved"], 1 - 100 / 160)
             self.assertAlmostEqual(row["cached"]["own-step"]["saved"], 1 - 61 / 160)
-            self.assertIn("| fd | 67% | 80 s | 30 s | 62% |", bench.tables(results)["summary"])
+            self.assertIn("| fd | 67% | 80 s | 1.0 s | 38% |", bench.tables(results)["summary"])
 
     def test_the_timed_pull_requests_are_spread_over_the_list(self):
         self.assertEqual(bench.spaced(list(range(7)), 3), [0, 2, 4, 6, 1, 3, 5])

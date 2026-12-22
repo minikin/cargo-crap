@@ -25,6 +25,7 @@ exclude = [
     "reviews/",
     "scripts/action/crapts/",
     "scripts/action/test.sh",
+    "scripts/bench/",
     "scripts/corpus/",
     "scripts/gates/",
     "scripts/release/",

@@ -308,7 +308,7 @@ def seconds(value):
 
 
 def spread(values):
-    return f"{seconds(statistics.median(values))} ({min(values):.0f}–{max(values):.0f})"
+    return f"{seconds(statistics.mean(values))} ({min(values):.0f}–{max(values):.0f})"
 
 
 def summary(name, results):
@@ -321,7 +321,8 @@ def summary(name, results):
         out[threshold] = (passed, len(known))
     for mode in MODES:
         always = [r[mode]["always"]["seconds"] for r in timed["runs"]]
-        out[mode] = {"always": always}
+        out[mode] = {"always": always,
+                     "plan": [r[mode]["planned"]["plan"] for r in timed["runs"]]}
         for setup in SETUPS:
             now = [after(r, mode, setup) for r in timed["runs"]]
             out[mode][setup] = {"now": now, "saved": 1 - sum(now) / sum(always)}
@@ -345,13 +346,15 @@ def percent(part, whole):
 
 def tables(results):
     rows = [summary(n, results) for n in PROJECTS if (results / n / "time.json").exists()]
-    rows.sort(key=lambda r: -r["cached"]["own-step"]["saved"])
-    short = ["| Project | Coverage skipped | Before | Now | Saved |", "|---|---:|---:|---:|---:|"]
+    rows.sort(key=lambda r: -r[30][0] / r[30][1])
+    short = ["| Project | Pull requests that skip coverage | Coverage step before "
+             "| When skipped | Saved if the tests must run in its place |",
+             "|---|---:|---:|---:|---:|"]
     for r in rows:
         before = statistics.mean(r["cached"]["always"])
-        now = statistics.mean(r["cached"]["own-step"]["now"])
-        short.append(f"| {r['name']} | {percent(*r[30])} | {seconds(before)} | {seconds(now)} "
-                     f"| {100 * r['cached']['own-step']['saved']:.0f}% |")
+        plan = statistics.median(r["cached"]["plan"])
+        short.append(f"| {r['name']} | {percent(*r[30])} | {seconds(before)} | {seconds(plan)} "
+                     f"| {100 * r['cached']['one-step']['saved']:.0f}% |")
     rates = ["| Project | Pull requests | Skipped at 30 | Skipped at 15 |", "|---|---:|---:|---:|"]
     rates += [f"| {r['name']} | {r[30][1]} | {r[30][0]} ({percent(*r[30])}) "
               f"| {r[15][0]} ({percent(*r[15])}) |" for r in rows]
