@@ -8,5 +8,5 @@
   "ripgrep": { "repo": "BurntSushi/ripgrep", "args": ["--workspace"] },
   "rayon": { "repo": "rayon-rs/rayon", "args": ["--workspace", "--exclude", "rayon-demo"] },
   "itertools": { "repo": "rust-itertools/itertools", "args": ["--workspace"] },
-  "cargo-crap": { "repo": "minikin/cargo-crap", "args": ["--workspace", "--all-features"] }
+  "cargo-crap": { "repo": "minikin/cargo-crap", "rust": "1.98.0", "args": ["--workspace", "--all-features"] }
 }

@@ -97,7 +97,8 @@ With nothing built:
 - Before is `cargo llvm-cov --tests` and `cargo crap --fail-changed`. The plain
   run is `cargo test --tests`. Doc tests are left out on both sides, because
   stable Rust cannot measure their coverage.
-- Every project is built with Rust 1.96.0 and `CARGO_INCREMENTAL=0`. The tests
+- Every project is built with `CARGO_INCREMENTAL=0` and Rust 1.96.0, except
+  cargo-crap, which needs a newer one and is built with 1.98.0. The tests
   of older fd and ripgrep commits fail on later versions, where Cargo keeps its
   build files elsewhere.
 - *Cached* means that the dependencies are built and every file of the project

@@ -11,7 +11,7 @@ on:
       projects:
         description: Which projects, as a JSON list
         default: '["tokio", "axum", "hyper", "clap", "bat", "fd", "ripgrep", "rayon", "itertools", "cargo-crap"]'
-  # Only until clap and rayon are measured, removed before the merge.
+  # Only until every project is measured, removed before the merge.
   pull_request:
     paths: [ "scripts/bench/bench.py" ]
 
@@ -29,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: ${{ fromJSON(inputs.projects || '["clap", "rayon"]') }}
+        project: ${{ fromJSON(inputs.projects || '["cargo-crap"]') }}
     steps:
       - uses: actions/checkout@v6
         with:

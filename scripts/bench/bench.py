@@ -29,10 +29,10 @@ RESULTS = HERE / "results"
 PROJECTS = json.loads((HERE / "projects.json").read_text())
 THRESHOLDS = (30, 15)
 MODES = ("cold", "cached")
-# One Rust for every project, not the one each pins. Later versions of Cargo
+# One Rust for every project that does not need a newer one. Later versions of Cargo
 # moved the build directory's files, and the tests of older fd and ripgrep
 # commits then fail at once, because they cannot find the program they test.
-TOOLCHAIN = os.environ.get("BENCH_TOOLCHAIN", "1.96.0")
+RUST = "1.96.0"
 SETUPS = ("own-step", "one-step")
 # Never inside this repository: Cargo would take a checkout there for a member
 # of this workspace, and cargo-crap would read this project's config.
@@ -119,13 +119,17 @@ def tool():
     return os.environ.get("CARGO_CRAP", str(ROOT / "target/release/cargo-crap"))
 
 
+def toolchain(name):
+    return PROJECTS[name].get("rust", RUST)
+
+
 def environment(work, name):
     env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
     env.update(
         CARGO_TARGET_DIR=str(work / name / "target"),
         CARGO_INCREMENTAL="0",
         CARGO_TERM_COLOR="never",
-        RUSTUP_TOOLCHAIN=TOOLCHAIN,
+        RUSTUP_TOOLCHAIN=toolchain(name),
     )
     return env
 
@@ -265,14 +269,14 @@ class Bench:
         return row
 
 
-def machine():
+def machine(name):
     cpu = ""
     if Path("/proc/cpuinfo").exists():
         cpu = next((line.split(":", 1)[1].strip()
                     for line in Path("/proc/cpuinfo").read_text().splitlines()
                     if line.startswith("model name")), "")
     versions = [subprocess.run(c, capture_output=True, text=True, check=False).stdout.strip()
-                for c in (["rustc", f"+{TOOLCHAIN}", "--version"], ["cargo", "llvm-cov", "--version"])]
+                for c in (["rustc", f"+{toolchain(name)}", "--version"], ["cargo", "llvm-cov", "--version"])]
     return {"system": platform.platform(), "cpu": cpu, "cores": os.cpu_count(),
             "rust": versions[0], "llvm_cov": versions[1]}
 
@@ -285,13 +289,13 @@ def spaced(pulls, count):
 
 
 def timing(name, work, count, minutes):
-    subprocess.run(["rustup", "toolchain", "install", TOOLCHAIN, "--profile", "minimal",
+    subprocess.run(["rustup", "toolchain", "install", toolchain(name), "--profile", "minimal",
                     "--component", "llvm-tools"], check=True, capture_output=True)
     listed = json.loads((work / name / "replay.json").read_text())
     usable = [p for p in listed["pulls"] if p["decision"]["30"] != "error"]
     bench, rows, dropped = Bench(name, work), [], []
     deadline = time.monotonic() + minutes * 60
-    result = {"repo": listed["repo"], "args": bench.args, "machine": machine(),
+    result = {"repo": listed["repo"], "args": bench.args, "machine": machine(name),
               "runs": rows, "dropped": dropped}
     for pull in spaced(usable, count):
         if len(rows) >= count or len(dropped) >= 2 * count or time.monotonic() > deadline:
