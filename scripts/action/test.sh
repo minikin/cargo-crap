@@ -505,17 +505,15 @@ if [ -n "${CARGO_CRAP_TEST_BIN:-}" ]; then
             export RUNNER_TEMP="$temp" RUNNER_OS=macOS RUNNER_ARCH=ARM64 GITHUB_OUTPUT="$outputs" \
                 GITHUB_PATH="$temp/path" GITHUB_STEP_SUMMARY="$temp/summary" BINARY="$bin" VERSION=unused
             "$here/install.sh" > "$log" 2>&1 || exit 2
-            # shellcheck disable=SC2030,SC2031 # for this step's subshell alone
-            PATH="$(cat "$temp/path"):$PATH"
+            path="$(cat "$temp/path"):$PATH" base="$CRAP_BASE" plan=""
             # As action.yml wires the Plan step's outputs into Score.
             if [ "$CRAP_FAIL_CHANGED" != false ]; then
-                GITHUB_OUTPUT="$temp/plan" "$here/plan.sh" || exit
+                PATH="$path" GITHUB_OUTPUT="$temp/plan" "$here/plan.sh" || exit
                 planned="$(sed -n 's/^base=//p' "$temp/plan")"
-                export CRAP_BASE="${planned:-$CRAP_BASE}"
-                CRAP_PLAN="$(sed -n 's/^report=//p' "$temp/plan")"
-                export CRAP_PLAN
+                base="${planned:-$base}"
+                plan="$(sed -n 's/^report=//p' "$temp/plan")"
             fi
-            "$here/score.sh"
+            PATH="$path" CRAP_BASE="$base" CRAP_PLAN="$plan" "$here/score.sh"
         ) >> "$log" 2>&1 || step=$?
     }
     output() { grep "^$1=" "$outputs" | tail -1 | cut -d= -f2-; }
@@ -525,7 +523,7 @@ if [ -n "${CARGO_CRAP_TEST_BIN:-}" ]; then
         export CRAP_ARGS="" CRAP_COVERAGE_ARGS="" CRAP_FAIL_ABOVE=false CRAP_FAIL_REGRESSION=true \
             CRAP_BASE="" CRAP_LCOV="" CRAP_BASELINE="" CRAP_HEAD_SHA="" CRAP_COMMENT=false \
             CRAP_COMMENT_MARKER="<!-- cargo-crap-report -->" CRAP_PR_NUMBER="" \
-            CRAP_FAIL_CHANGED=false CRAP_PLAN=""
+            CRAP_FAIL_CHANGED=false
     }
     bin="$CARGO_CRAP_TEST_BIN"
 
@@ -718,7 +716,6 @@ esac
 exec "$CARGO_CRAP_TEST_BIN" "$@"
 SH
     chmod +x "$e2e_root/probes/git" "$e2e_root/probes/score"
-    # shellcheck disable=SC2031 # PATH is changed for this call alone
     REAL_GIT="$(command -v git)" PATH="$e2e_root/probes:$PATH" KEY_PROBE="$e2e_root/keys.seen" \
         TypeSafe_Api_Key=not-a-key OpenAI_API_KEY=not-a-key CRAP_BASE="$(pr "$e2e_root/keys")" \
         step_in "$e2e_root/keys" "$e2e_root/probes/score"
