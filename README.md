@@ -222,9 +222,19 @@ comment.
 ### Faster pull requests
 
 *Since 0.12.0.* Often coverage cannot change the result: a simple function
-passes even with no tests at all. cargo-crap can tell in a fraction of a second,
-before anything is built, whether a pull request is such a case. CI then skips
-the coverage run.
+passes even with no tests at all. The [formula](docs/explanation/crap-metric.md) shows why. For a
+function of complexity `c`, the score is lowest at 100% coverage, where it is
+`c`, and highest at 0%, where it is `c² + c`. At the default threshold of 30:
+
+| Complexity | Score at 100% coverage | Score at 0% coverage | Result |
+|---:|---:|---:|---|
+| 1 to 5 | 1 to 5 | 2 to 30 | always passes |
+| 6 to 30 | 6 to 30 | 42 to 930 | coverage decides |
+| 31 or more | 31 or more | 992 or more | always fails |
+
+Complexity comes from the source alone, so cargo-crap needs no build and no
+tests to know it. It looks at the functions a pull request adds or edits, in a
+fraction of a second. When all of them always pass, CI skips the coverage run.
 
 Measured on merged pull requests of ten projects, with the CRAP threshold at
 30, the default, and the dependencies already built:
