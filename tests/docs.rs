@@ -418,7 +418,9 @@ fn the_actions_keyless_runs_clear_every_providers_key() {
         assert!(key_pattern.split(" | ").any(|key| key == var), "{var}");
     }
     // Every cargo-crap and coverage run but the report run is keyless.
-    let score = read("scripts/action/score.sh");
+    let score = ["settings.sh", "plan.sh", "score.sh"]
+        .map(|script| read(&format!("scripts/action/{script}")))
+        .join("\n");
     let runs: Vec<&str> = score
         .lines()
         .map(str::trim_start)

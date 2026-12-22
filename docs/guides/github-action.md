@@ -104,7 +104,8 @@ For a config inherited from above the Git root, supply `baseline`.
 | `base` | the pull request's base commit | the commit to compare with, ignored when `baseline` is given |
 | `comment` | `true` | post or update the PR comment |
 | `comment-marker` | `<!-- cargo-crap-report -->` | the hidden first line that finds the comment again, one line without surrounding spaces |
-| `fail-regression` | `true` | fail when a score or, *since 0.10.0*, a gated signal rose, whenever there is something to compare with |
+| `fail-changed` | `false` | *since 0.12.0*, gate the functions the pull request edits, see [below](#gating-only-the-changed-functions) |
+| `fail-regression` | `true`, unless `fail-changed` applies | fail when a score or, *since 0.10.0*, a gated signal rose, whenever there is something to compare with |
 | `fail-above` | `false` | fail when a shown function scores above the threshold |
 | `github-token` | `${{ github.token }}` | the token that writes the comment |
 
@@ -116,20 +117,59 @@ threshold and everything else come from `.cargo-crap.toml`, as on the
 command line.
 
 The Action sets `--lcov`, `--format`, `--output`, `--baseline`,
-`--commit-ref`, `--all-rows` and `--print-signal-regressions` itself. It
+`--commit-ref`, `--all-rows`, `--print-signal-regressions`, `--base`,
+`--fail-changed` and `--coverage-plan` itself. It
 refuses them before the `--` delimiter in `args`, just as it
 refuses `--help` and `--version`. `--fail-above` and `--fail-regression`
 there work as the inputs set to `true`, and `--fail-regression` has no
 effect without something to compare with. `--summary` and
-`--show-unchanged` reach only the report. `args` does not support `--base`,
-`--fail-changed` or `--coverage-plan`: run the
-[changed-function gate](changed-gate.md) in a step of its own. When the base
+`--show-unchanged` reach only the report. When the base
 commit is scored,
 an absolute path in `args` or `coverage-args` that points into your
 checkout fails the step, since the base run would read your files through
 it: give it relative to `working-directory`. `lcov` on a pull request leaves the base commit with no
 coverage to score, so give `baseline` with it, or set `fail-regression` to
-`false`.
+`false`. `fail-changed` needs neither.
+
+## Gating only the changed functions
+
+*Since 0.12.0.*
+
+```yaml
+      - uses: minikin/cargo-crap@v1
+        with:
+          fail-changed: true
+```
+
+This turns on the [changed-function gate](changed-gate.md): the step fails
+when a function the pull request edits scores above the threshold. It needs
+no score of the base commit, so the tests run at most once. When coverage
+cannot change a passing verdict they do not run at all, and
+`cargo-llvm-cov` is not even installed. The comment then says that no
+coverage run was needed.
+
+| Coverage runs on a pull request | Default | `fail-changed: true` |
+|---|---:|---:|
+| coverage cannot change a passing verdict | 2 | 0 |
+| coverage decides, or a function fails whatever it is | 2 | 1 |
+
+- **Run your tests in another step.** A skipped coverage run skips the tests
+  with it, so keep `cargo test` in a step or job of its own.
+- **The regression gate is off** unless `fail-regression: true` asks for it
+  too. A score may then rise as long as it stays at or below the threshold.
+  With both gates the base commit is scored and nothing is skipped.
+- **Other gates keep the coverage run**, since they can fail on functions the
+  pull request does not touch: `fail-above`, as the input or in
+  `.cargo-crap.toml`, and `fail-regression` there. The config key alone does
+  not score the base commit: set the input for that.
+- **History is fetched as needed.** `actions/checkout` fetches one commit,
+  and the Action fetches the rest from `origin` when the merge base is
+  missing. With `persist-credentials: false` on a private repository it
+  cannot, so check out with `fetch-depth: 0` there.
+- **Duplicates** are compared with the base only when it is scored. A full run
+  without it lists every duplicate, and a skipped run lists none.
+- With `lcov`, the step gates on that file and needs no `baseline`.
+- On a push there is no base, so the input has no effect unless `base` is set.
 
 ## Outputs
 
@@ -138,7 +178,12 @@ coverage to score, so give `baseline` with it, or set `fail-regression` to
 | `crappy` | how many shown functions score above the threshold |
 | `regressed` | how many shown functions' scores rose, when there was something to compare with |
 | `signal-regressions` | *since 0.10.0*, how many gated signals rose over every function, when there was something to compare with |
+| `changed` | *since 0.12.0*, how many changed functions score above the threshold, empty when `fail-changed` did not apply |
+| `coverage` | *since 0.12.0*, `ran`, `given` when `lcov` named a file, or `skipped` when `fail-changed` needed no coverage |
 | `report` | the path of the report |
+
+A skipped coverage run scores nothing, so it leaves `crappy`, `regressed` and
+`signal-regressions` empty.
 
 `crappy` and `regressed` cover the rows the report shows, so `--top` or
 `--min` can leave `regressed` at `0` on a job the regression gate failed.

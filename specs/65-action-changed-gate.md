@@ -1,6 +1,6 @@
 # Spec 65: The changed-function gate in the GitHub Action
 
-**Status:** Draft
+**Status:** Implemented
 **Effort:** Medium
 **Module:** `action.yml`, `scripts/action/{lib,score,test,fixture}.sh`, `scripts/action/plan.sh` (new), `.github/workflows/action.yml`, `docs/guides/{github-action,changed-gate}.md`, `CHANGELOG.md`
 
@@ -165,6 +165,10 @@ And   the output changed is empty and the output coverage is "ran"
 ---
 
 ## Tasks
+
+- [x] **T1 — Inputs and refusals.** `fail-changed`, the empty `fail-regression` default, the owned flags and the release check, shared by both steps. Scenarios: _A release without the gate is refused_, _The gate's flags are refused in args_, _Without the input nothing changes_. Tests: unit + end-to-end.
+- [x] **T2 — The plan step.** Needs: T1. Scenarios: _A pull request whose verdict needs no coverage runs no tests_, _A checkout of one commit is enough_, _A merge base that cannot be fetched fails the step_, _Another gate turned on keeps the coverage run_, _An untouched function above the threshold does not fail the step_. Tests: end-to-end + workflow jobs.
+- [x] **T3 — The gate in the score step.** Needs: T2. Scenarios: _A pull request whose verdict depends on coverage runs it once_, _A covered change passes after the coverage run_, _Asking for both gates keeps the base-commit run_, _A given LCOV file is used without a baseline_, _A push without a base has nothing to compare with_. Tests: end-to-end + workflow job.
 
 ---
 

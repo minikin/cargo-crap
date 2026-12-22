@@ -113,7 +113,9 @@ An error exits 2, so the snippet above falls back to the full run then too.
 
 ## In CI
 
-The merge base has to be in the clone, so fetch the full history:
+The [GitHub Action](github-action.md#gating-only-the-changed-functions) runs
+the plan and the gate with `fail-changed: true`. In a workflow of your own,
+the merge base has to be in the clone, so fetch the full history:
 
 ```yaml
 - uses: actions/checkout@v6

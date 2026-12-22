@@ -621,6 +621,130 @@ jobs:
           grep -q '"shipping"' "$base"
           if grep -q 'extra_one' "$base"; then exit 1; fi
 
+  changed-skipped:
+    name: A pull request whose verdict needs no coverage runs no tests
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      CARGO_CRAP_TEST_API_URL: http://127.0.0.1:8765
+      CARGO_CRAP_TEST_PR_NUMBER: "42"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A pull request that edits a simple function, and an API
+        id: shop
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" small-edit
+          echo "base=$(fixture_git -C "$RUNNER_TEMP/shop" rev-parse HEAD~1)" >> "$GITHUB_OUTPUT"
+          python3 scripts/action/stub.py 8765 "$RUNNER_TEMP/api.log" github &
+          sleep 1
+      - uses: ./
+        id: crap
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          base: ${{ steps.shop.outputs.base }}
+          fail-changed: true
+          github-token: fixture-token
+      - name: Nothing was installed or built, and the comment says why
+        env:
+          COVERAGE: ${{ steps.crap.outputs.coverage }}
+          CHANGED: ${{ steps.crap.outputs.changed }}
+          REPORT: ${{ steps.crap.outputs.report }}
+        run: |
+          test "$COVERAGE" = skipped
+          test "$CHANGED" = 0
+          if command -v cargo-llvm-cov; then exit 1; fi
+          test ! -e "$RUNNER_TEMP/shop/target/llvm-cov-target"
+          grep -q 'No coverage run is needed' "$REPORT"
+          grep -q '"method": "POST".*No coverage run is needed' "$RUNNER_TEMP/api.log"
+
+  changed-failing:
+    name: A pull request whose verdict depends on coverage runs it once
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      CARGO_CRAP_TEST_API_URL: http://127.0.0.1:8765
+      CARGO_CRAP_TEST_PR_NUMBER: "42"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A pull request that adds an untested function, and an API
+        id: shop
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" add-untested
+          echo "base=$(fixture_git -C "$RUNNER_TEMP/shop" rev-parse HEAD~1)" >> "$GITHUB_OUTPUT"
+          python3 scripts/action/stub.py 8765 "$RUNNER_TEMP/api.log" github &
+          sleep 1
+      - uses: ./
+        id: crap
+        continue-on-error: true
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          base: ${{ steps.shop.outputs.base }}
+          fail-changed: true
+          github-token: fixture-token
+      - name: Commented, then failed, with no run of the base commit
+        env:
+          OUTCOME: ${{ steps.crap.outcome }}
+          COVERAGE: ${{ steps.crap.outputs.coverage }}
+          CHANGED: ${{ steps.crap.outputs.changed }}
+          REPORT: ${{ steps.crap.outputs.report }}
+        run: |
+          test "$OUTCOME" = failure
+          test "$COVERAGE" = ran
+          test "$CHANGED" = 1
+          test ! -e "$(dirname "$REPORT")/base.json"
+          grep -q '"method": "POST".*legacy' "$RUNNER_TEMP/api.log"
+
+  changed-shallow:
+    name: A checkout of one commit is enough
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A checkout of one commit, whose base has moved on
+        id: shop
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          scripts/action/fixture.sh "$RUNNER_TEMP/origin" small-edit
+          cd "$RUNNER_TEMP/origin"
+          fixture_git branch feature
+          fixture_git checkout -q -b target HEAD~1
+          fixture_git -c user.name=f -c user.email=f@e commit -q --allow-empty -m 'target moves on'
+          fixture_git clone -q --depth 1 --branch feature "file://$PWD" "$RUNNER_TEMP/shop"
+          echo "base=$(fixture_git rev-parse target)" >> "$GITHUB_OUTPUT"
+          echo "merge-base=$(fixture_git rev-parse --short=12 feature~1)" >> "$GITHUB_OUTPUT"
+      - uses: ./
+        id: crap
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          base: ${{ steps.shop.outputs.base }}
+          fail-changed: true
+          comment: false
+      - name: Compared with the merge base
+        env:
+          COVERAGE: ${{ steps.crap.outputs.coverage }}
+          MERGE_BASE: ${{ steps.shop.outputs.merge-base }}
+          REPORT: ${{ steps.crap.outputs.report }}
+        run: |
+          test "$COVERAGE" = skipped
+          grep -q "merge base $MERGE_BASE" "$REPORT"
+
   comment-update:
     name: A second run updates the comment instead of adding one
     needs: build

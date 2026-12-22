@@ -204,6 +204,39 @@ later, so run `actions/setup-node` with `node-version: 24` before it. See its
 both languages runs both Actions in one workflow, and each posts its own
 comment.
 
+### Faster pull requests
+
+*Since 0.12.0.* Tests take longer under coverage, and often the coverage
+cannot change the result: a simple function passes even with no tests at all.
+cargo-crap can tell in about 0.1 seconds, before any test runs, whether a pull
+request is such a case. CI then runs the tests without coverage, which is
+faster.
+
+Time for the tests and the gate on one pull request, with the CRAP threshold
+at 30, the default:
+
+- **Before:** always run the tests with coverage.
+- **Now:** ask cargo-crap first, and measure coverage only when it matters.
+
+| Project | Before | Now, when coverage is skipped | How often it is skipped | Now, on average |
+|---|---:|---:|---:|---:|
+| tokio | 124 s | 41 s | 82% of commits | 57 s (55% less) |
+| ripgrep | 20 s | 6 s | 50% of commits | 13 s (33% less) |
+| cargo-crap | 161 s | 102 s | 46% of commits | 133 s (17% less) |
+
+These are medians of three runs on a 4-core Linux machine with the code
+already built, and the averages are calculated from recent commits. Your CI
+will differ. A project that needs coverage on every run anyway, for a coverage
+badge for example, saves nothing.
+
+In the GitHub Action this is `fail-changed: true`. By default the Action runs
+the tests under coverage twice on a pull request. With this input it runs them
+once, or not at all when coverage cannot change a passing result, so keep
+`cargo test` in a step of its own. It checks only the functions the pull
+request edits. See [the guide](docs/guides/github-action.md#gating-only-the-changed-functions),
+or [the commands](docs/guides/changed-gate.md#skipping-coverage-runs) for any
+other CI.
+
 ## Duplicates, triaged
 
 *Since 0.6.0. OpenAI as a provider since 0.7.0. This section shows cargo-crap. For crapts see the [duplicate guide](docs/crapts/guides/duplicates.md).*

@@ -146,6 +146,14 @@ check "a word is not a count" "1" "$?"
 is_count ""
 check "nothing is not a count" "1" "$?"
 
+# The changed-function failures in a JSON report.
+report_json="$(mktemp)"
+printf '{\n  "entries": [],\n  "changed": {"entries":[{"file":"a\\"counts\\":{"}],"counts":{"touched":14,"fail":12,"allowed":1,"missing_skipped":0}},\n  "x": 1\n}\n' > "$report_json"
+check "counts the failing changed functions" "12" "$(changed_failures "$report_json")"
+printf '{\n  "entries": []\n}\n' > "$report_json"
+check "a report without the section has no count" "" "$(changed_failures "$report_json")"
+rm "$report_json"
+
 # A path input names an existing file, or nothing.
 present="$(mktemp)"
 check "an existing file" "" "$(file_input lcov "$present" 2>&1)"
@@ -221,7 +229,8 @@ for file in invalid.toml missing.toml; do
 done
 
 # The flags of args the Action sets itself.
-for flag in --lcov --format --output --baseline --commit-ref --all-rows --print-signal-regressions --help --version; do
+for flag in --lcov --format --output --baseline --commit-ref --all-rows --print-signal-regressions \
+    --base --fail-changed --coverage-plan --help --version; do
     check "$flag is owned" "$flag" "$(owned_flag "$flag")"
 done
 check "the = form is owned" "--format" "$(owned_flag --format=json)"
@@ -247,6 +256,14 @@ check "fail-regression folds" "true" "$fold_fail_regression"
 check "no-cache is not seen" "false" "$has_no_cache"
 check "an owned flag names itself" "::error::args: --output is set by the Action" \
     "$(partition_args --threshold 2 --output x 2>&1)"
+check "--base names the input" "::error::args: --base is set by the Action: use the base input" \
+    "$(partition_args --base main 2>&1)"
+check "--base= names the input" "::error::args: --base is set by the Action: use the base input" \
+    "$(partition_args --base=main 2>&1)"
+check "--fail-changed names the input" "::error::args: --fail-changed is set by the Action: use the fail-changed input" \
+    "$(partition_args --fail-changed 2>&1)"
+check "--coverage-plan names the input" "::error::args: --coverage-plan is set by the Action: use the fail-changed input" \
+    "$(partition_args --coverage-plan 2>&1)"
 partition_args --output x 2>/dev/null
 check "an owned flag fails" "1" "$?"
 
@@ -488,7 +505,17 @@ if [ -n "${CARGO_CRAP_TEST_BIN:-}" ]; then
             export RUNNER_TEMP="$temp" RUNNER_OS=macOS RUNNER_ARCH=ARM64 GITHUB_OUTPUT="$outputs" \
                 GITHUB_PATH="$temp/path" GITHUB_STEP_SUMMARY="$temp/summary" BINARY="$bin" VERSION=unused
             "$here/install.sh" > "$log" 2>&1 || exit 2
-            PATH="$(cat "$temp/path"):$PATH" "$here/score.sh"
+            # shellcheck disable=SC2030,SC2031 # for this step's subshell alone
+            PATH="$(cat "$temp/path"):$PATH"
+            # As action.yml wires the Plan step's outputs into Score.
+            if [ "$CRAP_FAIL_CHANGED" != false ]; then
+                GITHUB_OUTPUT="$temp/plan" "$here/plan.sh" || exit
+                planned="$(sed -n 's/^base=//p' "$temp/plan")"
+                export CRAP_BASE="${planned:-$CRAP_BASE}"
+                CRAP_PLAN="$(sed -n 's/^report=//p' "$temp/plan")"
+                export CRAP_PLAN
+            fi
+            "$here/score.sh"
         ) >> "$log" 2>&1 || step=$?
     }
     output() { grep "^$1=" "$outputs" | tail -1 | cut -d= -f2-; }
@@ -497,7 +524,8 @@ if [ -n "${CARGO_CRAP_TEST_BIN:-}" ]; then
     unset_inputs() {
         export CRAP_ARGS="" CRAP_COVERAGE_ARGS="" CRAP_FAIL_ABOVE=false CRAP_FAIL_REGRESSION=true \
             CRAP_BASE="" CRAP_LCOV="" CRAP_BASELINE="" CRAP_HEAD_SHA="" CRAP_COMMENT=false \
-            CRAP_COMMENT_MARKER="<!-- cargo-crap-report -->" CRAP_PR_NUMBER=""
+            CRAP_COMMENT_MARKER="<!-- cargo-crap-report -->" CRAP_PR_NUMBER="" \
+            CRAP_FAIL_CHANGED=false CRAP_PLAN=""
     }
     bin="$CARGO_CRAP_TEST_BIN"
 
@@ -690,6 +718,7 @@ esac
 exec "$CARGO_CRAP_TEST_BIN" "$@"
 SH
     chmod +x "$e2e_root/probes/git" "$e2e_root/probes/score"
+    # shellcheck disable=SC2031 # PATH is changed for this call alone
     REAL_GIT="$(command -v git)" PATH="$e2e_root/probes:$PATH" KEY_PROBE="$e2e_root/keys.seen" \
         TypeSafe_Api_Key=not-a-key OpenAI_API_KEY=not-a-key CRAP_BASE="$(pr "$e2e_root/keys")" \
         step_in "$e2e_root/keys" "$e2e_root/probes/score"
@@ -713,6 +742,131 @@ SH
     chmod +x "$e2e_root/cargo-crap"
     step_in "$e2e_root/real" "$e2e_root/crap-under-test"
     check "e2e: a renamed binary is used, not its sibling" "0/0" "$step/$(output status)"
+    # The changed-function gate (spec 65). A `cargo` in front of the real one
+    # counts the coverage runs.
+    mkdir "$e2e_root/counting"
+    cat > "$e2e_root/counting/cargo" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = llvm-cov ]; then echo run >> "$COVERAGE_RUNS"; fi
+PATH="${PATH#*/counting:}" exec cargo "$@"
+SH
+    chmod +x "$e2e_root/counting/cargo"
+    # step_in with fail-changed on, on a pull request. Sets `runs` too.
+    changed_step() {
+        : > "$e2e_root/runs"
+        COVERAGE_RUNS="$e2e_root/runs" PATH="$e2e_root/counting:$PATH" CRAP_FAIL_CHANGED=true \
+            CRAP_COMMENT=true CRAP_PR_NUMBER=42 step_in "$1" "${2:-$bin}"
+        runs="$(wc -l < "$e2e_root/runs" | tr -d ' ')"
+    }
+    summary() { cat "$(dirname "$log")/summary"; }
+    unset_inputs
+    export CRAP_FAIL_REGRESSION=""
+
+    fixture "$e2e_root/small" small-edit
+    small="$(pr "$e2e_root/small")"
+    CRAP_BASE="$small" changed_step "$e2e_root/small"
+    check "e2e changed: a verdict that needs no coverage runs no tests, though legacy scores above the threshold" \
+        "0/0/0/skipped/0/true" "$step/$(output status)/$runs/$(output coverage)/$(output changed)/$(output comment)"
+    check "e2e changed: and the report and the summary say so" "1/1" \
+        "$(grep -c 'No coverage run is needed' "$(output report)")/$(summary | grep -c 'No coverage run is needed')"
+    check "e2e changed: and nothing else is counted" "//" "$(output crappy)/$(output regressed)/$(output signal-regressions)"
+
+    fixture "$e2e_root/untested" add-untested
+    CRAP_BASE="$(pr "$e2e_root/untested")" changed_step "$e2e_root/untested"
+    check "e2e changed: a verdict that depends on coverage runs it once and fails after the report" \
+        "0/1/1/ran/1/true" "$step/$(output status)/$runs/$(output coverage)/$(output changed)/$(output comment)"
+    # shellcheck disable=SC2016 # the backticks are the report's
+    check "e2e changed: and lists the function as failing" "1" "$(grep -c '^| fail | `legacy`' "$(output report)")"
+
+    fixture "$e2e_root/tested" add-tested
+    CRAP_BASE="$(pr "$e2e_root/tested")" changed_step "$e2e_root/tested"
+    check "e2e changed: a covered change passes after the coverage run" "0/0/1/ran/0" \
+        "$step/$(output status)/$runs/$(output coverage)/$(output changed)"
+
+    # A certain failure gets the full report.
+    CRAP_BASE="$(pr "$e2e_root/tested")" CRAP_ARGS="--threshold 5" changed_step "$e2e_root/tested"
+    check "e2e changed: a function that fails whatever its coverage still gets the coverage run" "0/1/1/ran/1" \
+        "$step/$(output status)/$runs/$(output coverage)/$(output changed)"
+
+    # A checkout of one commit, as actions/checkout makes it. The base has
+    # moved on from the merge base, so both sides need their history.
+    fixture "$e2e_root/origin" small-edit
+    (
+        cd "$e2e_root/origin" || exit 1
+        fixture_git branch feature
+        fixture_git checkout -q -b target HEAD~1
+        fixture_git -c user.name=f -c user.email=f@e commit -q --allow-empty -m "target moves on"
+        fixture_git clone -q --depth 1 --branch feature "file://$e2e_root/origin" "$e2e_root/shallow"
+        cd "$e2e_root/shallow" || exit 1
+        echo "// staged" >> src/lib.rs
+        fixture_git add src/lib.rs
+        echo "// unstaged" >> src/lib.rs
+    )
+    CRAP_BASE="$(fixture_git -C "$e2e_root/origin" rev-parse target)" changed_step "$e2e_root/shallow"
+    check "e2e changed: a checkout of one commit is enough" "0/0/0/skipped" \
+        "$step/$(output status)/$runs/$(output coverage)"
+    check "e2e changed: and compares with the merge base" "1" \
+        "$(grep -c "merge base $(fixture_git -C "$e2e_root/origin" rev-parse feature~1 | cut -c1-12)" "$(output report)")"
+    check "e2e changed: and keeps the branch, the index and the edits" "feature/1/// unstaged" \
+        "$(fixture_git -C "$e2e_root/shallow" symbolic-ref --short HEAD)/$(fixture_git -C "$e2e_root/shallow" diff --cached | grep -c '^+// staged')/$(tail -n 1 "$e2e_root/shallow/src/lib.rs")"
+    fixture_git clone -q --depth 1 --branch feature "file://$e2e_root/origin" "$e2e_root/shallow-branch"
+    CRAP_BASE=target changed_step "$e2e_root/shallow-branch"
+    check "e2e changed: and so is a base given as a branch of origin" "0/skipped" "$step/$(output coverage)"
+
+    CRAP_BASE=no-such-branch changed_step "$e2e_root/shallow"
+    check "e2e changed: a base that cannot be found fails before any coverage run, naming it" "1/0/1" \
+        "$step/$runs/$(grep -c '::error::.*no-such-branch' "$log")"
+    orphan="$(fixture_git -C "$e2e_root/small" -c user.name=f -c user.email=f@e commit-tree -m orphan "$small^{tree}")"
+    CRAP_BASE="$orphan" changed_step "$e2e_root/small"
+    check "e2e changed: and so does one without a merge base" "1/0/1" \
+        "$step/$runs/$(grep -c "::error::.*$orphan" "$log")"
+
+    fixture "$e2e_root/uncover" uncover
+    CRAP_BASE="$(pr "$e2e_root/uncover")" CRAP_FAIL_REGRESSION=true changed_step "$e2e_root/uncover"
+    check "e2e changed: asking for both gates scores the base commit, and the untouched legacy fails only the regression gate" "0/1/2/ran/1/0" \
+        "$step/$(output status)/$runs/$(output coverage)/$(output regressed)/$(output changed)"
+    CRAP_BASE="$(pr "$e2e_root/uncover")" CRAP_ARGS="--fail-regression" changed_step "$e2e_root/uncover"
+    check "e2e changed: and so does --fail-regression in args" "1/2" "$(output status)/$runs"
+
+    CRAP_BASE="$small" CRAP_FAIL_ABOVE=true changed_step "$e2e_root/small"
+    check "e2e changed: fail-above keeps the coverage run" "0/1/1/ran" "$step/$(output status)/$runs/$(output coverage)"
+    echo 'fail-above = true' > "$e2e_root/small/.cargo-crap.toml"
+    CRAP_BASE="$small" changed_step "$e2e_root/small"
+    check "e2e changed: and so does fail-above in the config" "0/1/1/ran" "$step/$(output status)/$runs/$(output coverage)"
+    rm "$e2e_root/small/.cargo-crap.toml"
+
+    (cd "$e2e_root/untested" && fixture_git status --short > /dev/null && cargo llvm-cov --lcov --output-path given.info > /dev/null 2>&1)
+    CRAP_BASE="$(pr "$e2e_root/untested")" CRAP_LCOV=given.info changed_step "$e2e_root/untested"
+    check "e2e changed: a given LCOV file gates without a baseline and runs no tests" "0/1/0/given/1" \
+        "$step/$(output status)/$runs/$(output coverage)/$(output changed)"
+
+    CRAP_BASE="" changed_step "$e2e_root/untested"
+    check "e2e changed: a push without a base has nothing to compare with" "0/0/1/ran//1" \
+        "$step/$(output status)/$runs/$(output coverage)/$(output changed)/$(grep -c '::notice::fail-changed has no effect' "$log")"
+
+    cat > "$e2e_root/old-release" <<'SH'
+#!/usr/bin/env bash
+case $1 in
+    --help) echo "--all-rows --no-cache" ;;
+    --version) echo "cargo-crap 0.11.0" ;;
+    *) exit 3 ;;
+esac
+SH
+    CRAP_BASE="$small" changed_step "$e2e_root/small" "$e2e_root/old-release"
+    check "e2e changed: a release without the gate is refused before any coverage run" "1/0/1" \
+        "$step/$runs/$(grep -c '::error::cargo-crap 0.11.0 .*fail-changed' "$log")"
+
+    for word in "--base main" --fail-changed --coverage-plan; do
+        CRAP_BASE="$small" CRAP_ARGS="$word" changed_step "$e2e_root/small"
+        check "e2e changed: ${word%% *} in args is refused before any coverage run" "1/0/1" \
+            "$step/$runs/$(grep -c "args: ${word%% *} is set by the Action: use the" "$log")"
+    done
+
+    CRAP_BASE="$small" step_in "$e2e_root/small" "$bin"
+    check "e2e changed: without the input nothing changes" "0/0/ran/0/" \
+        "$step/$(output status)/$(output coverage)/$(output regressed)/$(output changed)"
+    CRAP_BASE="$(pr "$e2e_root/uncover")" step_in "$e2e_root/uncover" "$bin"
+    check "e2e changed: and the regression gate is on by default" "0/1" "$step/$(output status)"
 fi
 
 if [ "$failures" -gt 0 ]; then

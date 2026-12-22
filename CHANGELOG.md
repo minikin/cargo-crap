@@ -21,6 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every touched function passes whatever its coverage, so a script can skip
   the instrumented test run. `--format json` follows
   `schemas/coverage-plan-v1.json`.
+- The GitHub Action takes `fail-changed: true`, which gates the functions a
+  pull request edits. It runs the tests at most once, and not at all when
+  coverage cannot change a passing verdict. It takes the place of the
+  regression gate unless `fail-regression: true` is set too. New outputs:
+  `changed` and `coverage`. See
+  [the guide](docs/guides/github-action.md#gating-only-the-changed-functions).
 - `complexity::walk_tree` returns the walked and unparsable files with the
   functions, and `merge::score_functions` returns one scored slot per input
   function, in input order.
