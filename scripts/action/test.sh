@@ -47,6 +47,24 @@ check "a pinned version's sums" \
     "https://github.com/minikin/cargo-crap/releases/download/v0.8.0/SHA256SUMS" \
     "$(download_url 0.8.0 SHA256SUMS)"
 
+# A Windows runner without `unzip` unpacks with the tar Windows ships, not
+# with the GNU tar that Git Bash finds on PATH.
+with_path() { local PATH="$1"; shift; "$@"; }
+zip_dir="$(mktemp -d)"
+mkdir "$zip_dir/bin" "$zip_dir/system32"
+# shellcheck disable=SC2016 # the stubs expand their own arguments
+{
+    printf '#!/bin/sh\n[ "$1" = -S ] && echo "%s"\n' "$zip_dir/system32" > "$zip_dir/bin/cygpath"
+    printf '#!/bin/sh\necho gnu tar\n' > "$zip_dir/bin/tar"
+    printf '#!/bin/sh\necho "windows tar $*"\n' > "$zip_dir/system32/tar.exe"
+    printf '#!/bin/sh\necho "unzip $*"\n' > "$zip_dir/unzip"
+}
+chmod +x "$zip_dir/unzip" "$zip_dir/bin/cygpath" "$zip_dir/bin/tar" "$zip_dir/system32/tar.exe"
+check "a zip without unzip" "windows tar -xf a.zip -C out" "$(with_path "$zip_dir/bin" unpack_zip a.zip out)"
+mv "$zip_dir/unzip" "$zip_dir/bin/unzip"
+check "a zip with unzip" "unzip -q -o a.zip -d out" "$(with_path "$zip_dir/bin" unpack_zip a.zip out)"
+rm -rf "$zip_dir"
+
 # An archive is installed only when its digest is the one the release lists.
 sums_dir="$(mktemp -d)"
 printf 'a release archive' > "$sums_dir/cargo-crap-x86_64-unknown-linux-gnu.tar.gz"

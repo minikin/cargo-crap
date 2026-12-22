@@ -25,6 +25,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   functions, and `merge::score_functions` returns one scored slot per input
   function, in input order.
 
+### Fixed
+
+- The GitHub Action installs on Windows runner images without `unzip`. It
+  fell back to Git Bash's GNU `tar`, which cannot read a zip, and now uses
+  the `tar` Windows ships.
+
+### Security
+
+- `serde_json` is 1.0.157, which fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650
+  and RUSTSEC-2026-0659.
+
 ## [0.11.0] - 2026-12-05
 
 Functions whose spans contain no LCOV `DA` records, such as `#[cfg]`-disabled

@@ -35,6 +35,17 @@ download_url() {
     fi
 }
 
+# Unpack zip `$1` into directory `$2`. Not every Windows runner image has
+# `unzip`, and Git Bash's own `tar` is GNU tar, which cannot read a zip. The
+# one Windows ships can.
+unpack_zip() {
+    if command -v unzip > /dev/null; then
+        unzip -q -o "$1" -d "$2"
+    else
+        "$(cygpath -S)/tar.exe" -xf "$1" -C "$2"
+    fi
+}
+
 # The SHA-256 digest of file `$1`, in lowercase hex: `sha256sum` on Linux and
 # Git Bash, `shasum` on macOS.
 digest_of() {
