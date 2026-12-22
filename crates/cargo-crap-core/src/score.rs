@@ -76,6 +76,33 @@ impl Severity {
     }
 }
 
+/// What a function's complexity alone says about its score. CRAP never
+/// rises with coverage, so it lies between the score at 100% and at 0%.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bound {
+    /// At or below the threshold whatever the coverage.
+    AlwaysClean,
+    /// The coverage decides.
+    Open,
+    /// Above the threshold whatever the coverage.
+    AlwaysCrappy,
+}
+
+impl Bound {
+    #[must_use]
+    pub fn classify(
+        complexity: f64,
+        threshold: f64,
+    ) -> Self {
+        let severity = |coverage| Severity::classify(crap(complexity, coverage), threshold);
+        match (severity(0.0), severity(100.0)) {
+            (Severity::Clean, _) => Self::AlwaysClean,
+            (Severity::Crappy, Severity::Clean) => Self::Open,
+            (Severity::Crappy, Severity::Crappy) => Self::AlwaysCrappy,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +173,22 @@ mod tests {
     fn severity_classifies_at_threshold_boundary() {
         assert_eq!(Severity::classify(30.0, 30.0), Severity::Clean);
         assert_eq!(Severity::classify(30.0001, 30.0), Severity::Crappy);
+    }
+
+    #[test]
+    fn a_bound_is_exact_at_the_threshold() {
+        for (complexity, threshold, bound) in [
+            (5.0, 30.0, Bound::AlwaysClean),
+            (5.0, 29.999, Bound::Open),
+            (5.0, 5.0, Bound::Open),
+            (5.0, 4.999, Bound::AlwaysCrappy),
+            (1.5, 3.75, Bound::AlwaysClean),
+        ] {
+            assert_eq!(
+                Bound::classify(complexity, threshold),
+                bound,
+                "CC {complexity} at {threshold}"
+            );
+        }
     }
 }

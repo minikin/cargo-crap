@@ -372,7 +372,7 @@ pub struct PreparedReport<'a> {
     slice: Option<Vec<CrapEntry>>,
     comparison: Option<BaselineComparison<'a>>,
     sections: &'a [&'a dyn Section],
-    changed: Option<report::CraptsChangedSection>,
+    changed: Option<report::ChangedJson>,
     notices: Vec<&'a str>,
     verdict: GateOutcome,
 }
@@ -406,7 +406,7 @@ impl<'a> PreparedReport<'a> {
         let shown = slice.as_deref().unwrap_or(eligible);
         let (section_counts, section_failures) = collect_section_failures(sections)?;
         let changed = if settings.format == Format::Json {
-            validate_json_sections(tool.policy.envelope, sections, &section_counts)?
+            report::extract_changed(sections, &section_counts)?
         } else {
             None
         };
@@ -469,6 +469,7 @@ impl<'a> PreparedReport<'a> {
             width: settings.width,
             cwd: settings.cwd,
             workspace_root: settings.workspace_root,
+            changed: self.changed.as_ref().map(|changed| changed.raw.as_ref()),
             duplicate_row_limit: extras.duplicate_row_limit,
             duplicates: extras.duplicates,
             groups: extras.groups,
@@ -624,20 +625,6 @@ fn collect_section_failures(sections: &[&dyn Section]) -> Result<(Vec<Option<usi
         per_section.push(count);
     }
     Ok((per_section, total))
-}
-
-fn validate_json_sections(
-    envelope: EnvelopeKind,
-    sections: &[&dyn Section],
-    failures: &[Option<usize>],
-) -> Result<Option<report::CraptsChangedSection>> {
-    match envelope {
-        EnvelopeKind::CraptsV1 => report::extract_crapts_changed(sections, failures),
-        EnvelopeKind::CargoCrapV1 => {
-            report::reject_cargo_crap_json_sections(sections)?;
-            Ok(None)
-        },
-    }
 }
 
 struct StagedSections {
@@ -2282,7 +2269,10 @@ mod tests {
             try_weight: DEFAULT_TRY_WEIGHT,
             duplicate_groups: None,
         });
-        let section = FixedSection::failing(Some(1));
+        let section = FixedSection {
+            key: "extra",
+            ..FixedSection::failing(Some(1))
+        };
         for base in [None, Some(&prepared)] {
             let mut out = Vec::new();
             let err = run(
@@ -2302,10 +2292,7 @@ mod tests {
             )
             .unwrap_err()
             .to_string();
-            assert!(
-                err.contains("changed") && err.contains("CargoCrapV1"),
-                "{err}"
-            );
+            assert!(err.contains("no section slot for \"extra\""), "{err}");
             assert_eq!(out, [] as [u8; 0]);
         }
     }

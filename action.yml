@@ -30,9 +30,12 @@ inputs:
   base:
     description: The commit to compare with. The pull request's base commit by default, and nothing on a push. Ignored when baseline is given.
     default: ${{ github.event.pull_request.base.sha }}
+  fail-changed:
+    description: Fail when a function whose own lines changed since the merge base with `base` scores above the threshold. Replaces the regression gate unless fail-regression is set to true, and skips the coverage run when coverage cannot change the verdict.
+    default: "false"
   fail-regression:
-    description: Fail when a function's score rose, or with `[signals]` on a gated signal rose, whenever there is something to compare with (a pull request, or a given baseline).
-    default: "true"
+    description: Fail when a function's score rose, or with `[signals]` on a gated signal rose, whenever there is something to compare with (a pull request, or a given baseline). True by default, unless fail-changed applies.
+    default: ""
   fail-above:
     description: Fail when a function scores above the threshold.
     default: "false"
@@ -56,6 +59,12 @@ outputs:
   signal-regressions:
     description: How many gated structural signals rose over every function, whenever there was something to compare with. Empty when either side was measured without `[signals]`.
     value: ${{ steps.score.outputs.signal-regressions }}
+  changed:
+    description: How many changed functions score above the threshold. Empty when fail-changed did not apply.
+    value: ${{ steps.score.outputs.changed }}
+  coverage:
+    description: "`ran`, `given` when lcov named a file, or `skipped` when fail-changed needed no coverage."
+    value: ${{ steps.score.outputs.coverage }}
   report:
     description: The path of the report, in the markdown or the pr-comment format.
     value: ${{ steps.score.outputs.report }}
@@ -78,14 +87,34 @@ runs:
         VERSION: ${{ inputs.version }}
         BINARY: ${{ inputs.binary }}
 
+    # Runs none of the project's code. `report` is set only when no coverage
+    # run is needed.
+    - name: Plan
+      id: plan
+      if: inputs.fail-changed != 'false'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: "\"$CARGO_CRAP_SCRIPTS/plan.sh\""
+      env:
+        CRAP_ARGS: ${{ inputs.args }}
+        CRAP_COVERAGE_ARGS: ${{ inputs.coverage-args }}
+        CRAP_FAIL_ABOVE: ${{ inputs.fail-above }}
+        CRAP_FAIL_CHANGED: ${{ inputs.fail-changed }}
+        CRAP_FAIL_REGRESSION: ${{ inputs.fail-regression }}
+        CRAP_BASE: ${{ inputs.base }}
+        CRAP_LCOV: ${{ inputs.lcov }}
+        CRAP_BASELINE: ${{ inputs.baseline }}
+        CRAP_COMMENT: ${{ inputs.comment }}
+        CRAP_COMMENT_MARKER: ${{ inputs.comment-marker }}
+
     - name: Install cargo-llvm-cov
-      if: inputs.lcov == ''
+      if: inputs.lcov == '' && steps.plan.outputs.report == ''
       uses: taiki-e/install-action@v2
       with:
         tool: cargo-llvm-cov
 
     - name: Add llvm-tools
-      if: inputs.lcov == ''
+      if: inputs.lcov == '' && steps.plan.outputs.report == ''
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       run: rustup component add llvm-tools-preview
@@ -99,8 +128,10 @@ runs:
         CRAP_ARGS: ${{ inputs.args }}
         CRAP_COVERAGE_ARGS: ${{ inputs.coverage-args }}
         CRAP_FAIL_ABOVE: ${{ inputs.fail-above }}
+        CRAP_FAIL_CHANGED: ${{ inputs.fail-changed }}
         CRAP_FAIL_REGRESSION: ${{ inputs.fail-regression }}
-        CRAP_BASE: ${{ inputs.base }}
+        CRAP_BASE: ${{ steps.plan.outputs.base || inputs.base }}
+        CRAP_PLAN: ${{ steps.plan.outputs.report }}
         CRAP_LCOV: ${{ inputs.lcov }}
         CRAP_BASELINE: ${{ inputs.baseline }}
         CRAP_HEAD_SHA: ${{ github.event.pull_request.head.sha }}

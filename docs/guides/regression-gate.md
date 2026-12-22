@@ -135,4 +135,7 @@ outside the rows shown. A run with `--top 10 --fail-regression` can fail on
 a regression in the eleventh-worst function. When every change lies outside
 the rows shown, the table says `No changes among the rows shown.`
 
+To gate only the functions a branch edits, without a stored baseline, use the
+[changed-function gate](changed-gate.md).
+
 See [JSON output schema](../reference/json.md) for the baseline file's format.

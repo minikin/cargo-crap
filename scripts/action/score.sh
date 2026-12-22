@@ -1,72 +1,13 @@
 #!/usr/bin/env bash
 # Score the crate in the working directory. On a pull request (BASE set),
 # score the base commit first, in a worktree of its own and under the pull
-# request's config, and compare. Then the report in the job summary, the
+# request's config, and compare. With fail-changed, gate the functions the
+# pull request edits instead, or as well. Then the report in the job summary, the
 # outputs, and the gate.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source-path=SCRIPTDIR source=lib.sh
-source "$here/lib.sh"
-
-fail_above="$(boolean fail-above "$CRAP_FAIL_ABOVE")"
-fail_regression="$(boolean fail-regression "$CRAP_FAIL_REGRESSION")"
-comment="$(boolean comment "$CRAP_COMMENT")"
-if [ "$comment" = true ]; then
-    problem="$(marker_problem "$CRAP_COMMENT_MARKER")"
-    if [ -n "$problem" ]; then
-        echo "::error::$problem"
-        exit 1
-    fi
-fi
-base="${CRAP_BASE:-}"
-given_lcov="${CRAP_LCOV:-}"
-given_baseline="${CRAP_BASELINE:-}"
-file_input lcov "$given_lcov"
-file_input baseline "$given_baseline"
-# Each step its own directory, so two steps in one job keep their reports.
-work="$(mktemp -d "$RUNNER_TEMP/cargo-crap.XXXXXX")"
-# Split before anything runs, through files so an empty word survives, as
-# plain commands so input that cannot be split stops the step here.
-words_of args "$CRAP_ARGS" > "$work/args.words"
-words_of coverage-args "$CRAP_COVERAGE_ARGS" > "$work/coverage-args.words"
-args=()
-coverage_args=()
-while IFS= read -r word; do args+=("$word"); done < "$work/args.words"
-while IFS= read -r word; do coverage_args+=("$word"); done < "$work/coverage-args.words"
-partition_args ${args[@]+"${args[@]}"}
-if [ "$fold_fail_above" = true ]; then
-    echo "::notice::args: --fail-above works as fail-above: true"
-    fail_above=true
-fi
-if [ "$fold_fail_regression" = true ]; then
-    echo "::notice::args: --fail-regression works as fail-regression: true"
-    fail_regression=true
-fi
-
-# The comment is posted only on a pull request, and then it is the
-# pr-comment report, which fits a comment.
-posting=false
-if [ "$comment" = true ] && [ -n "${CRAP_PR_NUMBER:-}" ]; then
-    posting=true
-fi
-in_git=false
-if keyless git rev-parse --is-inside-work-tree > /dev/null 2>&1; then
-    in_git=true
-fi
-head_dir="$(pwd)"
-
-# Which of the flags the Action adds this cargo-crap knows: a `version`
-# pinned to an older release has neither.
-keyless cargo-crap --help > "$work/help.txt"
-probed=()
-supports_all_rows=false
-if grep -q -- '--all-rows' "$work/help.txt"; then
-    supports_all_rows=true
-    probed+=(--all-rows)
-fi
-if [ "$has_no_cache" = false ] && grep -q -- '--no-cache' "$work/help.txt"; then
-    probed+=(--no-cache)
-fi
+# shellcheck source-path=SCRIPTDIR source=settings.sh
+source "$here/settings.sh"
 
 cover() {
     cargo llvm-cov --lcov --output-path "$1" ${coverage_args[@]+"${coverage_args[@]}"}
@@ -111,25 +52,6 @@ except ValueError:
     t = None
 if isinstance(t, str):
     sys.stdout.write(t)' 2> /dev/null || true
-    fi
-}
-
-# `base` as a commit: resolved here, or fetched from origin. Any failure ends
-# the run, since comparing with anything else would pass a regression.
-resolve_base() {
-    local resolved
-    case "$base" in
-        -*)
-            echo "::error::base must name a commit, not start with -: $base"
-            exit 1
-            ;;
-    esac
-    if resolved="$(keyless git rev-parse --verify --quiet --end-of-options "$base^{commit}")"; then
-        base="$resolved"
-    else
-        # `origin/main` is the branch `main` on origin.
-        keyless git fetch -q --no-tags --depth=1 origin --end-of-options "${base#origin/}"
-        base="$(keyless git rev-parse --verify "FETCH_HEAD^{commit}")"
     fi
 }
 
@@ -266,9 +188,43 @@ score_base() {
     remove_tree
 }
 
+# Write what every run ends with: the gate's status, and whether to comment.
+finish() {
+    {
+        echo "status=$1"
+        echo "comment=$posting"
+    } >> "$GITHUB_OUTPUT"
+}
+
+# The Plan step found that no coverage can fail the changed functions, and
+# they are the only gate: its report is this run's.
+if [ -n "${CRAP_PLAN:-}" ]; then
+    cat "$CRAP_PLAN" >> "$GITHUB_STEP_SUMMARY"
+    {
+        echo "coverage=skipped"
+        echo "changed=0"
+        echo "report=$CRAP_PLAN"
+    } >> "$GITHUB_OUTPUT"
+    finish 0
+    exit 0
+fi
+
+if [ "$fail_changed" = true ] && [ "$gate_changed" = false ]; then
+    echo "::notice::fail-changed has no effect with nothing to compare with"
+fi
+changed=()
+if [ "$gate_changed" = true ]; then
+    if [ "$in_git" = false ]; then
+        echo "::error::working-directory is not in a Git work tree, so its changed functions are unknown: set fail-changed to false"
+        exit 1
+    fi
+    resolve_base
+    changed=(--base "$base")
+fi
+
 compared=()
 if [ -n "$given_baseline" ]; then
-    if [ -n "$base" ]; then
+    if [ -n "$base" ] && [ "$gate_changed" = false ]; then
         echo "::notice::comparing with $given_baseline, not with a run of the base commit"
     fi
     compared=(--baseline "$given_baseline")
@@ -277,8 +233,10 @@ elif [ -n "$base" ] && [ -n "$given_lcov" ]; then
         echo "::error::with lcov given, the base commit has no coverage to score: give baseline as well, or set fail-regression to false"
         exit 1
     fi
-    echo "::warning::with lcov given and no baseline, there is nothing to compare with"
-elif [ -n "$base" ]; then
+    if [ "$gate_changed" = false ]; then
+        echo "::warning::with lcov given and no baseline, there is nothing to compare with"
+    fi
+elif [ -n "$base" ] && { [ "$gate_changed" = false ] || [ "$fail_regression" = true ]; }; then
     if [ "$in_git" = false ]; then
         echo "::error::working-directory is not in a Git work tree, so the base commit cannot be scored: set base to '' or give baseline"
         exit 1
@@ -306,14 +264,16 @@ if [ -n "$given_lcov" ]; then
         echo "::warning::coverage-args has no effect with lcov given"
     fi
     lcov="$given_lcov"
+    coverage=given
 else
     lcov="$work/lcov.info"
     keyless cover "$lcov"
+    coverage=ran
 fi
 
 crap() {
     cargo-crap --lcov "$lcov" ${common[@]+"${common[@]}"} ${limits[@]+"${limits[@]}"} \
-        ${compared[@]+"${compared[@]}"} "$@" ${operands[@]+"${operands[@]}"}
+        ${compared[@]+"${compared[@]}"} ${changed[@]+"${changed[@]}"} "$@" ${operands[@]+"${operands[@]}"}
 }
 
 # Links at the pull request's own head, not the merge commit GITHUB_SHA
@@ -337,7 +297,7 @@ shown=()
 if [ "${#compared[@]}" -gt 0 ]; then
     shown=(${compared_only[@]+"${compared_only[@]}"})
 fi
-if [ "${#compared[@]}" -gt 0 ] || [ "$posting" = true ]; then
+if [ "${#compared[@]}" -gt 0 ] || [ "$gate_changed" = true ] || [ "$posting" = true ]; then
     format=pr-comment
 else
     format=markdown
@@ -366,6 +326,7 @@ if ! is_count "$crappy"; then
     exit 1
 fi
 {
+    echo "coverage=$coverage"
     echo "crappy=$crappy"
     echo "report=$report"
 } >> "$GITHUB_OUTPUT"
@@ -382,6 +343,9 @@ if [ "$fail_above" = true ]; then
 fi
 if [ "${#compared[@]}" -gt 0 ] && [ "$fail_regression" = true ]; then
     gate+=(--fail-regression)
+fi
+if [ "$gate_changed" = true ]; then
+    gate+=(--fail-changed)
 fi
 count_signals=false
 if [ "${#compared[@]}" -gt 0 ] && grep -q -- '--print-signal-regressions' "$work/help.txt"; then
@@ -413,7 +377,12 @@ if [ "${#compared[@]}" -gt 0 ]; then
         echo "compared=true"
     } >> "$GITHUB_OUTPUT"
 fi
-{
-    echo "status=$status"
-    echo "comment=$posting"
-} >> "$GITHUB_OUTPUT"
+if [ "$gate_changed" = true ]; then
+    failures="$(changed_failures "$work/result.json")"
+    if ! is_count "$failures"; then
+        echo "::error::could not count the changed functions that fail in $work/result.json"
+        exit 1
+    fi
+    echo "changed=$failures" >> "$GITHUB_OUTPUT"
+fi
+finish "$status"

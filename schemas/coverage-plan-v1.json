@@ -1,0 +1,77 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/minikin/cargo-crap/main/schemas/coverage-plan-v1.json",
+  "title": "cargo-crap coverage plan (v1)",
+  "description": "Output of `cargo crap --base <rev> --coverage-plan --format json`: whether a coverage run can change the verdict of `--fail-changed`.",
+  "type": "object",
+  "required": [
+    "$schema",
+    "version",
+    "base",
+    "head",
+    "threshold",
+    "decision",
+    "entries",
+    "skipped",
+    "counts"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string", "format": "uri" },
+    "version": { "type": "string", "description": "The cargo-crap version that wrote the plan." },
+    "base": { "$ref": "changed-v1.json#/properties/base" },
+    "head": { "$ref": "changed-v1.json#/properties/head" },
+    "threshold": { "type": "number" },
+    "decision": {
+      "$ref": "#/definitions/Outcome",
+      "description": "`fail` if any entry fails, else `needs-coverage` if any needs it, else `pass`."
+    },
+    "entries": {
+      "type": "array",
+      "description": "Every touched function no allow pattern matches, in file, line and function order.",
+      "items": { "$ref": "#/definitions/Entry" }
+    },
+    "skipped": { "$ref": "changed-v1.json#/properties/skipped" },
+    "counts": {
+      "type": "object",
+      "required": ["touched", "pass", "needs_coverage", "fail", "allowed"],
+      "additionalProperties": false,
+      "properties": {
+        "touched": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Functions the diff touches: the entries plus `allowed`."
+        },
+        "pass": { "type": "integer", "minimum": 0 },
+        "needs_coverage": { "type": "integer", "minimum": 0 },
+        "fail": { "type": "integer", "minimum": 0 },
+        "allowed": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Touched functions an allow pattern matches."
+        }
+      }
+    }
+  },
+  "definitions": {
+    "Outcome": {
+      "enum": ["pass", "needs-coverage", "fail"],
+      "description": "`pass` and `fail` hold whatever the coverage."
+    },
+    "Entry": {
+      "type": "object",
+      "required": ["file", "function", "line", "cyclomatic", "best", "worst", "outcome"],
+      "additionalProperties": false,
+      "properties": {
+        "file": { "type": "string", "description": "Source file, spelled as in a report's entries." },
+        "function": { "type": "string" },
+        "line": { "type": "integer", "minimum": 1 },
+        "cyclomatic": { "type": "number", "minimum": 1 },
+        "best": { "type": "number", "description": "The CRAP score at 100% coverage." },
+        "worst": { "type": "number", "description": "The CRAP score at 0% coverage." },
+        "crate": { "type": "string", "description": "The owning workspace member, in workspace mode." },
+        "outcome": { "$ref": "#/definitions/Outcome" }
+      }
+    }
+  }
+}

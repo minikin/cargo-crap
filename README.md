@@ -36,7 +36,7 @@ fail a build when a score crosses the threshold or goes up.
 | Tool | `cargo-crap` | `crapts` |
 | Coverage input | LCOV | LCOV or Istanbul JSON |
 | Run | `cargo crap --lcov lcov.info` | `crapts --coverage coverage/lcov.info` |
-| Pull request gate | a saved baseline | a saved baseline, or `--base` with none |
+| Pull request gate | a saved baseline, or `--base` with none | a saved baseline, or `--base` with none |
 | Structural signals | yes | yes |
 | Duplicates and triage | yes | yes |
 
@@ -190,11 +190,11 @@ for its inputs, and [#119](https://github.com/minikin/cargo-crap/pull/119)
 for it live on the hero's demo crate, duplicates triaged by OpenAI included.
 
 Elsewhere, the exit code carries the verdict: 0 when no gate tripped, 1 when
-`--fail-above` or `--fail-regression` tripped, 2 when the run itself failed
+`--fail-above`, `--fail-regression` or `--fail-changed` tripped, 2 when the run itself failed
 (see [Exit codes](docs/reference/exit-codes.md)).
 [Integrating with CI](docs/guides/ci.md) shows the commands, the
 [regression gate](docs/guides/regression-gate.md) compares against a saved
-baseline, and SARIF upload for GitHub Code Scanning is there too.
+baseline, the [changed-function gate](docs/guides/changed-gate.md) needs none, and SARIF upload for GitHub Code Scanning is there too.
 
 For TypeScript and JavaScript, the GitHub step is
 `minikin/cargo-crap/actions/crapts@crapts-v1`. It installs crapts from npm and
@@ -203,6 +203,39 @@ later, so run `actions/setup-node` with `node-version: 24` before it. See its
 [GitHub Action guide](docs/crapts/guides/github-action.md). A repository with
 both languages runs both Actions in one workflow, and each posts its own
 comment.
+
+### Faster pull requests
+
+*Since 0.12.0.* Tests take longer under coverage, and often the coverage
+cannot change the result: a simple function passes even with no tests at all.
+cargo-crap can tell in about 0.1 seconds, before any test runs, whether a pull
+request is such a case. CI then runs the tests without coverage, which is
+faster.
+
+Time for the tests and the gate on one pull request, with the CRAP threshold
+at 30, the default:
+
+- **Before:** always run the tests with coverage.
+- **Now:** ask cargo-crap first, and measure coverage only when it matters.
+
+| Project | Before | Now, when coverage is skipped | How often it is skipped | Now, on average |
+|---|---:|---:|---:|---:|
+| tokio | 124 s | 41 s | 82% of commits | 57 s (55% less) |
+| ripgrep | 20 s | 6 s | 50% of commits | 13 s (33% less) |
+| cargo-crap | 161 s | 102 s | 46% of commits | 133 s (17% less) |
+
+These are medians of three runs on a 4-core Linux machine with the code
+already built, and the averages are calculated from recent commits. Your CI
+will differ. A project that needs coverage on every run anyway, for a coverage
+badge for example, saves nothing.
+
+In the GitHub Action this is `fail-changed: true`. By default the Action runs
+the tests under coverage twice on a pull request. With this input it runs them
+once, or not at all when coverage cannot change a passing result, so keep
+`cargo test` in a step of its own. It checks only the functions the pull
+request edits. See [the guide](docs/guides/github-action.md#gating-only-the-changed-functions),
+or [the commands](docs/guides/changed-gate.md#skipping-coverage-runs) for any
+other CI.
 
 ## Duplicates, triaged
 
@@ -268,6 +301,7 @@ explains what each one counts and why there is no single score.
 
 - Guides: [integrating with CI](docs/guides/ci.md), [the GitHub Action](docs/guides/github-action.md),
   [regression gate](docs/guides/regression-gate.md),
+  [changed-function gate](docs/guides/changed-gate.md),
   [PR comment bot](docs/guides/pr-comment.md),
   [workspaces and changed-package CI](docs/guides/workspaces.md),
   [Shields.io badge](docs/guides/badge.md).

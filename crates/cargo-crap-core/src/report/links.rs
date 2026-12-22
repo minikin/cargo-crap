@@ -101,6 +101,39 @@ impl SourceLinks {
         let path = utf8_percent_encode(&path, PATH_ENCODE_SET);
         format!("{}/blob/{commit_ref}/{path}#L{line}", self.repo_url)
     }
+
+    /// `inner`, already formatted, as a markdown link to `file` at `line`, or
+    /// unchanged when `file` lies outside the repository.
+    #[must_use]
+    pub fn wrap(
+        &self,
+        inner: String,
+        file: &Path,
+        line: usize,
+    ) -> String {
+        self.wrap_below(inner, None, file, line)
+    }
+
+    fn wrap_below(
+        &self,
+        inner: String,
+        repo_prefix: Option<&Path>,
+        file: &Path,
+        line: usize,
+    ) -> String {
+        // `join` keeps an absolute `file` as it is.
+        let file = self.workspace_root.as_deref().map_or_else(
+            || file.to_path_buf(),
+            |workspace_root| workspace_root.join(file),
+        );
+        match link_path(&file, self.root.as_deref()) {
+            Some(path) => format!(
+                "[{inner}]({})",
+                self.url_for(&project_path(repo_prefix, &path), line)
+            ),
+            None => inner,
+        }
+    }
 }
 
 /// Decide what path to embed into a `/blob/<ref>/...` URL for `path`.
@@ -147,19 +180,8 @@ pub(crate) fn linkify(
     file: &Path,
     line: usize,
 ) -> String {
-    let Some(links) = opts.links else {
-        return inner;
-    };
-    // `join` keeps an absolute `file` as it is.
-    let file = links.workspace_root.as_deref().map_or_else(
-        || file.to_path_buf(),
-        |workspace_root| workspace_root.join(file),
-    );
-    match link_path(&file, links.root.as_deref()) {
-        Some(path) => format!(
-            "[{inner}]({})",
-            links.url_for(&project_path(opts.repo_prefix, &path), line)
-        ),
+    match opts.links {
+        Some(links) => links.wrap_below(inner, opts.repo_prefix, file, line),
         None => inner,
     }
 }

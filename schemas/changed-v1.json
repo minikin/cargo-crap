@@ -1,0 +1,110 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/minikin/cargo-crap/main/schemas/changed-v1.json",
+  "title": "cargo-crap changed functions (v1)",
+  "description": "The `changed` object of `report-v1.json` and `delta-v2.json`, present on `--base` runs: the functions touched since the merge base and their verdicts.",
+  "type": "object",
+  "required": ["base", "head", "threshold", "entries", "skipped", "counts"],
+  "additionalProperties": false,
+  "properties": {
+    "base": {
+      "type": "object",
+      "description": "What the working tree was compared with.",
+      "required": ["rev", "commit", "merge_base"],
+      "additionalProperties": false,
+      "properties": {
+        "rev": { "type": "string", "description": "The `--base` revision as supplied." },
+        "commit": { "$ref": "#/definitions/Commit", "description": "The commit `rev` names." },
+        "merge_base": {
+          "$ref": "#/definitions/Commit",
+          "description": "The merge base of `commit` and `HEAD`."
+        }
+      }
+    },
+    "head": {
+      "type": "object",
+      "required": ["commit", "dirty"],
+      "additionalProperties": false,
+      "properties": {
+        "commit": { "$ref": "#/definitions/Commit", "description": "The commit `HEAD` names." },
+        "dirty": {
+          "type": "boolean",
+          "description": "Whether the working tree differs from `commit`, untracked files included."
+        }
+      }
+    },
+    "threshold": {
+      "type": "number",
+      "description": "The score above which a touched function fails."
+    },
+    "entries": {
+      "type": "array",
+      "description": "Every touched function that is neither allowed nor dropped by `--missing skip`, in file, line and function order. `--top` and `--min` never narrow it.",
+      "items": { "$ref": "#/definitions/Entry" }
+    },
+    "skipped": {
+      "type": "array",
+      "description": "Changed `.rs` files the run did not analyze, relative to the repository root with forward slashes, sorted. Deleted files are not listed.",
+      "items": { "type": "string" }
+    },
+    "counts": {
+      "type": "object",
+      "required": ["touched", "fail", "allowed", "missing_skipped"],
+      "additionalProperties": false,
+      "properties": {
+        "touched": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Functions the diff touches: the entries plus `allowed` and `missing_skipped`."
+        },
+        "fail": { "type": "integer", "minimum": 0, "description": "Entries whose verdict is `fail`." },
+        "allowed": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Touched functions an allow pattern matches."
+        },
+        "missing_skipped": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Touched functions without coverage data, dropped by `--missing skip`."
+        }
+      }
+    }
+  },
+  "definitions": {
+    "Commit": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+    "Entry": {
+      "type": "object",
+      "required": [
+        "file",
+        "function",
+        "line",
+        "end_line",
+        "cyclomatic",
+        "coverage",
+        "crap",
+        "verdict"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "file": { "type": "string", "description": "Source file, spelled as in the report's own entries." },
+        "function": { "type": "string" },
+        "line": { "type": "integer", "minimum": 1, "description": "The line of the `fn` token." },
+        "end_line": { "type": "integer", "minimum": 1, "description": "The line of the closing brace." },
+        "cyclomatic": { "type": "number", "minimum": 1 },
+        "coverage": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Line coverage percentage, or null without coverage data."
+        },
+        "crap": { "type": "number", "minimum": 1 },
+        "crate": { "type": "string", "description": "The owning workspace member, in workspace mode." },
+        "verdict": {
+          "enum": ["pass", "fail"],
+          "description": "`fail` when `crap` is above `threshold`."
+        }
+      }
+    }
+  }
+}

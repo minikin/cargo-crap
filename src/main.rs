@@ -12,6 +12,7 @@ use cargo_crap::{
         complexity::{FileRecord, Session},
         target::target_dir,
     },
+    changed::{self, ChangedFiles, ChangedSection, Presentation, Touched},
     complexity,
     coverage::{self, FileCoverage},
     delta::{Baseline, load_baseline_with_weight},
@@ -20,8 +21,9 @@ use cargo_crap::{
     duplicates::triage::provider::{Provider, default_provider},
     duplicates::triage::verdict::Assessment,
     filter::AllowSet,
-    merge::{MissingCoveragePolicy, ScopeDiagnostics, SortOrder, merge},
-    report::{Format, SourceLinks, TriagedBy, output_width, set_color_enabled},
+    merge::{MissingCoveragePolicy, ScopeDiagnostics, SortOrder, score_functions},
+    plan::{Outcome, Plan, Rules},
+    report::{Format, Section, SourceLinks, TriagedBy, output_width, set_color_enabled},
     run::{self, BaselineFilter, PreparedBaseline, RenderExtras, Scope},
     score::DEFAULT_THRESHOLD,
 };
@@ -44,7 +46,7 @@ use std::time::Duration;
 )]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "the bools come from clap-derived `--flag` switches (--workspace, --summary, --fail-above, --fail-regression, --no-default-excludes, --show-unchanged, --all-rows); not a struct-design smell"
+    reason = "the bools come from clap-derived `--flag` switches (--workspace, --summary, --fail-above, --fail-regression, --fail-changed, --no-default-excludes, --show-unchanged, --all-rows); not a struct-design smell"
 )]
 struct Cli {
     /// Path to an LCOV coverage file (e.g. from `cargo llvm-cov --lcov --output-path lcov.info`).
@@ -173,6 +175,25 @@ struct Cli {
     /// Requires `--baseline`.
     #[arg(long)]
     fail_regression: bool,
+
+    /// Compare the working tree with the merge base of REV and HEAD, and
+    /// report the functions whose own lines changed. Staged, unstaged and
+    /// untracked edits count.
+    #[arg(long, value_name = "REV")]
+    base: Option<String>,
+
+    /// Exit with a non-zero status if a function changed since `--base`
+    /// scores above `--threshold`, whether or not the change made it worse.
+    /// Requires `--base`.
+    #[arg(long)]
+    fail_changed: bool,
+
+    /// Report whether a coverage run can change the verdict of
+    /// `--fail-changed`, and nothing else. Exits 0 only when every function
+    /// changed since `--base` passes whatever its coverage. Requires
+    /// `--base`, and takes `--format human` or `json`.
+    #[arg(long)]
+    coverage_plan: bool,
 
     /// Show `Unchanged` rows in `--baseline` mode (human / markdown formats).
     /// By default only changed functions are listed. Requires `--baseline`.
@@ -470,6 +491,10 @@ impl ScanRoot {
 /// What [`analyze_sources`] hands back to `main`.
 struct AnalyzedSources {
     fns: Vec<complexity::FunctionComplexity>,
+    /// Every file walked, in any root.
+    files: Vec<PathBuf>,
+    /// The files among them that did not parse.
+    failed: Vec<PathBuf>,
     /// Every root walked, in order, with its effective excludes.
     roots: Vec<ScanRoot>,
     /// One flag per user exclude glob: whether the complexity walk excluded
@@ -509,11 +534,13 @@ fn analyze_sources(
     }
     if !workspace && packages.is_empty() {
         let root = ScanRoot::new(path.to_path_buf(), excludes, Vec::new(), None)?;
-        let (fns, user_globs_matched, target) = analyze_path(&root, knobs);
+        let (walk, target) = analyze_path(&root, knobs);
         return Ok(AnalyzedSources {
-            fns,
+            fns: walk.functions,
+            files: walk.files,
+            failed: walk.failed,
+            user_globs_matched: root.matcher.user_globs_matched(),
             roots: vec![root],
-            user_globs_matched,
             members: Vec::new(),
             member_scope: None,
             target,
@@ -528,11 +555,7 @@ fn analyze_sources(
 fn analyze_path(
     root: &ScanRoot,
     knobs: &AnalysisKnobs,
-) -> (
-    Vec<complexity::FunctionComplexity>,
-    Vec<bool>,
-    Option<PathBuf>,
-) {
+) -> (complexity::TreeWalk, Option<PathBuf>) {
     let path = &root.dir;
     let config_dir = knobs.config_dir.as_deref();
     let target = target_dir(None, path, config_dir, &knobs.cwd, |name| {
@@ -542,33 +565,24 @@ fn analyze_path(
         .as_deref()
         .filter(|_| knobs.cache)
         .and_then(|target| Session::open(target, knobs.try_weight));
-    let mut records = Vec::new();
-    let (fns, matched) = analyze_root(root, knobs.try_weight, session.as_ref(), &mut records);
+    let mut walk = analyze_root(root, knobs.try_weight, session.as_ref());
     if let Some(session) = session {
-        session.save(std::slice::from_ref(path), records);
+        session.save(
+            std::slice::from_ref(path),
+            std::mem::take(&mut walk.records),
+        );
     }
-    (fns, matched, target)
+    (walk, target)
 }
 
-/// Walk one root, through `session`'s cache when there is one, adding the
-/// records to store to `records`. Returns the functions and, per user glob,
-/// whether it excluded any file under this root.
+/// Walk one root, through `session`'s cache when there is one.
 fn analyze_root(
     root: &ScanRoot,
     try_weight: f64,
     session: Option<&Session>,
-    records: &mut Vec<FileRecord>,
-) -> (Vec<complexity::FunctionComplexity>, Vec<bool>) {
-    let excludes = &root.matcher;
-    let fns = session.map_or_else(
-        || complexity::analyze_tree_matching(&root.dir, excludes, try_weight),
-        |session| {
-            let analysis = complexity::analyze_tree_cached(&root.dir, excludes, session.cache());
-            records.extend(analysis.records);
-            analysis.functions
-        },
-    );
-    (fns, excludes.user_globs_matched())
+) -> complexity::TreeWalk {
+    let cache = session.map(Session::cache);
+    complexity::walk_tree(&root.dir, &root.matcher, try_weight, cache)
 }
 
 /// Mark in `all` every user glob `root` says matched under one more root.
@@ -606,8 +620,7 @@ fn analyze_workspace_members(
         .then(|| Session::open(&target, knobs.try_weight))
         .flatten();
     let cache = session.as_ref();
-    let mut records = Vec::new();
-    let mut fns = Vec::new();
+    let mut all = complexity::TreeWalk::default();
     let mut roots = Vec::new();
     let mut user_globs_matched = vec![false; excludes.user.len()];
     for m in &members {
@@ -620,16 +633,21 @@ fn analyze_workspace_members(
             nested_member_excludes(&m.dir, &discovered),
             Some(workspace_root.clone()),
         )?;
-        let (member_fns, matched) = analyze_root(&root, knobs.try_weight, cache, &mut records);
-        fns.extend(member_fns);
-        add_matches(&mut user_globs_matched, &matched);
+        let walk = analyze_root(&root, knobs.try_weight, cache);
+        all.functions.extend(walk.functions);
+        all.records.extend(walk.records);
+        all.files.extend(walk.files);
+        all.failed.extend(walk.failed);
+        add_matches(&mut user_globs_matched, &root.matcher.user_globs_matched());
         roots.push(root);
     }
-    save_members(session, &discovered, &members, records);
+    save_members(session, &discovered, &members, all.records);
     let member_scope =
         (!packages.is_empty()).then(|| MemberScope::new(&workspace_root, &discovered, &members));
     Ok(AnalyzedSources {
-        fns,
+        fns: all.functions,
+        files: all.files,
+        failed: all.failed,
         roots,
         user_globs_matched,
         members,
@@ -821,29 +839,28 @@ fn nested_member_excludes(
         .collect()
 }
 
-/// Assign a Cargo workspace member name to each entry by matching the entry's
-/// file path against member root directories. When a path lies inside more
+/// The Cargo workspace member that owns `file`. When a path lies inside more
 /// than one root (nested workspaces), the longest match wins so the deepest
-/// crate claims the file. No-op when `members` is empty.
-fn assign_crate_names(
-    entries: &mut [cargo_crap::merge::CrapEntry],
+/// crate claims the file.
+fn crate_of(
+    file: &Path,
+    members: &[WorkspaceMember],
+) -> Option<String> {
+    members
+        .iter()
+        .filter(|member| file.starts_with(&member.dir))
+        .max_by_key(|member| member.dir.as_os_str().len())
+        .map(|member| member.name.clone())
+}
+
+/// Name the owning workspace member in each entry. No-op when `members` is
+/// empty.
+fn assign_crate_names<'e>(
+    entries: impl IntoIterator<Item = &'e mut cargo_crap::merge::CrapEntry>,
     members: &[WorkspaceMember],
 ) {
-    if members.is_empty() {
-        return;
-    }
-    // Pre-sort roots by descending path length so the first containing match
-    // is also the deepest.
-    let mut sorted: Vec<&WorkspaceMember> = members.iter().collect();
-    sorted.sort_by_key(|m| std::cmp::Reverse(m.dir.as_os_str().len()));
-
-    for entry in entries.iter_mut() {
-        for m in &sorted {
-            if entry.file.starts_with(&m.dir) {
-                entry.crate_name = Some(m.name.clone());
-                break;
-            }
-        }
+    for entry in entries {
+        entry.crate_name = crate_of(&entry.file, members);
     }
 }
 
@@ -1165,7 +1182,7 @@ fn display_limits(
 }
 
 /// Bail when `flag` is set but `--baseline` is absent. Keeps the per-flag
-/// `&& baseline.is_none()` checks out of [`validate_args`].
+/// `&& baseline.is_none()` checks out of [`validate_comparisons`].
 fn require_baseline(
     flag_set: bool,
     baseline_present: bool,
@@ -1173,6 +1190,69 @@ fn require_baseline(
 ) -> Result<()> {
     if flag_set && !baseline_present {
         bail!("{flag} requires --baseline");
+    }
+    Ok(())
+}
+
+/// Refuse the flags that depend on a comparison this run does not make.
+fn validate_comparisons(cli: &Cli) -> Result<()> {
+    let has_baseline = cli.baseline.is_some();
+    require_baseline(cli.fail_regression, has_baseline, "--fail-regression")?;
+    require_baseline(cli.show_unchanged, has_baseline, "--show-unchanged")?;
+    validate_base(cli)?;
+    validate_plan(cli)
+}
+
+/// Refuse the flag pairs around `--base` that no run can honour, before any
+/// Git call.
+fn validate_base(cli: &Cli) -> Result<()> {
+    if cli.fail_changed && cli.base.is_none() {
+        bail!("--fail-changed requires --base");
+    }
+    if cli.base.is_some() && matches!(cli.format, FormatArg::Sarif) {
+        bail!("SARIF does not support --base; use another --format");
+    }
+    Ok(())
+}
+
+/// Refuse the flags `--coverage-plan` cannot honour, before any Git call.
+fn validate_plan(cli: &Cli) -> Result<()> {
+    if !cli.coverage_plan {
+        return Ok(());
+    }
+    if cli.base.is_none() {
+        bail!("--coverage-plan requires --base");
+    }
+    for (given, flag) in [
+        (cli.lcov.is_some(), "--lcov"),
+        (cli.baseline.is_some(), "--baseline"),
+    ] {
+        if given {
+            bail!("--coverage-plan does not support {flag}: it reads no coverage and no report");
+        }
+    }
+    if !matches!(cli.format, FormatArg::Human | FormatArg::Json) {
+        bail!("--coverage-plan supports only --format human and --format json");
+    }
+    Ok(())
+}
+
+/// Refuse a gate from the flags or the config that a plan does not speak
+/// for: it can fail on a function the diff does not touch.
+fn validate_plan_gates(
+    cli: &Cli,
+    settings: &Settings,
+) -> Result<()> {
+    for (gate, name) in [
+        (settings.fail_above, "fail-above"),
+        (settings.fail_regression, "fail-regression"),
+    ] {
+        if cli.coverage_plan && gate {
+            bail!(
+                "--coverage-plan does not support {name}: it can fail on functions \
+                 the diff does not touch"
+            );
+        }
     }
     Ok(())
 }
@@ -1292,9 +1372,7 @@ fn validate_args(cli: &Cli) -> Result<()> {
     if !path_is_ignored(cli) && !cli.path.exists() {
         bail!("path does not exist: {}", cli.path.display());
     }
-    let has_baseline = cli.baseline.is_some();
-    require_baseline(cli.fail_regression, has_baseline, "--fail-regression")?;
-    require_baseline(cli.show_unchanged, has_baseline, "--show-unchanged")?;
+    validate_comparisons(cli)?;
     validate_cli_numbers(cli)
 }
 
@@ -1778,7 +1856,7 @@ struct ProjectDirs {
 /// 2 = the run did not complete (usage, input, analysis, or output error —
 /// clap's own usage exit is also 2).
 fn main() -> ExitCode {
-    match run() {
+    match execute() {
         Ok(code) => code,
         Err(e) => {
             eprintln!("Error: {e:?}");
@@ -1821,7 +1899,7 @@ struct AnalysisKnobs {
 
 /// Parse argv, load config, resolve the triage provider and validate the
 /// merged epsilon, jobs, similarity threshold, triage confidence floor and
-/// try-weight, returning exactly what was validated so [`run`] cannot
+/// try-weight, returning exactly what was validated so [`execute`] cannot
 /// consume a different (unchecked) merge of the same knobs.
 fn parse_and_validate() -> Result<LoadedArgs> {
     let (cli, config, dirs) = parse_and_load_config()?;
@@ -1840,6 +1918,7 @@ fn parse_and_validate() -> Result<LoadedArgs> {
     // provider is validating it, so it shares the one `?` with the other
     // merged values.
     let (dup, signals) = validate_settings(&settings)
+        .and_then(|()| validate_plan_gates(&cli, &settings))
         .and_then(|()| resolve_triage_provider(config.duplicates.triage.provider.as_deref()))
         .map(|provider| DupSettings::resolve(&cli, &config, provider))
         .and_then(|dup| validate_merged_values(epsilon, jobs, &dup, try_weight).map(|()| dup))
@@ -1877,9 +1956,19 @@ struct Settings {
     missing_policy: MissingCoveragePolicy,
     fail_above: bool,
     fail_regression: bool,
+    /// Dormant without `--base`, so a config can hold it for every run.
+    fail_changed: bool,
     show_unchanged: bool,
     uncovered_hints: bool,
     sort_order: SortOrder,
+}
+
+/// `--fail-changed`, dormant without `--base` so a config can hold it.
+fn changed_gate(
+    cli: &Cli,
+    config: Option<bool>,
+) -> bool {
+    cli.base.is_some() && resolve_bool(cli.fail_changed, config)
 }
 
 fn resolve_settings(
@@ -1897,6 +1986,7 @@ fn resolve_settings(
         missing_policy: resolve_missing(cli.missing, config.missing),
         fail_above: resolve_bool(cli.fail_above, config.fail_above),
         fail_regression: resolve_bool(cli.fail_regression, config.fail_regression),
+        fail_changed: changed_gate(cli, config.fail_changed),
         show_unchanged: resolve_bool(cli.show_unchanged, config.show_unchanged),
         // Config-only knob: deliberately no CLI flag, so there is no CLI side
         // to resolve against.
@@ -1905,7 +1995,114 @@ fn resolve_settings(
     }
 }
 
-fn run() -> Result<ExitCode> {
+/// The functions a `--base` run touches, before they have scores.
+struct Selection {
+    files: ChangedFiles,
+    touched: Vec<Touched>,
+}
+
+/// Compare the analyzed sources with `--base`, or `None` without it. Scoring
+/// consumes the functions, so this comes first.
+fn select_changed(
+    cli: &Cli,
+    sources: &AnalyzedSources,
+) -> Result<Option<Selection>> {
+    let Some(rev) = &cli.base else {
+        return Ok(None);
+    };
+    let dir = changed::repository_dir(workspace_root(&sources.roots), &cli.path)?;
+    let files = changed::compare(&dir, rev, &sources.files, &sources.failed)?;
+    let touched = files.touched(&sources.fns);
+    Ok(Some(Selection { files, touched }))
+}
+
+/// What a run reads before it scores anything.
+struct Inputs {
+    sources: AnalyzedSources,
+    selection: Option<Selection>,
+    coverage: HashMap<PathBuf, FileCoverage>,
+}
+
+/// Analyze the sources, compare them with `--base` and read the coverage.
+fn read_inputs(
+    cli: &Cli,
+    exclude: &Excludes,
+    knobs: &AnalysisKnobs,
+) -> Result<Inputs> {
+    let pb = spinner("Analyzing source files…");
+    let sources = analyze_sources(cli.workspace, &cli.package, &cli.path, exclude, knobs)?;
+    pb.set_message("Parsing coverage report…");
+    pb.suspend(|| warn_unmatched_excludes(exclude, &sources.user_globs_matched, &sources.roots));
+    let selection = select_changed(cli, &sources)?;
+    let coverage = load_coverage(cli.lcov.as_ref())?;
+    pb.finish_and_clear();
+    Ok(Inputs {
+        sources,
+        selection,
+        coverage,
+    })
+}
+
+/// Write the coverage plan in place of a report. Only a proven pass exits 0.
+fn write_plan(
+    args: &LoadedArgs,
+    sources: &AnalyzedSources,
+    selection: &Selection,
+) -> Result<ExitCode> {
+    let LoadedArgs {
+        cli,
+        config,
+        settings,
+        knobs,
+        ..
+    } = args;
+    let rules = Rules {
+        threshold: settings.threshold,
+        missing: settings.missing_policy,
+        allow: &AllowSet::compile(&[&config.allow[..], &cli.allow].concat())?,
+    };
+    let plan = Plan::new(&selection.touched, rules, |file| {
+        crate_of(file, &sources.members)
+    });
+    let presentation = Presentation {
+        summary: false,
+        links: None,
+        cwd: &knobs.cwd,
+        workspace_root: workspace_root(&sources.roots),
+    };
+    let mut out = prepare_output(cli.output.as_ref())?;
+    if matches!(cli.format, FormatArg::Json) {
+        plan.write_json(&selection.files, &presentation, out.as_mut())
+    } else {
+        plan.write_human(&selection.files, &presentation, out.as_mut())
+            .map_err(Into::into)
+    }
+    .and_then(|()| Ok(out.flush()?))
+    .context("writing the coverage plan")?;
+    Ok(ExitCode::from(u8::from(plan.decision() != Outcome::Pass)))
+}
+
+/// Read the inputs, then write the coverage plan or the report.
+fn execute() -> Result<ExitCode> {
+    let args = parse_and_validate()?;
+    let exclude = effective_excludes(
+        args.cli.no_default_excludes,
+        args.config.default_excludes.clone(),
+        args.config.exclude.clone(),
+        args.cli.exclude.clone(),
+    );
+    let inputs = read_inputs(&args.cli, &exclude, &args.knobs)?;
+    match &inputs.selection {
+        Some(selection) if args.cli.coverage_plan => write_plan(&args, &inputs.sources, selection),
+        _ => run(args, inputs),
+    }
+}
+
+/// Score the inputs, write the report and evaluate the gates.
+fn run(
+    args: LoadedArgs,
+    inputs: Inputs,
+) -> Result<ExitCode> {
     let LoadedArgs {
         cli,
         config,
@@ -1914,52 +2111,31 @@ fn run() -> Result<ExitCode> {
         epsilon,
         knobs,
         signals,
-    } = parse_and_validate()?;
-
-    let effective_exclude = effective_excludes(
-        cli.no_default_excludes,
-        config.default_excludes,
-        config.exclude,
-        cli.exclude,
-    );
-    let mut effective_allow = config.allow;
-    effective_allow.extend(cli.allow);
-
-    // --- Analysis ---
-    let pb = spinner("Analyzing source files…");
-    let AnalyzedSources {
-        fns,
-        roots,
-        user_globs_matched,
-        members,
-        member_scope,
-        target,
-    } = analyze_sources(
-        cli.workspace,
-        &cli.package,
-        &cli.path,
-        &effective_exclude,
-        &knobs,
-    )?;
-
-    pb.set_message("Parsing coverage report…");
-    pb.suspend(|| warn_unmatched_excludes(&effective_exclude, &user_globs_matched, &roots));
-    let coverage = load_coverage(cli.lcov.as_ref())?;
-    pb.finish_and_clear();
+    } = args;
+    let Inputs {
+        sources,
+        selection,
+        coverage,
+    } = inputs;
 
     // --- Merge + filters ---
-    let mut merge_result = merge(fns, coverage, settings.missing_policy);
-    warn_scope_mismatch(merge_result.diagnostics.as_ref());
-    assign_crate_names(&mut merge_result.entries, &members);
-    let allow = AllowSet::compile(&effective_allow)?;
-    let workspace_root = workspace_root(&roots);
+    let mut scored = score_functions(sources.fns, coverage, settings.missing_policy);
+    warn_scope_mismatch(scored.diagnostics.as_ref());
+    assign_crate_names(scored.rows.iter_mut().flatten(), &sources.members);
+    let allow = AllowSet::compile(&[config.allow, cli.allow].concat())?;
+    let judged = selection.map(|Selection { files, touched }| {
+        let judged = changed::judge(&touched, &scored.rows, &allow, settings.threshold);
+        (files, judged)
+    });
+    let merge_result = scored.into_result();
+    let workspace_root = workspace_root(&sources.roots);
     let raw = load_report_baseline(
         cli.baseline.as_ref(),
         workspace_root,
         knobs.try_weight,
         signals.enabled,
     )?;
-    let scope = CargoScope::new(&roots, member_scope);
+    let scope = CargoScope::new(&sources.roots, sources.member_scope);
     let analysis = run::Analysis {
         entries: merge_result.entries,
         diagnostics: merge_result.diagnostics,
@@ -1969,13 +2145,24 @@ fn run() -> Result<ExitCode> {
     };
     let baseline = raw.map(|raw| BaselineFilter::new(analysis.scope, &allow).prepare(raw));
 
-    let mut out = prepare_output(cli.output.as_ref())?;
     let links = resolve_source_links(cli.repo_url, cli.commit_ref, &knobs.cwd, workspace_root);
+    let presentation = Presentation {
+        summary: cli.summary,
+        links: links.as_ref(),
+        cwd: &knobs.cwd,
+        workspace_root,
+    };
+    let section = judged
+        .as_ref()
+        .map(|(files, judged)| ChangedSection::new(files, judged, presentation))
+        .transpose()?;
+    let sections: Vec<&dyn Section> = section.iter().map(|section| section as _).collect();
+    let mut out = prepare_output(cli.output.as_ref())?;
     let duplicates = duplicate_section(
         &dup,
-        &roots,
+        &sources.roots,
         cli.format.into(),
-        target.as_deref(),
+        sources.target.as_deref(),
         baseline.as_ref().map(PreparedBaseline::as_baseline),
     );
     let report = run::Settings {
@@ -1998,14 +2185,14 @@ fn run() -> Result<ExitCode> {
         workspace_root,
         pr_comment_marker: None,
         repo_prefix: None,
-        fail_sections: false,
+        fail_sections: settings.fail_changed,
     };
     let outcome = run::run(
         &cargo_crap::tool::CARGO_CRAP,
         &report,
         analysis,
         baseline.as_ref(),
-        &[],
+        &sections,
         &duplicates.render_extras(knobs.try_weight),
         out.as_mut(),
     )?;

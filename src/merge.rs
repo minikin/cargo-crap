@@ -48,16 +48,49 @@ pub struct MergeResult {
 
 /// Merge complexity and coverage data into a sorted [`MergeResult`]
 /// (entries ranked highest score first).
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "callers always have a fresh HashMap they don't reuse; taking by value matches the consuming pipeline and avoids `&cov` boilerplate at every call site"
-)]
 #[must_use]
 pub fn merge(
     complexity: Vec<FunctionComplexity>,
     coverage: HashMap<PathBuf, FileCoverage>,
     policy: MissingCoveragePolicy,
 ) -> MergeResult {
+    score_functions(complexity, coverage, policy).into_result()
+}
+
+/// Output of [`score_functions`].
+pub struct ScoredFunctions {
+    /// One slot per input function, in input order: its row, or `None` when
+    /// [`MissingCoveragePolicy::Skip`] dropped it. Two functions can share a
+    /// file, a name and a line, so only the position identifies one.
+    pub rows: Vec<Option<CrapEntry>>,
+    /// See [`MergeResult::diagnostics`].
+    pub diagnostics: Option<ScopeDiagnostics>,
+}
+
+impl ScoredFunctions {
+    /// The kept rows, ranked highest score first.
+    #[must_use]
+    pub fn into_result(self) -> MergeResult {
+        let mut entries: Vec<CrapEntry> = self.rows.into_iter().flatten().collect();
+        sort_entries(&mut entries, SortOrder::Crap);
+        MergeResult {
+            entries,
+            diagnostics: self.diagnostics,
+        }
+    }
+}
+
+/// Score each function against the coverage of its span.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "callers always have a fresh HashMap they don't reuse; taking by value matches the consuming pipeline and avoids `&cov` boilerplate at every call site"
+)]
+#[must_use]
+pub fn score_functions(
+    complexity: Vec<FunctionComplexity>,
+    coverage: HashMap<PathBuf, FileCoverage>,
+    policy: MissingCoveragePolicy,
+) -> ScoredFunctions {
     let sources: Vec<_> = complexity
         .iter()
         .map(|f| f.file.as_path())
@@ -73,9 +106,9 @@ pub fn merge(
 
     let (groups, source_groups) = group_coverage(sources, assignment.bindings, &values);
 
-    let mut entries: Vec<CrapEntry> = complexity
+    let rows = complexity
         .into_iter()
-        .filter_map(|fc| {
+        .map(|fc| {
             let hit = source_groups.get(&fc.file).map(|key| &groups[key]);
             let cov = hit.and_then(|data| data.coverage_in_span(fc.start_line, fc.end_line));
             let uncovered = hit
@@ -106,12 +139,7 @@ pub fn merge(
         })
         .collect();
 
-    sort_entries(&mut entries, SortOrder::Crap);
-
-    MergeResult {
-        entries,
-        diagnostics,
-    }
+    ScoredFunctions { rows, diagnostics }
 }
 
 /// Several source files may claim one suffix. Each group's hit map is summed

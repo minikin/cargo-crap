@@ -349,9 +349,24 @@ pub(crate) fn render_json(
         duplicate_groups,
         try_weight: recorded_try_weight(opts.try_weight),
     };
-    serde_json::to_writer_pretty(&mut *out, &envelope)?;
+    let report = Report {
+        envelope,
+        changed: opts.changed,
+    };
+    serde_json::to_writer_pretty(&mut *out, &report)?;
     out.write_all(b"\n")?;
     Ok(())
+}
+
+/// An absolute report as written: the envelope, then the `changed` object of
+/// a `--base` run. [`Envelope`] is also the baseline reader's input, which
+/// ignores that object, so it is not one of its fields.
+#[derive(serde::Serialize)]
+struct Report<'a> {
+    #[serde(flatten)]
+    envelope: Envelope,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changed: Option<&'a RawValue>,
 }
 
 pub(crate) fn render_delta_json(
@@ -378,6 +393,8 @@ pub(crate) fn render_delta_json(
         untriaged_groups: Option<usize>,
         #[serde(skip_serializing_if = "Option::is_none")]
         try_weight: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        changed: Option<&'a RawValue>,
     }
     let rows = delta_rows_without_fingerprints(&report.entries);
     let duplicate_groups = wire_delta_groups(opts);
@@ -393,6 +410,7 @@ pub(crate) fn render_delta_json(
             untriaged_groups: recorded_untriaged(duplicate_groups.as_ref(), opts.untriaged),
             duplicate_groups,
             try_weight: recorded_try_weight(opts.try_weight),
+            changed: opts.changed,
         },
     )?;
     out.write_all(b"\n")?;
@@ -441,7 +459,8 @@ impl CraptsSelection {
     }
 }
 
-pub(crate) struct CraptsChangedSection {
+/// The `changed` object a front end's section supplies, with its failures.
+pub(crate) struct ChangedJson {
     pub(crate) raw: Box<RawValue>,
     pub(crate) failures: Option<usize>,
 }
@@ -456,37 +475,28 @@ fn ensure_json_object(
     Ok(())
 }
 
-pub(crate) fn extract_crapts_changed(
+/// The one section a JSON envelope has a slot for: `changed`.
+pub(crate) fn extract_changed(
     sections: &[&dyn Section],
     failures: &[Option<usize>],
-) -> Result<Option<CraptsChangedSection>> {
-    let mut changed: Option<CraptsChangedSection> = None;
+) -> Result<Option<ChangedJson>> {
+    let mut changed: Option<ChangedJson> = None;
     for (section, &count) in sections.iter().zip(failures) {
         let key = section.json_key();
         if key != "changed" {
-            bail!("crapts v1 JSON envelope has no section slot for {key:?}");
+            bail!("the JSON envelope has no section slot for {key:?}");
         }
         if changed.is_some() {
             bail!("duplicate JSON section key {key:?}");
         }
         let raw = section.json();
         ensure_json_object(key, &raw)?;
-        changed = Some(CraptsChangedSection {
+        changed = Some(ChangedJson {
             raw,
             failures: count,
         });
     }
     Ok(changed)
-}
-
-pub(crate) fn reject_cargo_crap_json_sections(sections: &[&dyn Section]) -> Result<()> {
-    if let Some(first) = sections.first() {
-        bail!(
-            "EnvelopeKind::CargoCrapV1 JSON envelope has no section slot for {:?}",
-            first.json_key()
-        );
-    }
-    Ok(())
 }
 
 pub(crate) struct CraptsJsonContext<'a> {
@@ -502,7 +512,7 @@ pub(crate) struct CraptsJsonContext<'a> {
     pub(crate) total: usize,
     pub(crate) crappy: usize,
     pub(crate) signal_regressions: Option<SignalRegressions>,
-    pub(crate) changed: Option<&'a CraptsChangedSection>,
+    pub(crate) changed: Option<&'a ChangedJson>,
     pub(crate) diagnostics: &'a ScopeDiagnostics,
 }
 
@@ -1716,14 +1726,12 @@ mod tests {
             placement: Placement::Lead,
             failures: Some(0),
         };
-        assert!(extract_crapts_changed(&[], &[]).unwrap().is_none());
-        let extracted = extract_crapts_changed(&[&valid], &[Some(0)])
-            .unwrap()
-            .unwrap();
+        assert!(extract_changed(&[], &[]).unwrap().is_none());
+        let extracted = extract_changed(&[&valid], &[Some(0)]).unwrap().unwrap();
         assert_eq!(extracted.raw.get(), valid.raw);
         assert_eq!(extracted.failures, Some(0));
 
-        let dup_err = extract_crapts_changed(&[&valid, &valid], &[Some(0), Some(0)])
+        let dup_err = extract_changed(&[&valid, &valid], &[Some(0), Some(0)])
             .err()
             .expect("duplicate changed must fail")
             .to_string();
@@ -1731,7 +1739,7 @@ mod tests {
 
         for key in ["entries", "extra"] {
             let bad_key = FixedSection { key, ..valid };
-            let err = extract_crapts_changed(&[&bad_key], &[Some(0)])
+            let err = extract_changed(&[&bad_key], &[Some(0)])
                 .err()
                 .expect("disallowed key must fail")
                 .to_string();
@@ -1740,21 +1748,12 @@ mod tests {
 
         for raw in ["[]", "null"] {
             let non_obj = FixedSection { raw, ..valid };
-            let err = extract_crapts_changed(&[&non_obj], &[Some(0)])
+            let err = extract_changed(&[&non_obj], &[Some(0)])
                 .err()
                 .expect("non-object changed must fail")
                 .to_string();
             assert!(err.contains("changed") && err.contains("object"), "{err}");
         }
-
-        reject_cargo_crap_json_sections(&[]).unwrap();
-        let closed_err = reject_cargo_crap_json_sections(&[&valid])
-            .unwrap_err()
-            .to_string();
-        assert!(
-            closed_err.contains("changed") && closed_err.contains("CargoCrapV1"),
-            "{closed_err}"
-        );
     }
 
     #[test]
@@ -1809,9 +1808,7 @@ mod tests {
             placement: Placement::Lead,
             failures: Some(0),
         };
-        let extracted = extract_crapts_changed(&[&valid], &[Some(0)])
-            .unwrap()
-            .unwrap();
+        let extracted = extract_changed(&[&valid], &[Some(0)]).unwrap().unwrap();
         let diag = empty_diagnostics();
         let tool = Tool {
             version: "0.2.3",

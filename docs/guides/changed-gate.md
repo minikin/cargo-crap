@@ -1,0 +1,136 @@
+# Changed-function gate
+
+*Since 0.12.0.* `--base` reports the functions a branch edits, and
+`--fail-changed` fails the run when one of them scores above `--threshold`.
+It needs the Git history and no stored baseline.
+
+```bash
+cargo llvm-cov --lcov --output-path lcov.info
+cargo crap --lcov lcov.info --base main --fail-changed
+```
+
+```text
+Changed functions against main (merge base 00208bdbf1de)
+Verdict  Function  Location        CC  Coverage  CRAP
+fail     parse     ./src/lib.rs:1  4   0.0%      20.0
+pass     render    ./src/lib.rs:8  1   100.0%    1.0
+1 of 2 touched functions score above 15.
+Skipped: 1 changed Rust file outside the analyzed scope.
+```
+
+The usual report follows. `--fail-above` scores the whole tree, so old code
+above the threshold fails it. `--fail-changed` leaves that code alone until
+someone edits it.
+
+## What counts as changed
+
+The working tree is compared with the merge base of the revision and `HEAD`,
+so commits that landed on `main` after the branch started do not count.
+Staged, unstaged and untracked edits do.
+
+A function is touched when an added or replaced line lies between its `fn`
+line and its closing brace, or when a line was deleted from inside it. An
+edit to a doc comment or an attribute above the `fn` line does not touch it.
+Every function of a new file is touched, and a renamed file touches only the
+functions edited in it.
+
+Test functions have no score and are never listed. A changed `.rs` file that
+the run does not analyze, because it is excluded, ignored or belongs to
+another package, is counted under Skipped and named in the JSON report.
+
+Only the repository that holds the workspace root, or `--path`, is compared.
+Edits inside a Git submodule, or in a workspace member that lives in another
+repository, are neither gated nor listed.
+
+## The rule
+
+A touched function fails when its score is above `--threshold`. It does not
+matter whether the edit made it worse: taking a function from 40 to 35 at
+threshold 30 still fails. This is stricter than `--fail-changed` in
+[crapts](../crapts/guides/changed-gate.md), which passes an edited function
+that was already above the threshold unless `fail-changed-over` is set.
+
+Functions matched by `--allow`, or dropped by `--missing skip`, are counted
+as not judged. `--top` and `--min` do not narrow the section.
+
+To use the gate on every run with a base, set it in the config. It has no
+effect without `--base`:
+
+```toml
+# .cargo-crap.toml
+fail-changed = true
+```
+
+`--fail-changed` combines with `--baseline --fail-regression`. Each gate
+trips on its own.
+
+## Skipping coverage runs
+
+A coverage run takes minutes, and often cannot change the verdict. The score
+of a function with complexity `c` lies between `c`, at full coverage, and
+`c² + c`, at none. At threshold 30, a function of complexity 5 always passes
+and one of complexity 31 always fails.
+
+`--coverage-plan` applies this to the touched functions and exits 0 only when
+all of them pass whatever their coverage:
+
+```bash
+cargo crap --base main --coverage-plan || {
+    cargo llvm-cov --workspace --lcov --output-path lcov.info
+    cargo crap --lcov lcov.info --base main --fail-changed
+}
+```
+
+```text
+Coverage plan against main (merge base 00208bdbf1de)
+Outcome         Function  Location         CC  CRAP range
+needs coverage  parse     ./src/lib.rs:25  6   6.0 to 42.0
+1 of 2 touched functions needs coverage.
+```
+
+| Decision | Exit | Meaning |
+|---|---|---|
+| `pass` | 0 | `--fail-changed` passes whatever the coverage |
+| `needs-coverage` | 1 | the coverage decides |
+| `fail` | 1 | `--fail-changed` fails whatever the coverage |
+
+An error exits 2, so the snippet above falls back to the full run then too.
+
+- The answer holds for a gate run on the same sources with the same `--base`,
+  `--threshold`, `--missing`, scope and allow patterns.
+- It speaks for `--fail-changed` alone. `fail-above` and `fail-regression` can
+  fail on functions the diff does not touch, so the plan refuses them.
+- A passing plan does not replace the tests. Run `cargo test` as usual.
+- Measure the whole workspace when coverage is needed. Coverage from
+  `cargo llvm-cov -p <crate>` can score a function higher or lower: tests of
+  another member may cover it, or another member may enable a feature that
+  compiles more lines into it.
+- Code for another platform, such as a `#[cfg(windows)]` module on a Linux
+  runner, has no coverage data on any run and scores as uncovered.
+  `--missing skip` leaves it out of the gate, with every other function that
+  has no coverage data. Pass it to the plan too.
+- cargo-crap never runs the coverage tool itself.
+
+## In CI
+
+The [GitHub Action](github-action.md#gating-only-the-changed-functions) runs
+the plan and the gate with `fail-changed: true`. In a workflow of your own,
+the merge base has to be in the clone, so fetch the full history:
+
+```yaml
+- uses: actions/checkout@v6
+  with:
+    fetch-depth: 0
+- run: cargo crap --lcov lcov.info --base "origin/$GITHUB_BASE_REF" --fail-changed
+```
+
+`--format github` adds one annotation per failing function, and
+`--format pr-comment` lists up to 25 touched functions, failures first.
+`shields` output does not change, and `sarif` refuses `--base`.
+
+## Errors
+
+A comparison that cannot be made exits 2 and leaves an existing `--output`
+file alone: an unknown revision, no Git worktree, a shallow clone without the
+merge base, an unresolved merge, or a changed file that does not parse. An
+unchanged file that does not parse is still only a warning.

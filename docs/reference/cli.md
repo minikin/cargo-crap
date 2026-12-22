@@ -25,6 +25,9 @@
 | `--fail-above`                                                   | off           | Exit 1 if a shown function exceeds `--threshold`.                    |
 | `--baseline <FILE>`                                              | none          | JSON from a previous `--format json` run; turns on delta mode.       |
 | `--fail-regression`                                              | off           | Exit 1 if a score or a gated signal regressed since `--baseline`.    |
+| `--base <REV>`                                                   | none          | Compare with the merge base of REV and HEAD; report edited functions. |
+| `--fail-changed`                                                 | off           | Exit 1 if a function edited since `--base` exceeds `--threshold`.    |
+| `--coverage-plan`                                                | off           | Report whether a coverage run can change the `--fail-changed` verdict. |
 | `--show-unchanged`                                               | off           | Also list `Unchanged` rows in `--baseline` mode.                     |
 | `--epsilon <VALUE>`                                              | `0.01`        | Tolerance of the regression detector.                                |
 | `--jobs <N>`                                                     | host CPUs     | Cap parallel source-file analysis at N threads.                      |
@@ -72,6 +75,21 @@ still cover every function. See
 exception: it counts only the rows `--top` and `--min` leave. With
 `[signals]` on, a gated signal that rose fails `--fail-regression` even
 where no score moved. See [Structural signals](../explanation/signals.md).
+
+`--base` compares the working tree, uncommitted and untracked edits
+included, with the merge base of the revision and `HEAD`, and puts the
+functions whose own lines changed ahead of the report. `--fail-changed`
+fails the run when one of them scores above `--threshold`. `--top` and
+`--min` do not narrow that section, `sarif` refuses `--base`, and
+`--fail-changed` needs it. See
+[Changed-function gate](../guides/changed-gate.md).
+
+`--coverage-plan` replaces the report with the answer to one question: can a
+coverage run change what `--fail-changed` says? It needs `--base`, writes
+`human` or `json`, and refuses `--lcov`, `--baseline`, `fail-above` and
+`fail-regression`. Options that shape the report, such as `--top`,
+`--summary` and `--duplicates`, have no effect on it. See
+[Skipping coverage runs](../guides/changed-gate.md#skipping-coverage-runs).
 
 `--summary` replaces the per-function table with the total, the crappy count
 and the worst offender. Under `--workspace` or `-p`/`--package` it prints

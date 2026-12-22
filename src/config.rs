@@ -26,6 +26,8 @@
 //! top = 20
 //! # Exit 1 when any score rises against --baseline.
 //! fail-regression = true
+//! # Exit 1 when a function changed since --base scores above the threshold.
+//! fail-changed = true
 //! # Regression-detector tolerance, and a cap on analysis threads.
 //! epsilon = 0.01
 //! jobs = 4
@@ -107,6 +109,10 @@ pub struct Config {
 
     /// Exit non-zero if any function regressed since `--baseline`.
     pub fail_regression: Option<bool>,
+
+    /// Exit non-zero if a function changed since `--base` scores above
+    /// `threshold`. Has no effect without `--base`.
+    pub fail_changed: Option<bool>,
 
     /// Maximum number of threads used by `analyze_tree` for parallel file
     /// analysis. `None` lets rayon size the pool to the host. Must be

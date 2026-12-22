@@ -151,7 +151,8 @@ pub(crate) fn bar(
 /// it replaces did, a weighted `?` operator keeps its fraction (`1.5` never
 /// reads as `1`), and float noise from a non-dyadic weight
 /// (`1.9999999999999998`) still reads as `2`.
-pub(crate) fn cc_display(cc: f64) -> String {
+#[must_use]
+pub fn cc_display(cc: f64) -> String {
     let shown = format!("{cc:.1}");
     match shown.strip_suffix(".0") {
         Some(whole) => whole.to_owned(),
@@ -443,7 +444,8 @@ pub(crate) fn delta_display(de: &DeltaEntry) -> String {
 
 /// `text` as a GFM code span safe inside a table cell: line breaks collapsed,
 /// `|` escaped, then [`fenced`].
-pub(crate) fn code_span(text: &str) -> String {
+#[must_use]
+pub fn code_span(text: &str) -> String {
     fenced(&text.replace('|', "\\|"))
 }
 

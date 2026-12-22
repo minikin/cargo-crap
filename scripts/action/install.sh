@@ -32,13 +32,7 @@ else
     # Checked before anything is unpacked, so a mismatch leaves nothing to run.
     verify_archive "$dir/$archive" "$dir/SHA256SUMS"
     case "$archive" in
-        *.zip)
-            if command -v unzip > /dev/null; then
-                unzip -q -o "$dir/$archive" -d "$dir"
-            else
-                tar xf "$dir/$archive" -C "$dir"
-            fi
-            ;;
+        *.zip) unpack_zip "$dir/$archive" "$dir" ;;
         *) tar xzf "$dir/$archive" -C "$dir" ;;
     esac
 fi

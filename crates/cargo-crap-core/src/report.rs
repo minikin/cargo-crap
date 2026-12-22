@@ -51,10 +51,10 @@ mod types;
 pub(crate) mod test_support;
 
 // Re-exports — the rest of the crate depends on these names being on `report`.
+pub use github::{gha_escape, gha_escape_property};
 pub(crate) use json::{
-    CraptsChangedSection, CraptsJsonContext, CraptsSelection, SignalRegressions,
-    extract_crapts_changed, reject_cargo_crap_json_sections, render_crapts_delta_json,
-    render_crapts_json,
+    ChangedJson, CraptsJsonContext, CraptsSelection, SignalRegressions, extract_changed,
+    render_crapts_delta_json, render_crapts_json,
 };
 pub use json::{Envelope, normalize_crapts_path};
 pub use links::SourceLinks;
@@ -62,7 +62,9 @@ pub use section::{Placement, Section, WriteResult};
 pub(crate) use summary::render_delta_summary_lines;
 pub use summary::{render_delta_counts, render_delta_summary, render_summary};
 pub use tool::{Schemas, Tool};
-pub use types::{display_width, output_width, set_color_enabled, with_color};
+pub use types::{
+    cc_display, code_span, display_width, output_width, set_color_enabled, with_color,
+};
 
 /// Output format for the report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,6 +228,9 @@ pub struct RenderOptions<'a> {
     /// written path is relative (spec 41). `None` writes paths as the walk
     /// found them.
     pub workspace_root: Option<&'a Path>,
+    /// The `changed` object of a `--base` run. Only the JSON renderers read
+    /// it, writing it byte for byte.
+    pub changed: Option<&'a serde_json::value::RawValue>,
 }
 
 /// The provider and model that judged the duplicate pairs.
@@ -263,6 +268,7 @@ impl<'a> RenderOptions<'a> {
             novelty: None,
             untriaged: 0,
             workspace_root: None,
+            changed: None,
         }
     }
 

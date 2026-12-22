@@ -24,6 +24,12 @@
 #                or `unset` to the file KEY_PROBE names, for a provider key
 #   submodule    the base commit holds a submodule nobody can fetch, the pull
 #                request removes it
+#   small-edit   the base commit holds the untested, complex `legacy`, the pull
+#                request edits the untested `fee` beside it
+#   uncover      as small-edit, and the pull request deletes the test that
+#                covered `legacy`
+#   add-untested the pull request adds the untested, complex `legacy`
+#   add-tested   the pull request adds `legacy` with a test covering all of it
 set -euo pipefail
 # shellcheck source-path=SCRIPTDIR source=isolated-git.sh
 source "$(dirname "${BASH_SOURCE[0]}")/isolated-git.sh"
@@ -98,6 +104,43 @@ pub fn $1(a: i32, b: i32) -> i32 {
     acc.max(0)
 }
 RUST
+}
+# Cyclomatic complexity 6: above CRAP 30 untested, below it tested.
+legacy() {
+    cat <<'RUST'
+pub fn legacy(n: u32) -> u32 {
+    if n > 50 {
+        5
+    } else if n > 40 {
+        4
+    } else if n > 30 {
+        3
+    } else if n > 20 {
+        2
+    } else if n > 10 {
+        1
+    } else {
+        0
+    }
+}
+RUST
+}
+legacy_test() {
+    cat <<'RUST'
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_step() {
+        for (n, want) in [(60, 5), (50, 4), (40, 3), (30, 2), (20, 1), (10, 0)] {
+            assert_eq!(super::legacy(n), want);
+        }
+    }
+}
+RUST
+}
+# Complexity 2: below CRAP 30 whatever its coverage.
+fee() {
+    printf 'pub fn fee(cents: u32) -> u32 {\n    if cents > 100 {\n        %s\n    } else {\n        0\n    }\n}\n' "$1"
 }
 # Five functions no two of which look alike, each named with `$1`.
 five() {
@@ -199,6 +242,14 @@ RUST
         mkdir -p vendor/gone
         git update-index --add --cacheinfo 160000,1111111111111111111111111111111111111111,vendor/gone
         ;;
+    small-edit)
+        legacy > src/legacy.rs && fee 5 > src/fee.rs
+        printf 'pub mod fee;\npub mod legacy;\n' >> src/lib.rs
+        ;;
+    uncover)
+        { legacy; legacy_test; } > src/legacy.rs && fee 5 > src/fee.rs
+        printf 'pub mod fee;\npub mod legacy;\n' >> src/lib.rs
+        ;;
 esac
 commit base
 case "$change" in
@@ -230,6 +281,10 @@ PY
     base-only) rm src/old.rs && sed -i.bak '/^pub mod old;$/d' src/lib.rs && rm src/lib.rs.bak ;;
     key-probe) sed -i.bak 's|/// Shipping in cents by parcel weight in grams.|/// Shipping in cents, by weight in grams.|' src/lib.rs && rm src/lib.rs.bak ;;
     submodule) git rm -q --cached vendor/gone && rm -rf vendor .gitmodules ;;
+    small-edit) fee 6 > src/fee.rs ;;
+    uncover) fee 6 > src/fee.rs && legacy > src/legacy.rs ;;
+    add-untested) legacy > src/legacy.rs && echo "pub mod legacy;" >> src/lib.rs ;;
+    add-tested) { legacy; legacy_test; } > src/legacy.rs && echo "pub mod legacy;" >> src/lib.rs ;;
     *) echo "unknown change: $change" >&2 && exit 1 ;;
 esac
 commit pr

@@ -35,6 +35,17 @@ download_url() {
     fi
 }
 
+# Unpack zip `$1` into directory `$2`. Not every Windows runner image has
+# `unzip`, and Git Bash's own `tar` is GNU tar, which cannot read a zip. The
+# one Windows ships can.
+unpack_zip() {
+    if command -v unzip > /dev/null; then
+        unzip -q -o "$1" -d "$2"
+    else
+        "$(cygpath -S)/tar.exe" -xf "$1" -C "$2"
+    fi
+}
+
 # The SHA-256 digest of file `$1`, in lowercase hex: `sha256sum` on Linux and
 # Git Bash, `shasum` on macOS.
 digest_of() {
@@ -116,6 +127,13 @@ boolean() {
 # Whether `$1` is a count: one or more digits.
 is_count() {
     [[ "$1" =~ ^[0-9]+$ ]]
+}
+
+# How many changed functions fail in JSON report `$1`, or nothing when it has
+# no `changed` section. cargo-crap writes the section on one line, and a
+# quote inside one of its strings is escaped, so only its own key matches.
+changed_failures() {
+    sed -n 's/^  "changed": {.*"counts":{"touched":[0-9]*,"fail":\([0-9]*\),.*/\1/p' "$1"
 }
 
 # Whether the path input `$1`, set to `$2`, is empty or names an existing
@@ -208,7 +226,8 @@ print("true" if "top" in config or "min" in config else "false")' "$1" || {
 owned_flag() {
     local word="$1" i c
     case "${word%%=*}" in
-        --lcov | --format | --output | --baseline | --commit-ref | --all-rows | --print-signal-regressions | --help | --version)
+        --lcov | --format | --output | --baseline | --commit-ref | --all-rows | --print-signal-regressions | \
+            --base | --fail-changed | --coverage-plan | --help | --version)
             echo "${word%%=*}"
             return 0
             ;;
@@ -225,6 +244,14 @@ owned_flag() {
                 esac
             done
             ;;
+    esac
+}
+
+# What to use in place of owned flag `$1`, when an input does its work.
+owned_flag_hint() {
+    case "$1" in
+        --base) echo ": use the base input" ;;
+        --fail-changed | --coverage-plan) echo ": use the fail-changed input" ;;
     esac
 }
 
@@ -252,7 +279,7 @@ partition_args() {
         shift
         owned="$(owned_flag "$word")"
         if [ -n "$owned" ]; then
-            echo "::error::args: $owned is set by the Action" >&2
+            echo "::error::args: $owned is set by the Action$(owned_flag_hint "$owned")" >&2
             return 1
         fi
         case "$word" in
