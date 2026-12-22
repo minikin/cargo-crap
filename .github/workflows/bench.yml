@@ -15,6 +15,9 @@ on:
 permissions:
   contents: read
 
+env:
+  BENCH_DIR: /home/runner/bench
+
 concurrency:
   group: bench-${{ github.ref }}
   cancel-in-progress: true
@@ -60,5 +63,5 @@ jobs:
         with:
           name: bench-${{ matrix.project }}
           path: |
-            target/bench/${{ matrix.project }}/replay.json
-            target/bench/${{ matrix.project }}/time.json
+            ${{ env.BENCH_DIR }}/${{ matrix.project }}/replay.json
+            ${{ env.BENCH_DIR }}/${{ matrix.project }}/time.json

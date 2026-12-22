@@ -19,6 +19,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -28,6 +29,9 @@ RESULTS = HERE / "results"
 PROJECTS = json.loads((HERE / "projects.json").read_text())
 THRESHOLDS = (30, 15)
 MODES = ("cold", "cached")
+# Never inside this repository: Cargo would take a checkout there for a member
+# of this workspace, and cargo-crap would read this project's config.
+WORK = Path(os.environ.get("BENCH_DIR") or Path(tempfile.gettempdir()) / "cargo-crap-bench")
 
 
 def git(repo, *args, check=True):
@@ -151,7 +155,10 @@ def replay(name, work):
         rows.append(row)
     save(work / name / "replay.json", {"repo": listed["repo"], "pulls": rows})
     skipped = sum(r["decision"]["30"] == "pass" for r in rows)
-    print(f"{name}: {skipped} of {len(rows)} pull requests need no coverage run")
+    errors = sum(r["decision"]["30"] == "error" for r in rows)
+    print(f"{name}: {skipped} of {len(rows)} pull requests need no coverage run, {errors} errors")
+    # A few old heads may not resolve any more. More than that is a broken run.
+    return 1 if errors * 10 > len(rows) else 0
 
 
 def failed_tests(output):
@@ -355,7 +362,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("command", choices=("pulls", "replay", "time", "report"))
     parser.add_argument("project", nargs="?", choices=PROJECTS)
-    parser.add_argument("--work", type=Path, default=ROOT / "target/bench")
+    parser.add_argument("--work", type=Path, default=WORK)
     parser.add_argument("--pulls", type=int, default=100, help="pull requests to replay")
     parser.add_argument("--runs", type=int, default=10, help="pull requests to time")
     parser.add_argument("--minutes", type=int, default=300, help="start no run after this")
@@ -366,10 +373,12 @@ def main():
     if not args.project:
         parser.error("name a project")
     work = args.work.resolve()
+    if work.is_relative_to(ROOT):
+        parser.error(f"--work must be outside {ROOT}")
     if args.command == "pulls":
         pulls(args.project, work, args.pulls)
     elif args.command == "replay":
-        replay(args.project, work)
+        return replay(args.project, work)
     else:
         return timing(args.project, work, args.runs, args.minutes)
     return 0

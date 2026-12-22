@@ -131,7 +131,8 @@ action-test:
 
 # Measure how much time the coverage plan saves on another project's merged
 # pull requests (docs/benchmarks.md): just bench fd. Needs `gh`, and minutes
-# to hours. Results land in target/bench/<project>.
+# to hours. Results land in $BENCH_DIR, or cargo-crap-bench in the temporary
+# directory.
 bench PROJECT RUNS="10":
     cargo build --release
     python3 scripts/bench/bench.py pulls "$PROJECT"
