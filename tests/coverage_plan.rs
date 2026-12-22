@@ -215,11 +215,94 @@ fn the_json_plan_is_versioned_and_names_crates() {
             "worst": 20.0,
             "crate": "one",
             "outcome": "needs-coverage",
+            "change": "new",
+            "base_cyclomatic": null,
         }])
     );
     assert_eq!(
         document["counts"],
         json!({"touched": 1, "pass": 0, "needs_coverage": 1, "fail": 0, "allowed": 0})
+    );
+}
+
+/// `change` and `base_cyclomatic` of each entry, by function name.
+fn base_sides(repo: &Repo) -> Vec<(String, String, Option<f64>)> {
+    let document = plan(repo, &["--format", "json"]).json();
+    let schema = schemas::compile("schemas/coverage-plan-v1.json");
+    assert!(schema.is_valid(&document), "{document:#}");
+    document["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| {
+            let text = |key: &str| entry[key].as_str().expect("a string").to_owned();
+            (
+                text("function"),
+                text("change"),
+                entry["base_cyclomatic"].as_f64(),
+            )
+        })
+        .collect()
+}
+
+/// A repository whose base holds `source` in `src/old.rs`.
+fn based_on(source: &str) -> Repo {
+    Repo::with(&[(LIB, "mod old;\n"), ("src/old.rs", source)])
+}
+
+#[test]
+fn an_entry_tells_a_new_function_from_an_edited_one() {
+    const OLD: &str = "src/old.rs";
+    let old = function("old", 20);
+    let grown = function("old", 21);
+    let in_module = |name: &str, source: &str| format!("mod {name} {{\n{source}}}\n");
+    let new = |name: &str| (name.to_owned(), "new".to_owned(), None);
+    let edited = ("old".to_owned(), "edited".to_owned(), Some(20.0));
+
+    let repo = based_on(&old);
+    repo.append(OLD, &function("a", 16));
+    assert_eq!(base_sides(&repo), [new("a")], "appended");
+
+    let repo = based_on(&old);
+    repo.write(OLD, &grown);
+    assert_eq!(base_sides(&repo), std::slice::from_ref(&edited), "edited");
+
+    let repo = based_on(&old);
+    repo.write(OLD, &function("renamed", 20));
+    assert_eq!(base_sides(&repo), [new("renamed")], "renamed");
+
+    let repo = based_on(&format!("{old}{}", function("stays", 1)));
+    repo.write(OLD, &function("stays", 1));
+    repo.write("src/other.rs", &old);
+    assert_eq!(base_sides(&repo), [new("old")], "moved to another file");
+
+    let repo = based_on(&old);
+    repo.write(LIB, "mod moved;\n");
+    repo.git(&["mv", OLD, "src/moved.rs"]);
+    repo.write("src/moved.rs", &grown);
+    assert_eq!(base_sides(&repo), [edited], "file renamed");
+
+    let repo = based_on(&format!("{}{}", in_module("a", &old), in_module("b", &old)));
+    repo.write(OLD, &grown);
+    assert_eq!(base_sides(&repo), [new("old")], "two at the base");
+
+    let repo = based_on(&old);
+    repo.write(OLD, &format!("{grown}{}", in_module("a", &old)));
+    assert_eq!(base_sides(&repo), [new("old"), new("old")], "two now");
+
+    let repo = based_on("fn broken() {");
+    repo.write(OLD, &old);
+    assert_eq!(base_sides(&repo), [new("old")], "unparsable base");
+}
+
+#[test]
+fn the_base_complexity_uses_the_configured_try_weight() {
+    let source = "pub fn old() -> Option<i32> {\n    f()?;\n    f()?;\n    f()\n}\n";
+    let repo = Repo::with(&[(LIB, source), (".cargo-crap.toml", "try-weight = 0.5\n")]);
+    repo.write(LIB, &source.replacen("f()?", "f()?;\n    f()?", 1));
+    assert_eq!(
+        base_sides(&repo),
+        [("old".to_owned(), "edited".to_owned(), Some(2.0))]
     );
 }
 

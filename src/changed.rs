@@ -2,14 +2,15 @@
 //! with the merge base of a revision and `HEAD`, and every analyzed function
 //! whose own lines the diff touches is selected and judged.
 //!
-//! Only the head side is read. The rule asks whether a touched function
-//! scores above the threshold, not whether it got worse.
+//! The gate reads only the head side. Its rule asks whether a touched
+//! function scores above the threshold, not whether it got worse. The JSON
+//! coverage plan (spec 64) also reads the base side, for its readers.
 
 pub(crate) mod section;
 
 pub use section::{ChangedSection, PR_COMMENT_ROWS, Presentation};
 
-use crate::complexity::FunctionComplexity;
+use crate::complexity::{FunctionComplexity, analyze_source};
 use crate::entry::CrapEntry;
 use crate::filter::AllowSet;
 use crate::score::Severity;
@@ -69,6 +70,9 @@ pub struct ChangedFiles {
     /// The zero-context hunks of each file, keyed by the path the walk gave
     /// it. One hunk covers the whole of a new file.
     edits: HashMap<PathBuf, Vec<Hunk>>,
+    /// Where each of those files was at the merge base, relative to the
+    /// repository root. A new file has no entry.
+    base_paths: HashMap<PathBuf, PathBuf>,
     /// Changed `.rs` files the walk did not cover, relative to the
     /// repository root with forward slashes, sorted.
     pub skipped: Vec<String>,
@@ -142,6 +146,7 @@ pub fn compare(
         .collect();
     let mut blobs = repo.blobs();
     let mut edits = HashMap::new();
+    let mut base_paths = HashMap::new();
     let mut skipped = Vec::new();
     for change in &changes {
         let Some(head) = rust_side(change) else {
@@ -161,13 +166,84 @@ pub fn compare(
             .hunks(&comparison.merge_base, change)
             .map_err(base_error)?;
         edits.insert(file.clone(), hunks);
+        if let Some(old) = change.old.as_ref().filter(|side| side.mode.is_regular()) {
+            base_paths.insert(file.clone(), old.path.clone());
+        }
     }
     skipped.sort();
     Ok(ChangedFiles {
         comparison,
         edits,
+        base_paths,
         skipped,
     })
+}
+
+/// The complexity each touched function had at the merge base, by position.
+/// A function is there only when its file and full name are unchanged and the
+/// name occurs once on each side, so a match is never a guess. A base file
+/// that does not parse matches nothing. `functions` are all the analyzed
+/// functions of the head side.
+///
+/// # Errors
+///
+/// When Git cannot read a base file.
+pub fn base_complexities(
+    dir: &Path,
+    files: &ChangedFiles,
+    functions: &[FunctionComplexity],
+    touched: &[Touched],
+    try_weight: f64,
+) -> Result<HashMap<usize, f64>> {
+    let repo = Repo::open(dir).map_err(base_error)?;
+    let mut blobs = repo.blobs();
+    let mut by_file: HashMap<&Path, Vec<&Touched>> = HashMap::new();
+    for one in touched {
+        by_file.entry(&one.function.file).or_default().push(one);
+    }
+    let mut found = HashMap::new();
+    for (file, touched) in by_file {
+        let Some(old) = files.base_paths.get(file) else {
+            continue;
+        };
+        let source = blobs
+            .read(&files.comparison.merge_base, old)
+            .map_err(base_error)?;
+        let base = base_functions(file, source, try_weight);
+        let base = only_by_name(&base);
+        let head = only_by_name(functions.iter().filter(|function| function.file == file));
+        found.extend(touched.iter().filter_map(|one| {
+            let name = one.function.name.as_str();
+            head.get(name)?.as_ref()?;
+            Some((one.position, base.get(name)?.as_ref()?.cyclomatic))
+        }));
+    }
+    Ok(found)
+}
+
+fn base_functions(
+    file: &Path,
+    source: Vec<u8>,
+    try_weight: f64,
+) -> Vec<FunctionComplexity> {
+    String::from_utf8(source)
+        .ok()
+        .and_then(|source| analyze_source(file, &source, try_weight).ok())
+        .unwrap_or_default()
+}
+
+/// Each name's function, or `None` where several share the name.
+fn only_by_name<'f>(
+    functions: impl IntoIterator<Item = &'f FunctionComplexity>
+) -> HashMap<&'f str, Option<&'f FunctionComplexity>> {
+    let mut by_name = HashMap::new();
+    for function in functions {
+        by_name
+            .entry(function.name.as_str())
+            .and_modify(|only| *only = None)
+            .or_insert(Some(function));
+    }
+    by_name
 }
 
 fn resolve(
@@ -532,6 +608,7 @@ mod tests {
                     head: id,
                     dirty: false,
                 },
+                base_paths: HashMap::new(),
                 edits: HashMap::from([("a.rs".into(), hunks.clone())]),
                 skipped: Vec::new(),
             };

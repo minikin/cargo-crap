@@ -1997,6 +1997,8 @@ fn resolve_settings(
 
 /// The functions a `--base` run touches, before they have scores.
 struct Selection {
+    /// The directory whose repository was compared.
+    dir: PathBuf,
     files: ChangedFiles,
     touched: Vec<Touched>,
 }
@@ -2013,7 +2015,11 @@ fn select_changed(
     let dir = changed::repository_dir(workspace_root(&sources.roots), &cli.path)?;
     let files = changed::compare(&dir, rev, &sources.files, &sources.failed)?;
     let touched = files.touched(&sources.fns);
-    Ok(Some(Selection { files, touched }))
+    Ok(Some(Selection {
+        dir,
+        files,
+        touched,
+    }))
 }
 
 /// What a run reads before it scores anything.
@@ -2061,7 +2067,20 @@ fn write_plan(
         missing: settings.missing_policy,
         allow: &AllowSet::compile(&[&config.allow[..], &cli.allow].concat())?,
     };
-    let plan = Plan::new(&selection.touched, rules, |file| {
+    let json = matches!(cli.format, FormatArg::Json);
+    // Only the JSON plan shows the base side.
+    let bases = if json {
+        changed::base_complexities(
+            &selection.dir,
+            &selection.files,
+            &sources.fns,
+            &selection.touched,
+            knobs.try_weight,
+        )?
+    } else {
+        HashMap::new()
+    };
+    let plan = Plan::new(&selection.touched, rules, &bases, |file| {
         crate_of(file, &sources.members)
     });
     let presentation = Presentation {
@@ -2071,7 +2090,7 @@ fn write_plan(
         workspace_root: workspace_root(&sources.roots),
     };
     let mut out = prepare_output(cli.output.as_ref())?;
-    if matches!(cli.format, FormatArg::Json) {
+    if json {
         plan.write_json(&selection.files, &presentation, out.as_mut())
     } else {
         plan.write_human(&selection.files, &presentation, out.as_mut())
@@ -2123,7 +2142,7 @@ fn run(
     warn_scope_mismatch(scored.diagnostics.as_ref());
     assign_crate_names(scored.rows.iter_mut().flatten(), &sources.members);
     let allow = AllowSet::compile(&[config.allow, cli.allow].concat())?;
-    let judged = selection.map(|Selection { files, touched }| {
+    let judged = selection.map(|Selection { files, touched, .. }| {
         let judged = changed::judge(&touched, &scored.rows, &allow, settings.threshold);
         (files, judged)
     });

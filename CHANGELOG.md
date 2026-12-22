@@ -28,7 +28,8 @@ cannot matter. The release uses `cargo-crap-core` 0.4.0.
   the verdict of `--fail-changed`, from complexity alone. It exits 0 only when
   every touched function passes whatever its coverage, so a script can skip
   the instrumented test run. `--format json` follows
-  `schemas/coverage-plan-v1.json`.
+  `schemas/coverage-plan-v1.json`. Its entries also say whether a function is
+  `new` or `edited` and give its complexity at the merge base.
 - The GitHub Action takes `fail-changed: true`, which gates the functions a
   pull request edits. It runs the tests at most once, and not at all when
   coverage cannot change a passing verdict. It takes the place of the

@@ -96,6 +96,19 @@ needs coverage  parse     ./src/lib.rs:25  6   6.0 to 42.0
 
 An error exits 2, so the snippet above falls back to the full run then too.
 
+`--format json` gives the decision as `decision` and each touched function in
+`entries`. Two fields there compare the function with the merge base, for a
+gate that treats old code differently from new code:
+
+- `change` is `edited` when the same file held exactly one function of the same
+  name, and still does. A file Git reports as renamed is the same file.
+  Everything else is `new`, so a function that was only renamed, or moved to
+  another file, is `new` too.
+- `base_cyclomatic` is the complexity of an `edited` function at the merge
+  base, and `null` for a `new` one.
+
+Neither changes the decision, an outcome or the exit code.
+
 - The answer holds for a gate run on the same sources with the same `--base`,
   `--threshold`, `--missing`, scope and allow patterns.
 - It speaks for `--fail-changed` alone. `fail-above` and `fail-regression` can

@@ -60,7 +60,17 @@
     },
     "Entry": {
       "type": "object",
-      "required": ["file", "function", "line", "cyclomatic", "best", "worst", "outcome"],
+      "required": [
+        "file",
+        "function",
+        "line",
+        "cyclomatic",
+        "best",
+        "worst",
+        "outcome",
+        "change",
+        "base_cyclomatic"
+      ],
       "additionalProperties": false,
       "properties": {
         "file": { "type": "string", "description": "Source file, spelled as in a report's entries." },
@@ -70,7 +80,16 @@
         "best": { "type": "number", "description": "The CRAP score at 100% coverage." },
         "worst": { "type": "number", "description": "The CRAP score at 0% coverage." },
         "crate": { "type": "string", "description": "The owning workspace member, in workspace mode." },
-        "outcome": { "$ref": "#/definitions/Outcome" }
+        "outcome": { "$ref": "#/definitions/Outcome" },
+        "change": {
+          "enum": ["new", "edited"],
+          "description": "`edited` when the merge base has exactly one function of this full name in this file, and the file now has exactly one. A file Git reports as renamed is the same file. Everything else is `new`. `new` does not mean written in this change: it includes functions that were renamed, moved to another file, or could not be matched with certainty."
+        },
+        "base_cyclomatic": {
+          "type": ["number", "null"],
+          "minimum": 1,
+          "description": "Its complexity at the merge base, or null when `change` is `new`."
+        }
       }
     }
   }
