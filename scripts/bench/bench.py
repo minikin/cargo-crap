@@ -29,6 +29,10 @@ RESULTS = HERE / "results"
 PROJECTS = json.loads((HERE / "projects.json").read_text())
 THRESHOLDS = (30, 15)
 MODES = ("cold", "cached")
+# One Rust for every project, not the one each pins. Later versions of Cargo
+# moved the build directory's files, and the tests of older fd and ripgrep
+# commits then fail at once, because they cannot find the program they test.
+TOOLCHAIN = os.environ.get("BENCH_TOOLCHAIN", "1.96.0")
 SETUPS = ("own-step", "one-step")
 # Never inside this repository: Cargo would take a checkout there for a member
 # of this workspace, and cargo-crap would read this project's config.
@@ -74,7 +78,7 @@ def pulls(name, work, count):
     served = {line.split("\t")[1] for line in
               git(repo, "ls-remote", "origin", "refs/pull/*/head").splitlines()}
     found = []
-    for page in range(1, 11):
+    for page in range(1, 21):
         listing = json.loads(
             subprocess.check_output(
                 ["gh", "api", "-X", "GET", f"repos/{slug}/pulls", "-f", "state=closed",
@@ -94,7 +98,8 @@ def pulls(name, work, count):
             changed = git(repo, "diff", "--name-only", f"{base}...{head}", check=False)
             if changed and any(f.endswith(".rs") for f in changed.splitlines()):
                 found.append({"number": pull["number"], "head": head, "base": base})
-        if len(found) >= count or len(listing) < 100:
+        # A page can hold fewer than it was asked for with more to come.
+        if len(found) >= count or not listing:
             break
     save(work / name / "pulls.json", {"repo": slug, "pulls": found[:count]})
     print(f"{name}: {len(found[:count])} merged pull requests that touch Rust files")
@@ -113,8 +118,7 @@ def environment(work, name):
         CARGO_TARGET_DIR=str(work / name / "target"),
         CARGO_INCREMENTAL="0",
         CARGO_TERM_COLOR="never",
-        # Not the toolchain a project pins: every one is measured with the same.
-        RUSTUP_TOOLCHAIN=os.environ.get("BENCH_TOOLCHAIN", "stable"),
+        RUSTUP_TOOLCHAIN=TOOLCHAIN,
     )
     return env
 
@@ -261,7 +265,7 @@ def machine():
                     for line in Path("/proc/cpuinfo").read_text().splitlines()
                     if line.startswith("model name")), "")
     versions = [subprocess.run(c, capture_output=True, text=True, check=False).stdout.strip()
-                for c in (["rustc", "+stable", "--version"], ["cargo", "llvm-cov", "--version"])]
+                for c in (["rustc", f"+{TOOLCHAIN}", "--version"], ["cargo", "llvm-cov", "--version"])]
     return {"system": platform.platform(), "cpu": cpu, "cores": os.cpu_count(),
             "rust": versions[0], "llvm_cov": versions[1]}
 
@@ -274,6 +278,8 @@ def spaced(pulls, count):
 
 
 def timing(name, work, count, minutes):
+    subprocess.run(["rustup", "toolchain", "install", TOOLCHAIN, "--profile", "minimal",
+                    "--component", "llvm-tools"], check=True, capture_output=True)
     listed = json.loads((work / name / "replay.json").read_text())
     usable = [p for p in listed["pulls"] if p["decision"]["30"] != "error"]
     bench, rows, dropped = Bench(name, work), [], []
