@@ -35,30 +35,14 @@ pub struct Comparison {
     pub dirty: bool,
 }
 
-/// What the diff did to one head file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Edits {
-    /// The file has no regular base side: every line is new.
-    Added,
-    /// The zero-context hunks between the two sides.
-    Hunks(Vec<Hunk>),
-}
-
-impl Edits {
-    /// Whether an edit falls inside lines `start..=end`, 1-indexed. A
-    /// deletion leaves no line behind, so it has to fall between two lines
-    /// of the span.
-    #[must_use]
-    pub fn touch(
-        &self,
-        start: usize,
-        end: usize,
-    ) -> bool {
-        match self {
-            Self::Added => true,
-            Self::Hunks(hunks) => hunks.iter().any(|hunk| hunk_touches(hunk, start, end)),
-        }
-    }
+/// Whether an edit falls inside lines `start..=end`, 1-indexed. A deletion
+/// leaves no line behind, so it has to fall between two lines of the span.
+fn touches(
+    hunks: &[Hunk],
+    start: usize,
+    end: usize,
+) -> bool {
+    hunks.iter().any(|hunk| hunk_touches(hunk, start, end))
 }
 
 fn hunk_touches(
@@ -82,8 +66,9 @@ fn hunk_touches(
 pub struct ChangedFiles {
     /// The commits compared.
     pub comparison: Comparison,
-    /// Keyed by the path the walk gave the file.
-    edits: HashMap<PathBuf, Edits>,
+    /// The zero-context hunks of each file, keyed by the path the walk gave
+    /// it. One hunk covers the whole of a new file.
+    edits: HashMap<PathBuf, Vec<Hunk>>,
     /// Changed `.rs` files the walk did not cover, relative to the
     /// repository root with forward slashes, sorted.
     pub skipped: Vec<String>,
@@ -123,7 +108,7 @@ impl ChangedFiles {
             .filter(|(_, function)| {
                 self.edits
                     .get(&function.file)
-                    .is_some_and(|edits| edits.touch(function.start_line, function.end_line))
+                    .is_some_and(|hunks| touches(hunks, function.start_line, function.end_line))
             })
             .map(|(position, function)| Touched {
                 position,
@@ -172,16 +157,10 @@ pub fn compare(
                 slashed(&head.path)
             );
         }
-        let edit = if has_regular_base(change) {
-            Edits::Hunks(
-                blobs
-                    .hunks(&comparison.merge_base, change)
-                    .map_err(base_error)?,
-            )
-        } else {
-            Edits::Added
-        };
-        edits.insert(file.clone(), edit);
+        let hunks = blobs
+            .hunks(&comparison.merge_base, change)
+            .map_err(base_error)?;
+        edits.insert(file.clone(), hunks);
     }
     skipped.sort();
     Ok(ChangedFiles {
@@ -234,10 +213,6 @@ fn rust_side(change: &Change) -> Option<&Side> {
         .new
         .as_ref()
         .filter(|side| side.path.extension().is_some_and(|ext| ext == "rs"))
-}
-
-fn has_regular_base(change: &Change) -> bool {
-    change.old.as_ref().is_some_and(|old| old.mode.is_regular())
 }
 
 /// The walked file `head` names. The walk follows no symbolic link, so only
@@ -557,7 +532,7 @@ mod tests {
                     head: id,
                     dirty: false,
                 },
-                edits: HashMap::from([("a.rs".into(), Edits::Hunks(hunks.clone()))]),
+                edits: HashMap::from([("a.rs".into(), hunks.clone())]),
                 skipped: Vec::new(),
             };
             let allow = AllowSet::compile(&["allowed".to_owned()]).expect("a glob");

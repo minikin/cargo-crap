@@ -105,6 +105,10 @@ An error exits 2, so the snippet above falls back to the full run then too.
   `cargo llvm-cov -p <crate>` can score a function higher or lower: tests of
   another member may cover it, or another member may enable a feature that
   compiles more lines into it.
+- Code for another platform, such as a `#[cfg(windows)]` module on a Linux
+  runner, has no coverage data on any run and scores as uncovered.
+  `--missing skip` leaves it out of the gate, with every other function that
+  has no coverage data. Pass it to the plan too.
 - cargo-crap never runs the coverage tool itself.
 
 ## In CI

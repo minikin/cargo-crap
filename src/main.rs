@@ -1182,7 +1182,7 @@ fn display_limits(
 }
 
 /// Bail when `flag` is set but `--baseline` is absent. Keeps the per-flag
-/// `&& baseline.is_none()` checks out of [`validate_args`].
+/// `&& baseline.is_none()` checks out of [`validate_comparisons`].
 fn require_baseline(
     flag_set: bool,
     baseline_present: bool,
@@ -1192,6 +1192,15 @@ fn require_baseline(
         bail!("{flag} requires --baseline");
     }
     Ok(())
+}
+
+/// Refuse the flags that depend on a comparison this run does not make.
+fn validate_comparisons(cli: &Cli) -> Result<()> {
+    let has_baseline = cli.baseline.is_some();
+    require_baseline(cli.fail_regression, has_baseline, "--fail-regression")?;
+    require_baseline(cli.show_unchanged, has_baseline, "--show-unchanged")?;
+    validate_base(cli)?;
+    validate_plan(cli)
 }
 
 /// Refuse the flag pairs around `--base` that no run can honour, before any
@@ -1363,11 +1372,7 @@ fn validate_args(cli: &Cli) -> Result<()> {
     if !path_is_ignored(cli) && !cli.path.exists() {
         bail!("path does not exist: {}", cli.path.display());
     }
-    let has_baseline = cli.baseline.is_some();
-    require_baseline(cli.fail_regression, has_baseline, "--fail-regression")?;
-    require_baseline(cli.show_unchanged, has_baseline, "--show-unchanged")?;
-    validate_base(cli)?;
-    validate_plan(cli)?;
+    validate_comparisons(cli)?;
     validate_cli_numbers(cli)
 }
 
@@ -1958,6 +1963,14 @@ struct Settings {
     sort_order: SortOrder,
 }
 
+/// `--fail-changed`, dormant without `--base` so a config can hold it.
+fn changed_gate(
+    cli: &Cli,
+    config: Option<bool>,
+) -> bool {
+    cli.base.is_some() && resolve_bool(cli.fail_changed, config)
+}
+
 fn resolve_settings(
     cli: &Cli,
     config: &cargo_crap::config::Config,
@@ -1973,7 +1986,7 @@ fn resolve_settings(
         missing_policy: resolve_missing(cli.missing, config.missing),
         fail_above: resolve_bool(cli.fail_above, config.fail_above),
         fail_regression: resolve_bool(cli.fail_regression, config.fail_regression),
-        fail_changed: cli.base.is_some() && resolve_bool(cli.fail_changed, config.fail_changed),
+        fail_changed: changed_gate(cli, config.fail_changed),
         show_unchanged: resolve_bool(cli.show_unchanged, config.show_unchanged),
         // Config-only knob: deliberately no CLI flag, so there is no CLI side
         // to resolve against.

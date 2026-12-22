@@ -5,7 +5,7 @@ mod repo;
 #[path = "support/schemas.rs"]
 mod schemas;
 
-use repo::{Ran, Repo, crap_in, function, library, ran, workspace};
+use repo::{Ran, Repo, crap_in, function, library, ran, slashed, slashed_entries, workspace};
 use serde_json::{Value, json};
 
 type Edit<'a> = &'a dyn Fn(&Repo);
@@ -139,6 +139,23 @@ fn a_renamed_file_selects_only_its_edited_functions() {
     assert!(file.ends_with("main.rs"), "{file}");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_file_that_replaces_a_symbolic_link_is_new() {
+    let repo = Repo::with(&[("shared.txt", &function("work", 4)), ("src/lib.rs", "")]);
+    let link = repo.path().join("src/linked.rs");
+    std::os::unix::fs::symlink("../shared.txt", &link).unwrap();
+    repo.commit("link");
+    std::fs::remove_file(&link).unwrap();
+    repo.write("src/linked.rs", &function("work", 4));
+
+    let run = ran(repo
+        .crap()
+        .args(["--base", "HEAD", "--format", "json", "--threshold", "15"]));
+
+    assert_eq!(names(&run.json()["changed"]), ["work"], "{}", run.stderr);
+}
+
 #[test]
 fn a_diff_without_a_scored_function_selects_nothing_and_passes() {
     let tested = format!(
@@ -225,7 +242,7 @@ fn workspace_members_are_selected_by_the_same_diff() {
 
     assert_eq!(names(&one), ["work"]);
     assert_eq!(one["entries"][0]["crate"], "one");
-    assert_eq!(one["entries"][0]["file"], "one/src/lib.rs");
+    assert_eq!(slashed_entries(&one)[0]["file"], "one/src/lib.rs");
     assert_eq!(one["skipped"], json!(["two/src/lib.rs"]));
     let (all, _) = changed(&repo, &["--workspace"]);
     assert_eq!(names(&all), ["work", "work"]);
@@ -492,8 +509,10 @@ fn the_json_report_carries_the_changed_object() {
 
     let report = run(&repo, &["--format", "json"]).json();
 
+    let mut changed = report["changed"].clone();
+    changed["entries"] = slashed_entries(&changed);
     assert_eq!(
-        report["changed"],
+        changed,
         json!({
             "base": { "rev": "main", "commit": repo.base, "merge_base": repo.base },
             "head": { "commit": repo.base, "dirty": true },
@@ -543,7 +562,7 @@ fn text_formats_lead_with_the_changed_functions() {
     assert_eq!(comment.matches("cargo-crap-report").count(), 1);
     assert!(comment.contains("| fail | `edge` |"), "{comment}");
 
-    let github = text("github");
+    let github = slashed(&text("github"));
     let gate: Vec<&str> = github
         .lines()
         .filter(|line| line.contains("title=Changed function"))
@@ -559,6 +578,69 @@ fn text_formats_lead_with_the_changed_functions() {
         .crap()
         .args(["--threshold", "15", "--format", "shields"]));
     assert_eq!(text("shields"), plain.stdout);
+}
+
+/// The changed section of a text report, up to the report's own heading or
+/// table.
+fn section(
+    repo: &Repo,
+    args: &[&str],
+    end: &str,
+) -> String {
+    let text = slashed(&run(repo, args).stdout);
+    let end = text.find(end).unwrap_or_else(|| panic!("no {end}: {text}"));
+    let start = text.find("Changed functions").expect("a section");
+    text[start..end].replace(&repo.base[..12], "<base>")
+}
+
+#[test]
+fn the_human_section_aligns_its_columns_and_names_what_it_left_out() {
+    let repo = Repo::new();
+    repo.grow_edge();
+    repo.edit_cold();
+    let all = section(&repo, &[], "\u{250c}");
+    assert_eq!(
+        all.trim_end(),
+        "Changed functions against main (merge base <base>)\n\
+         Verdict  Function  Location         CC  Coverage  CRAP\n\
+         fail     edge      ./src/lib.rs:9   4   \u{2014}         20.0\n\
+         pass     cold      ./src/lib.rs:16  1   \u{2014}         2.0\n\
+         1 of 2 touched functions scores above 15."
+    );
+    let none = section(&repo, &["--allow", "edge", "--allow", "cold"], "\u{250c}");
+    assert_eq!(
+        none.trim_end().lines().skip(1).collect::<Vec<_>>(),
+        [
+            "0 of 2 touched functions score above 15.",
+            "Not judged: 2 allowed."
+        ]
+    );
+}
+
+#[test]
+fn the_markdown_section_has_a_table_only_for_rows() {
+    let repo = Repo::new();
+    repo.grow_edge();
+    let all = section(&repo, &["--format", "markdown"], "\n## \u{26a0}");
+    assert_eq!(
+        all.trim_end(),
+        "Changed functions\n\n\
+         1 of 1 touched function scores above 15.\n\n\
+         | Verdict | Function | Location | CC | Coverage | CRAP |\n\
+         |---|---|---|---:|---:|---:|\n\
+         | fail | `edge` | `./src/lib.rs:9` | 4 | \u{2014} | 20.0 |"
+    );
+    let none = section(
+        &repo,
+        &["--format", "markdown", "--allow", "edge"],
+        "\n## \u{26a0}",
+    );
+    assert_eq!(
+        none.trim_end(),
+        "Changed functions\n\n\
+         0 of 1 touched function score above 15.\n\n\
+         Not judged: 1 allowed."
+    );
 }
 
 #[test]
@@ -621,8 +703,8 @@ fn workspace_links_and_annotations_point_into_the_repository() {
         row.contains("(https://example.test/o/r/blob/abc/one/src/lib.rs#L1)"),
         "{row}"
     );
-    assert!(row.contains("`one/src/lib.rs:1`"), "{row}");
-    let github = run(&repo, &["--workspace", "--format=github"]).stdout;
+    assert!(slashed(row).contains("`one/src/lib.rs:1`"), "{row}");
+    let github = slashed(&run(&repo, &["--workspace", "--format=github"]).stdout);
     assert!(
         github.contains("file=one/src/lib.rs,line=1,title=Changed function"),
         "{github}"

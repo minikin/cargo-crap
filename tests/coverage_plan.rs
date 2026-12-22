@@ -5,7 +5,7 @@ mod repo;
 #[path = "support/schemas.rs"]
 mod schemas;
 
-use repo::{Ran, Repo, function, ran, workspace};
+use repo::{Ran, Repo, function, ran, slashed, slashed_entries, workspace};
 use serde_json::{Value, json};
 
 const LIB: &str = "src/lib.rs";
@@ -153,6 +153,7 @@ fn the_human_plan_names_what_needs_coverage() {
         .lines()
         .find(|line| line.starts_with("needs coverage"))
         .unwrap_or_else(|| panic!("no row: {}", run.stdout));
+    let row = slashed(row);
     let cells: Vec<&str> = row
         .split("  ")
         .map(str::trim)
@@ -168,6 +169,14 @@ fn the_human_plan_names_what_needs_coverage() {
         "{}",
         run.stdout
     );
+}
+
+#[test]
+fn the_human_plan_counts_allowed_functions_when_there_are_any() {
+    let repo = appended(&[("a", 4)]);
+    assert!(!plan(&repo, &[]).stdout.contains("Not judged"));
+    let text = plan(&repo, &["--allow", "a"]).stdout;
+    assert!(text.contains("Not judged: 1 allowed.\n"), "{text}");
 }
 
 #[test]
@@ -196,7 +205,7 @@ fn the_json_plan_is_versioned_and_names_crates() {
     assert_eq!(document["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(document["base"]["merge_base"], repo.base.as_str());
     assert_eq!(
-        document["entries"],
+        slashed_entries(&document),
         json!([{
             "file": "one/src/lib.rs",
             "function": "a",

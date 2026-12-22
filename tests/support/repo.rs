@@ -30,6 +30,20 @@ pub fn library() -> String {
     [function("hot", 5), function("edge", 3), function("cold", 1)].join("\n")
 }
 
+/// `text` with the path separators a report writes on Windows as slashes.
+pub fn slashed(text: &str) -> String {
+    text.replace('\\', "/")
+}
+
+/// The `entries` of `section`, their files [`slashed`].
+pub fn slashed_entries(section: &serde_json::Value) -> serde_json::Value {
+    let mut entries = section["entries"].clone();
+    for entry in entries.as_array_mut().expect("entries") {
+        entry["file"] = slashed(entry["file"].as_str().expect("a file")).into();
+    }
+    entries
+}
+
 pub struct Repo {
     dir: tempfile::TempDir,
     /// The commit `B`.
