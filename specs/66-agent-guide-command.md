@@ -1,6 +1,6 @@
 # Spec 66: Print the agent guide
 
-**Status:** Draft
+**Status:** Implemented
 **Effort:** Small
 **Module:** `src/main.rs`, `docs/agent-guide.md`, `docs/reference/{cli,config}.md`, `Cargo.toml`
 
@@ -67,8 +67,8 @@ And   no other file under docs/
 
 ## Tasks
 
-- [ ] **T1 - Print the guide.** All scenarios. Tests: acceptance.
-- [ ] **T2 - Name it in the pages.** The guide's path table, `--help`, the flags table and the README. Needs: T1. Tests: the existing documentation tests.
+- [x] **T1 - Print the guide.** All scenarios. Tests: acceptance.
+- [x] **T2 - Name it in the pages.** The guide's path table, `--help`, the flags table and the README. Needs: T1. Tests: the existing documentation tests.
 
 ---
 

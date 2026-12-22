@@ -36,6 +36,9 @@ cannot matter. The release uses `cargo-crap-core` 0.4.0.
   regression gate unless `fail-regression: true` is set too. New outputs:
   `changed` and `coverage`. See
   [the guide](docs/guides/github-action.md#gating-only-the-changed-functions).
+- `--agent-guide` prints the
+  [guide for coding agents](docs/agent-guide.md) that matches the installed
+  version. The README has a prompt that points an agent at it.
 - `complexity::walk_tree` returns the walked and unparsable files with the
   functions, and `merge::score_functions` returns one scored slot per input
   function, in input order.

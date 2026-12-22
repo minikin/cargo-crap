@@ -5,7 +5,7 @@ or any parent directory. The tool walks up until it finds one. CLI flags
 always take precedence. The per-run selectors are flags only: `--path`,
 `--lcov`, `--format`, `--output`, `--summary`, `--workspace`, `-p`/`--package`,
 `--baseline`, `--base`, `--coverage-plan`, `--no-default-excludes`,
-`--repo-url` and `--commit-ref`.
+`--repo-url`, `--commit-ref` and `--agent-guide`.
 `uncovered-hints` and `try-weight` go the other way, config only, no flag.
 
 ```toml
@@ -109,7 +109,7 @@ kebab-case only. `fail-changed` has no effect on a run without `--base`.
 | *(no flag)*           | `uncovered-hints`      |
 | *(no flag)*           | `try-weight`           |
 | *(no flag)*           | `signals.*`            |
-| *(no key)*            | `--path`, `--lcov`, `--format`, `--output`, `--summary`, `--workspace`, `-p`/`--package`, `--baseline`, `--base`, `--coverage-plan`, `--no-default-excludes`, `--repo-url`, `--commit-ref` |
+| *(no key)*            | `--path`, `--lcov`, `--format`, `--output`, `--summary`, `--workspace`, `-p`/`--package`, `--baseline`, `--base`, `--coverage-plan`, `--no-default-excludes`, `--repo-url`, `--commit-ref`, `--agent-guide` |
 
 `default-excludes` has no flag that does the same job, since it *replaces*
 the built-in default list where `--no-default-excludes` empties it.

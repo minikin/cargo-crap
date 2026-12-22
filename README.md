@@ -63,6 +63,7 @@ My task: find the riskiest untested function here and add real tests for it.
 ```
 
 You still have to review the tests it writes and decide whether a score may block a merge.
+Since 0.12.0, `cargo crap --agent-guide` prints the same guide offline.
 
 ## Install
 

@@ -78,6 +78,8 @@ fn help_flags() -> BTreeSet<String> {
     String::from_utf8(out.stdout)
         .expect("help is UTF-8")
         .lines()
+        // Flags are indented by two or six spaces, descriptions by ten.
+        .filter(|l| l.len() - l.trim_start().len() <= 6)
         .filter_map(|l| l.trim_start().strip_prefix('-'))
         .filter_map(|l| l.split_once("--").map(|(_, f)| f).or(l.strip_prefix('-')))
         .filter_map(|f| f.split_whitespace().next())
@@ -205,4 +207,88 @@ fn every_recipe_agents_md_names_exists() {
             "no recipe {recipe}"
         );
     }
+}
+
+fn cmd() -> Command {
+    Command::cargo_bin("cargo-crap").expect("the binary is built")
+}
+
+// Spec 66, "The guide is printed".
+#[test]
+fn the_guide_is_printed() {
+    let dir = tempfile::tempdir().expect("a directory");
+    for args in [&["--agent-guide"][..], &["crap", "--agent-guide"]] {
+        cmd()
+            .current_dir(dir.path())
+            .args(args)
+            .assert()
+            .code(0)
+            .stdout(read(GUIDE))
+            .stderr("");
+    }
+}
+
+// Spec 66, "A broken config does not stop it".
+#[test]
+fn a_broken_config_does_not_stop_the_guide() {
+    let dir = tempfile::tempdir().expect("a directory");
+    fs::write(dir.path().join(".cargo-crap.toml"), "no-such-key = 1\n").expect("the config");
+    // The config does stop a scoring run, so the check below means something.
+    cmd().current_dir(dir.path()).assert().code(2);
+    cmd()
+        .current_dir(dir.path())
+        .arg("--agent-guide")
+        .assert()
+        .code(0)
+        .stdout(read(GUIDE));
+}
+
+// Spec 66, "Another flag with it is refused".
+#[test]
+fn another_flag_with_the_guide_is_refused() {
+    let own = ["agent-guide", "help", "version"];
+    let others: Vec<_> = help_flags()
+        .into_iter()
+        .filter(|f| !own.contains(&f.as_str()))
+        .collect();
+    assert!(others.len() > 25, "found only {others:?}");
+    for flag in others {
+        // Every value parses for at least one of these; a switch takes none.
+        let refused = ["1", "json", "skip", "crap"].iter().any(|value| {
+            [vec![format!("--{flag}")], vec![format!("--{flag}={value}")]]
+                .iter()
+                .any(|args| {
+                    let out = cmd()
+                        .arg("--agent-guide")
+                        .args(args)
+                        .output()
+                        .expect("it runs");
+                    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+                    assert_eq!(out.status.code(), Some(2), "--{flag}: {stderr}");
+                    assert!(out.stdout.is_empty(), "--{flag} printed something");
+                    stderr.contains("cannot be used with")
+                        && stderr.contains("--agent-guide")
+                        && stderr.contains(&format!("--{flag}"))
+                })
+        });
+        assert!(refused, "--{flag} is not refused by name");
+    }
+}
+
+// Spec 66, "The published crate holds the guide".
+#[test]
+fn the_published_crate_holds_the_guide_and_no_other_page() {
+    let out = std::process::Command::new(env!("CARGO"))
+        .args(["package", "--list", "--allow-dirty", "--offline"])
+        .args(["--package", "cargo-crap"])
+        .current_dir(repo_path("."))
+        .output()
+        .expect("cargo runs");
+    let listed = String::from_utf8(out.stdout).expect("paths are UTF-8");
+    let pages: Vec<_> = listed
+        .lines()
+        .map(|l| l.replace('\\', "/"))
+        .filter(|l| l.starts_with("docs/"))
+        .collect();
+    assert_eq!(pages, [GUIDE], "{}", String::from_utf8_lossy(&out.stderr));
 }

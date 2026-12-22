@@ -42,11 +42,12 @@ use std::time::Duration;
     name = "cargo-crap",
     about = "Compute the CRAP (Change Risk Anti-Patterns) metric for Rust projects.",
     long_about = None,
-    version
+    version,
+    mut_args(refuse_beside_agent_guide)
 )]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "the bools come from clap-derived `--flag` switches (--workspace, --summary, --fail-above, --fail-regression, --fail-changed, --no-default-excludes, --show-unchanged, --all-rows); not a struct-design smell"
+    reason = "the bools come from clap-derived `--flag` switches (--workspace, --summary, --fail-above, --fail-regression, --fail-changed, --no-default-excludes, --show-unchanged, --all-rows, --agent-guide); not a struct-design smell"
 )]
 struct Cli {
     /// Path to an LCOV coverage file (e.g. from `cargo llvm-cov --lcov --output-path lcov.info`).
@@ -213,6 +214,11 @@ struct Cli {
     /// baseline: `--format json --output baseline.json`.
     #[arg(long, value_name = "FILE")]
     output: Option<PathBuf>,
+
+    /// Print the guide for coding agents and exit. It matches this version
+    /// and needs no network. Takes no other flag.
+    #[arg(long)]
+    agent_guide: bool,
 
     /// Maximum number of threads used for parallel source-file analysis.
     /// Defaults to rayon's host-sized pool. Useful in memory-constrained
@@ -1820,12 +1826,24 @@ fn resolve_source_links(
     }))
 }
 
-/// Parse argv, validate flag combinations, and load the optional
+/// The guide `--agent-guide` prints, as of this build (spec 66).
+const AGENT_GUIDE: &str = include_str!("../docs/agent-guide.md");
+
+/// Makes every other flag conflict with `--agent-guide`, so clap refuses the
+/// pair and names both. Its `exclusive` setting names only one.
+fn refuse_beside_agent_guide(arg: clap::Arg) -> clap::Arg {
+    if arg.get_id() == "agent_guide" {
+        arg
+    } else {
+        arg.conflicts_with("agent_guide")
+    }
+}
+
+/// Validate flag combinations and load the optional
 /// `.cargo-crap.toml` (defaults when absent — the tool works without one).
 /// Also returns the project root: the directory the config file was found
 /// in, or the working directory when there was none.
-fn parse_and_load_config() -> Result<(Cli, cargo_crap::config::Config, ProjectDirs)> {
-    let cli = Cli::parse_from(strip_cargo_subcommand(std::env::args().collect()));
+fn load_config(cli: Cli) -> Result<(Cli, cargo_crap::config::Config, ProjectDirs)> {
     validate_args(&cli)?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| cli.path.clone());
     let config = cargo_crap::config::load(&cwd)?;
@@ -1901,8 +1919,8 @@ struct AnalysisKnobs {
 /// merged epsilon, jobs, similarity threshold, triage confidence floor and
 /// try-weight, returning exactly what was validated so [`execute`] cannot
 /// consume a different (unchecked) merge of the same knobs.
-fn parse_and_validate() -> Result<LoadedArgs> {
-    let (cli, config, dirs) = parse_and_load_config()?;
+fn validate_and_load(cli: Cli) -> Result<LoadedArgs> {
+    let (cli, config, dirs) = load_config(cli)?;
     let settings = resolve_settings(&cli, &config);
     let epsilon = cli
         .epsilon
@@ -2103,7 +2121,12 @@ fn write_plan(
 
 /// Read the inputs, then write the coverage plan or the report.
 fn execute() -> Result<ExitCode> {
-    let args = parse_and_validate()?;
+    let cli = Cli::parse_from(strip_cargo_subcommand(std::env::args().collect()));
+    if cli.agent_guide {
+        std::io::stdout().write_all(AGENT_GUIDE.as_bytes())?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let args = validate_and_load(cli)?;
     let exclude = effective_excludes(
         args.cli.no_default_excludes,
         args.config.default_excludes.clone(),

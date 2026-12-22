@@ -1,6 +1,6 @@
 # Guide for coding agents
 
-Read this once, top to bottom, before you run anything. It covers `cargo-crap` for Rust and `crapts` for TypeScript and JavaScript.
+Read this once, top to bottom, before you run anything. Since 0.12.0, `cargo crap --agent-guide` prints the copy that matches the installed version, with no network. It covers `cargo-crap` for Rust and `crapts` for TypeScript and JavaScript.
 
 ## What it does
 

@@ -35,6 +35,7 @@
 | `--output <FILE>`                                                | none          | Write output to FILE instead of stdout.                              |
 | `--repo-url <URL>`                                               | none          | Repo base URL for clickable source links.                            |
 | `--commit-ref <REF>`                                             | none          | Commit SHA or branch those links point at.                           |
+| `--agent-guide`                                                  | off           | Print the [guide for coding agents](../agent-guide.md) and exit.     |
 
 ### Notes on flags
 

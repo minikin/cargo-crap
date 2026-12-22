@@ -22,7 +22,9 @@ exclude = [
     ".github/",
     ".idea/",
     "actions/",
-    "docs/",
+    # Spec 66: the binary embeds this one page.
+    "docs/*",
+    "!docs/agent-guide.md",
     "npm/",
     "reviews/",
     "scripts/action/crapts/",
