@@ -50,7 +50,7 @@ expect() {
     echo "ok   the guide's example, $1"
 }
 
-block src/lib.rs > src/lib.rs
+block source > src/lib.rs
 expect before 1
 { echo; block tests; } >> src/lib.rs
 expect after 0

@@ -11,9 +11,6 @@ on:
       projects:
         description: Which projects, as a JSON list
         default: '["tokio", "axum", "hyper", "clap", "bat", "fd", "ripgrep", "rayon", "itertools", "cargo-crap"]'
-  # Only until every project is measured, removed before the merge.
-  pull_request:
-    paths: [ "scripts/bench/bench.py" ]
 
 permissions:
   contents: read
@@ -29,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: ${{ fromJSON(inputs.projects || '["cargo-crap"]') }}
+        project: ${{ fromJSON(inputs.projects) }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -54,7 +51,7 @@ jobs:
         run: python3 scripts/bench/bench.py time "$PROJECT" --runs "$RUNS"
         env:
           PROJECT: ${{ matrix.project }}
-          RUNS: ${{ inputs.runs || '10' }}
+          RUNS: ${{ inputs.runs }}
       - name: Print the results
         if: always()
         run: for f in replay time; do echo "RESULT $f $(jq -c . "$BENCH_DIR/$PROJECT/$f.json")"; done

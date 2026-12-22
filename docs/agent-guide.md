@@ -151,7 +151,7 @@ cd shipping
 
 Put this in `src/lib.rs`:
 
-<!-- example: src/lib.rs -->
+<!-- example: source -->
 ```rust
 /// The price in cents, or `None` when we do not ship there.
 pub fn shipping_cost(weight_kg: u32, express: bool, country: &str) -> Option<u32> {

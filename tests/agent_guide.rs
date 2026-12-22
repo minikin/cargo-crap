@@ -16,8 +16,11 @@ fn repo_path(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(relative)
 }
 
+/// A file with Unix line endings, whatever the checkout gave it.
 fn read(relative: &str) -> String {
-    fs::read_to_string(repo_path(relative)).unwrap_or_else(|e| panic!("reading {relative}: {e}"))
+    fs::read_to_string(repo_path(relative))
+        .unwrap_or_else(|e| panic!("reading {relative}: {e}"))
+        .replace("\r\n", "\n")
 }
 
 /// The anchor GitHub gives a heading.

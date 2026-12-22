@@ -1,0 +1,317 @@
+{
+ "repo": "tokio-rs/tokio",
+ "args": [
+  "--workspace",
+  "--all-features"
+ ],
+ "machine": {
+  "system": "Linux-7.0.0-1024-azure-x86_64-with-glibc2.43",
+  "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+  "cores": 4,
+  "rust": "rustc 1.96.0 (ac68faa20 2026-05-25)",
+  "llvm_cov": "cargo-llvm-cov 0.9.4"
+ },
+ "runs": [
+  {
+   "number": 8944,
+   "decision": "pass",
+   "cold": {
+    "always": {
+     "seconds": 142.79,
+     "failed_tests": 1,
+     "verdict": 0
+    },
+    "planned": {
+     "seconds": 114.13,
+     "failed_tests": 1,
+     "verdict": 0,
+     "plan": 0.22
+    }
+   },
+   "cached": {
+    "always": {
+     "seconds": 117.58,
+     "failed_tests": 1,
+     "verdict": 0
+    },
+    "planned": {
+     "seconds": 91.73,
+     "failed_tests": 1,
+     "verdict": 0,
+     "plan": 0.28
+    }
+   }
+  },
+  {
+   "number": 8905,
+   "decision": "needs-coverage",
+   "cold": {
+    "planned": {
+     "seconds": 135.33,
+     "failed_tests": 1,
+     "verdict": 0,
+     "plan": 0.23
+    },
+    "always": {
+     "seconds": 136.14,
+     "failed_tests": 1,
+     "verdict": 0
+    }
+   },
+   "cached": {
+    "planned": {
+     "seconds": 117.04,
+     "failed_tests": 1,
+     "verdict": 0,
+     "plan": 0.25
+    },
+    "always": {
+     "seconds": 118.22,
+     "failed_tests": 1,
+     "verdict": 0
+    }
+   }
+  },
+  {
+   "number": 8850,
+   "decision": "needs-coverage",
+   "cold": {
+    "always": {
+     "seconds": 139.92,
+     "failed_tests": 1,
+     "verdict": 1
+    },
+    "planned": {
+     "seconds": 140.06,
+     "failed_tests": 1,
+     "verdict": 1,
+     "plan": 0.23
+    }
+   },
+   "cached": {
+    "always": {
+     "seconds": 117.06,
+     "failed_tests": 1,
+     "verdict": 1
+    },
+    "planned": {
+     "seconds": 116.34,
+     "failed_tests": 1,
+     "verdict": 1,
+     "plan": 0.26
+    }
+   }
+  },
+  {
+   "number": 8824,
+   "decision": "pass",
+   "cold": {
+    "planned": {
+     "seconds": 108.01,
+     "failed_tests": 1,
+     "verdict": 0,
+     "plan": 0.28
+    },
+    "always": {
+     "seconds": 136.28,
+     "failed_tests": 1,
+     "verdict": 0
+    }
+   },
+   "cached": {
+    "planned": {
+     "seconds": 92.61,
+     "failed_tests": 1,
+     "verdict": 0,
+     "plan": 0.27
+    },
+    "always": {
+     "seconds": 116.1,
+     "failed_tests": 1,
+     "verdict": 0
+    }
+   }
+  },
+  {
+   "number": 8781,
+   "decision": "needs-coverage",
+   "cold": {
+    "always": {
+     "seconds": 140.04,
+     "failed_tests": 1,
+     "verdict": 0
+    },
+    "planned": {
+     "seconds": 139.12,
+     "failed_tests": 1,
+     "verdict": 0,
+     "plan": 0.22
+    }
+   },
+   "cached": {
+    "always": {
+     "seconds": 116.74,
+     "failed_tests": 1,
+     "verdict": 0
+    },
+    "planned": {
+     "seconds": 116.49,
+     "failed_tests": 1,
+     "verdict": 0,
+     "plan": 0.25
+    }
+   }
+  },
+  {
+   "number": 8752,
+   "decision": "pass",
+   "cold": {
+    "planned": {
+     "seconds": 110.01,
+     "failed_tests": 1,
+     "verdict": 0,
+     "plan": 0.23
+    },
+    "always": {
+     "seconds": 137.48,
+     "failed_tests": 1,
+     "verdict": 0
+    }
+   },
+   "cached": {
+    "planned": {
+     "seconds": 91.29,
+     "failed_tests": 1,
+     "verdict": 0,
+     "plan": 0.26
+    },
+    "always": {
+     "seconds": 118.98,
+     "failed_tests": 1,
+     "verdict": 0
+    }
+   }
+  },
+  {
+   "number": 8728,
+   "decision": "pass",
+   "cold": {
+    "always": {
+     "seconds": 139.7,
+     "failed_tests": 1,
+     "verdict": 0
+    },
+    "planned": {
+     "seconds": 109.12,
+     "failed_tests": 1,
+     "verdict": 0,
+     "plan": 0.23
+    }
+   },
+   "cached": {
+    "always": {
+     "seconds": 118.51,
+     "failed_tests": 1,
+     "verdict": 0
+    },
+    "planned": {
+     "seconds": 91.61,
+     "failed_tests": 1,
+     "verdict": 0,
+     "plan": 0.25
+    }
+   }
+  },
+  {
+   "number": 8706,
+   "decision": "needs-coverage",
+   "cold": {
+    "planned": {
+     "seconds": 138.99,
+     "failed_tests": 1,
+     "verdict": 1,
+     "plan": 0.22
+    },
+    "always": {
+     "seconds": 137.46,
+     "failed_tests": 1,
+     "verdict": 1
+    }
+   },
+   "cached": {
+    "planned": {
+     "seconds": 117.03,
+     "failed_tests": 1,
+     "verdict": 1,
+     "plan": 0.26
+    },
+    "always": {
+     "seconds": 120.32,
+     "failed_tests": 1,
+     "verdict": 1
+    }
+   }
+  },
+  {
+   "number": 8674,
+   "decision": "needs-coverage",
+   "cold": {
+    "always": {
+     "seconds": 134.4,
+     "failed_tests": 1,
+     "verdict": 0
+    },
+    "planned": {
+     "seconds": 134.56,
+     "failed_tests": 1,
+     "verdict": 0,
+     "plan": 0.21
+    }
+   },
+   "cached": {
+    "always": {
+     "seconds": 113.07,
+     "failed_tests": 1,
+     "verdict": 0
+    },
+    "planned": {
+     "seconds": 115.4,
+     "failed_tests": 1,
+     "verdict": 0,
+     "plan": 0.23
+    }
+   }
+  },
+  {
+   "number": 8651,
+   "decision": "pass",
+   "cold": {
+    "planned": {
+     "seconds": 109.01,
+     "failed_tests": 1,
+     "verdict": 0,
+     "plan": 0.22
+    },
+    "always": {
+     "seconds": 138.0,
+     "failed_tests": 1,
+     "verdict": 0
+    }
+   },
+   "cached": {
+    "planned": {
+     "seconds": 89.55,
+     "failed_tests": 1,
+     "verdict": 0,
+     "plan": 0.26
+    },
+    "always": {
+     "seconds": 114.3,
+     "failed_tests": 1,
+     "verdict": 0
+    }
+   }
+  }
+ ],
+ "dropped": []
+}

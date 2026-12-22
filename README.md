@@ -233,7 +233,16 @@ Measured on merged pull requests of ten projects, with the CRAP threshold at
 
 | Project | Pull requests that skip coverage | Coverage step before | When skipped | Saved if the tests must run in its place |
 |---|---:|---:|---:|---:|
+| itertools | 87% | 22 s | 0.1 s | 14% |
+| tokio | 82% | 117 s | 0.3 s | 11% |
+| rayon | 77% | 205 s | 0.1 s | 61% |
+| axum | 67% | 26 s | 0.1 s | 6% |
+| fd | 62% | 3.1 s | 0.1 s | 8% |
+| clap | 52% | 52 s | 0.1 s | 3% |
 | ripgrep | 51% | 11 s | 0.1 s | 5% |
+| hyper | 40% | 32 s | 0.1 s | 2% |
+| bat | 40% | 19 s | 0.1 s | 7% |
+| cargo-crap | 37% | 92 s | 0.2 s | -1% |
 
 <!-- /bench:summary -->
 
@@ -242,7 +251,8 @@ Measured on merged pull requests of ten projects, with the CRAP threshold at
 - **When skipped:** cargo-crap's answer is all that runs. This needs the tests
   to run in a step of their own.
 - **Saved if the tests must run in its place:** when coverage is your only test
-  run, a plain `cargo test` replaces it, and little is saved.
+  run, a plain `cargo test` replaces it. Little is saved, unless coverage slows
+  the tests down a lot, as it does in rayon.
 
 A project that needs coverage on every run anyway, for a coverage badge for
 example, saves nothing. [How it was measured](docs/benchmarks.md) has every
