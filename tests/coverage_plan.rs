@@ -307,6 +307,24 @@ fn the_base_complexity_uses_the_configured_try_weight() {
 }
 
 #[test]
+fn an_included_test_function_is_compared_with_its_base() {
+    let source = "#[test]\nfn old() {\n    f();\n}\n";
+    let edited = source.replace("f();", "if true { f(); }");
+    let repo = Repo::with(&[(LIB, source), (".cargo-crap.toml", "")]);
+    repo.write(LIB, &edited);
+    assert_eq!(base_sides(&repo), []);
+    let repo = Repo::with(&[
+        (LIB, source),
+        (".cargo-crap.toml", "include-tests = true\n"),
+    ]);
+    repo.write(LIB, &edited);
+    assert_eq!(
+        base_sides(&repo),
+        [("old".to_owned(), "edited".to_owned(), Some(1.0))]
+    );
+}
+
+#[test]
 fn the_plan_is_written_to_the_output_file() {
     let repo = appended(&[("a", 3)]);
     let run = plan(&repo, &["--format", "json", "--output", "plan.json"]);

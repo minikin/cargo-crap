@@ -13,7 +13,7 @@ use cargo_crap::{
         target::target_dir,
     },
     changed::{self, ChangedFiles, ChangedSection, Presentation, Touched},
-    complexity,
+    complexity::{self, TestCode},
     coverage::{self, FileCoverage},
     delta::{Baseline, load_baseline_with_weight},
     duplicates,
@@ -47,7 +47,7 @@ use std::time::Duration;
 )]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "the bools come from clap-derived `--flag` switches (--workspace, --summary, --fail-above, --fail-regression, --fail-changed, --no-default-excludes, --show-unchanged, --all-rows, --agent-guide); not a struct-design smell"
+    reason = "the bools come from clap-derived `--flag` switches (--workspace, --summary, --fail-above, --fail-regression, --fail-changed, --no-default-excludes, --include-tests, --show-unchanged, --all-rows, --agent-guide); not a struct-design smell"
 )]
 struct Cli {
     /// Path to an LCOV coverage file (e.g. from `cargo llvm-cov --lcov --output-path lcov.info`).
@@ -99,6 +99,14 @@ struct Cli {
     /// Overrides the `default-excludes` config key.
     #[arg(long)]
     no_default_excludes: bool,
+
+    /// Analyze test code like any other source: `#[test]` functions,
+    /// everything under `#[cfg(test)]`, and the files of `tests/**`, unless
+    /// `default-excludes` or `--exclude` leaves those out. Such a run does
+    /// not use the complexity cache. The `include-tests = true` config key
+    /// does the same for a project.
+    #[arg(long)]
+    include_tests: bool,
 
     /// Analyze every file afresh: neither read nor write the complexity
     /// cache in `<target>/cargo-crap/`. Duplicate-triage verdicts stay
@@ -347,6 +355,25 @@ struct Excludes {
     /// Where the `--exclude` globs start in `user`: the only ones a no-match
     /// warning names (spec 40).
     cli_start: usize,
+    /// Whether the walks take in test code.
+    test_code: TestCode,
+}
+
+/// The default list to replace the built-in one with: the config's own, or
+/// the built-in one without `tests/**` when test code is analyzed.
+fn replaced_defaults(
+    config: Option<Vec<String>>,
+    test_code: TestCode,
+) -> Option<Vec<String>> {
+    config.or_else(|| {
+        (test_code == TestCode::Include).then(|| {
+            DEFAULT_EXCLUDES
+                .iter()
+                .filter(|glob| **glob != "tests/**")
+                .map(ToString::to_string)
+                .collect()
+        })
+    })
 }
 
 /// Assemble the effective excludes (spec 14 precedence): the default list
@@ -372,6 +399,7 @@ fn effective_excludes(
         defaults,
         user,
         cli_start,
+        test_code: TestCode::Skip,
     }
 }
 
@@ -478,17 +506,18 @@ impl ScanRoot {
             workspace_root.as_deref(),
         )
         .context(context);
-        Self::from_matcher(dir, matcher, workspace_root)
+        Self::from_matcher(dir, matcher, workspace_root, excludes.test_code)
     }
 
     fn from_matcher(
         dir: PathBuf,
         matcher: Result<complexity::ExcludeMatcher>,
         workspace_root: Option<PathBuf>,
+        test_code: TestCode,
     ) -> Result<Self> {
         Ok(Self {
             dir,
-            matcher: Arc::new(matcher?),
+            matcher: Arc::new(matcher?.with_test_code(test_code)),
             workspace_root,
         })
     }
@@ -1861,6 +1890,26 @@ fn cache_enabled(
     !no_cache && config.unwrap_or(true)
 }
 
+/// Whether an enabled cache can serve the run: no entry holds test code.
+fn cache_serves(
+    enabled: bool,
+    test_code: TestCode,
+) -> bool {
+    enabled && test_code == TestCode::Skip
+}
+
+/// `--include-tests` or `include-tests = true` takes test code in.
+fn analyzed_test_code(
+    include_tests: bool,
+    config: Option<bool>,
+) -> TestCode {
+    if include_tests || config.unwrap_or(false) {
+        TestCode::Include
+    } else {
+        TestCode::Skip
+    }
+}
+
 /// Where the project is, as far as configuration can tell.
 struct ProjectDirs {
     /// The directory `.cargo-crap.toml` was found in, if it was.
@@ -1911,8 +1960,10 @@ struct AnalysisKnobs {
     /// taken against.
     cwd: PathBuf,
     /// Whether the complexity cache is used: off when `--no-cache` is given
-    /// or the config says `cache = false`.
+    /// or the config says `cache = false`, and with test code included.
     cache: bool,
+    /// Whether test code is analyzed (`--include-tests`).
+    test_code: TestCode,
 }
 
 /// Parse argv, load config, resolve the triage provider and validate the
@@ -1943,7 +1994,8 @@ fn validate_and_load(cli: Cli) -> Result<LoadedArgs> {
         .and_then(|dup| {
             cargo_crap::signals::SignalSettings::resolve(&config.signals).map(|s| (dup, s))
         })?;
-    let cache = cache_enabled(cli.no_cache, config.cache);
+    let test_code = analyzed_test_code(cli.include_tests, config.include_tests);
+    let cache = cache_serves(cache_enabled(cli.no_cache, config.cache), test_code);
     Ok(LoadedArgs {
         cli,
         config,
@@ -1956,6 +2008,7 @@ fn validate_and_load(cli: Cli) -> Result<LoadedArgs> {
             config_dir: dirs.config_dir,
             cwd: dirs.cwd,
             cache,
+            test_code,
         },
         signals,
     })
@@ -2026,12 +2079,14 @@ struct Selection {
 fn select_changed(
     cli: &Cli,
     sources: &AnalyzedSources,
+    test_code: TestCode,
 ) -> Result<Option<Selection>> {
     let Some(rev) = &cli.base else {
         return Ok(None);
     };
     let dir = changed::repository_dir(workspace_root(&sources.roots), &cli.path)?;
-    let files = changed::compare(&dir, rev, &sources.files, &sources.failed)?;
+    let files =
+        changed::compare(&dir, rev, &sources.files, &sources.failed)?.with_test_code(test_code);
     let touched = files.touched(&sources.fns);
     Ok(Some(Selection {
         dir,
@@ -2057,7 +2112,7 @@ fn read_inputs(
     let sources = analyze_sources(cli.workspace, &cli.package, &cli.path, exclude, knobs)?;
     pb.set_message("Parsing coverage report…");
     pb.suspend(|| warn_unmatched_excludes(exclude, &sources.user_globs_matched, &sources.roots));
-    let selection = select_changed(cli, &sources)?;
+    let selection = select_changed(cli, &sources, knobs.test_code)?;
     let coverage = load_coverage(cli.lcov.as_ref())?;
     pb.finish_and_clear();
     Ok(Inputs {
@@ -2127,12 +2182,16 @@ fn execute() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let args = validate_and_load(cli)?;
-    let exclude = effective_excludes(
-        args.cli.no_default_excludes,
-        args.config.default_excludes.clone(),
-        args.config.exclude.clone(),
-        args.cli.exclude.clone(),
-    );
+    let test_code = args.knobs.test_code;
+    let exclude = Excludes {
+        test_code,
+        ..effective_excludes(
+            args.cli.no_default_excludes,
+            replaced_defaults(args.config.default_excludes.clone(), test_code),
+            args.config.exclude.clone(),
+            args.cli.exclude.clone(),
+        )
+    };
     let inputs = read_inputs(&args.cli, &exclude, &args.knobs)?;
     match &inputs.selection {
         Some(selection) if args.cli.coverage_plan => write_plan(&args, &inputs.sources, selection),
@@ -2461,6 +2520,9 @@ mod tests {
         assert!(!cache_enabled(false, Some(false)));
         assert!(!cache_enabled(true, None));
         assert!(!cache_enabled(true, Some(true)));
+        assert!(cache_serves(true, TestCode::Skip));
+        assert!(!cache_serves(false, TestCode::Skip));
+        assert!(!cache_serves(true, TestCode::Include));
     }
 
     #[test]
@@ -2956,6 +3018,7 @@ mod tests {
     #[test]
     fn only_command_line_globs_that_matched_nothing_are_unmatched() {
         let excludes = Excludes {
+            test_code: TestCode::Skip,
             defaults: strs(&["tests/**"]),
             user: strs(&["config/**", "hit/**", "miss/**"]),
             cli_start: 1,
@@ -2973,6 +3036,7 @@ mod tests {
     #[test]
     fn a_command_line_glob_given_twice_is_unmatched_once() {
         let excludes = Excludes {
+            test_code: TestCode::Skip,
             defaults: Vec::new(),
             user: strs(&["miss/**", "miss/**"]),
             cli_start: 0,
@@ -3081,6 +3145,7 @@ mod tests {
 
     fn defaults_only(globs: &[&str]) -> Excludes {
         Excludes {
+            test_code: TestCode::Skip,
             defaults: strs(globs),
             user: Vec::new(),
             cli_start: 0,
@@ -3176,6 +3241,7 @@ mod tests {
     fn baseline_filter_matches_a_user_glob_below_a_single_root() {
         let filter = filter_for(
             &Excludes {
+                test_code: TestCode::Skip,
                 defaults: Vec::new(),
                 user: strs(&["src/generated/**"]),
                 cli_start: 0,
@@ -3210,6 +3276,7 @@ mod tests {
     #[test]
     fn baseline_filter_matches_a_user_glob_below_the_workspace_root() {
         let filter = workspace_filter(&Excludes {
+            test_code: TestCode::Skip,
             defaults: Vec::new(),
             user: strs(&["agent/**"]),
             cli_start: 0,

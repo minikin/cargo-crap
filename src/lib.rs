@@ -176,4 +176,5 @@ pub mod duplicates;
 pub mod merge;
 pub mod plan;
 pub mod signals;
+mod test_files;
 pub mod tool;

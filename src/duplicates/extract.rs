@@ -7,11 +7,11 @@
 use std::path::Path;
 
 use syn::visit::{self, Visit};
-use syn::{Block, File, ImplItemFn, ItemFn, ItemMod, Signature, TraitItemFn};
+use syn::{Block, File, ImplItemFn, Item, ItemFn, ItemMod, Signature, TraitItemFn};
 
 use super::fingerprint::fingerprints;
 use super::normalize::normalize;
-use crate::complexity::{has_attr, is_cfg_test};
+use crate::complexity::TestCode;
 
 pub use super::model::{FunctionPrint, Location};
 
@@ -21,7 +21,7 @@ pub fn functions_in_file(
     file: &File,
     path: &Path,
 ) -> Vec<FunctionPrint> {
-    collect(file, path, print)
+    collect(file, path, TestCode::Skip, print)
 }
 
 /// Where one function's text starts and ends: its location plus the
@@ -42,7 +42,16 @@ pub fn function_spans(
     file: &File,
     path: &Path,
 ) -> Vec<FunctionSpan> {
-    collect(file, path, span)
+    function_spans_with(file, path, TestCode::Skip)
+}
+
+/// [`function_spans`], leaving test code out or in as `test_code` says.
+pub(crate) fn function_spans_with(
+    file: &File,
+    path: &Path,
+    test_code: TestCode,
+) -> Vec<FunctionSpan> {
+    collect(file, path, test_code, span)
 }
 
 /// One `each` result per function in scope, in visiting order, so
@@ -50,10 +59,12 @@ pub fn function_spans(
 fn collect<T>(
     file: &File,
     path: &Path,
+    test_code: TestCode,
     each: fn(&Path, &Signature, &Block) -> T,
 ) -> Vec<T> {
     let mut collector = Collector {
         path,
+        test_code,
         each,
         out: Vec::new(),
     };
@@ -106,6 +117,7 @@ fn location(
 /// Walks a file and keeps `each` of every function in scope.
 struct Collector<'p, T> {
     path: &'p Path,
+    test_code: TestCode,
     each: fn(&Path, &Signature, &Block) -> T,
     out: Vec<T>,
 }
@@ -132,7 +144,7 @@ impl<'ast, T> Visit<'ast> for Collector<'_, T> {
         // construction, and reporting them buries everything else. The
         // early return also stops the descent, so a `fn` nested inside a
         // test body is test code too.
-        if has_attr(&node.attrs, "test") {
+        if self.test_code.skips_function(&node.attrs) {
             return;
         }
         self.record(&node.sig, &node.block);
@@ -143,7 +155,7 @@ impl<'ast, T> Visit<'ast> for Collector<'_, T> {
         &mut self,
         node: &'ast ImplItemFn,
     ) {
-        if has_attr(&node.attrs, "test") {
+        if self.test_code.skips_function(&node.attrs) {
             return;
         }
         self.record(&node.sig, &node.block);
@@ -155,7 +167,7 @@ impl<'ast, T> Visit<'ast> for Collector<'_, T> {
         node: &'ast TraitItemFn,
     ) {
         // A required method has no body, so nothing to compare.
-        if has_attr(&node.attrs, "test") {
+        if self.test_code.skips_function(&node.attrs) {
             return;
         }
         if let Some(block) = &node.default {
@@ -164,11 +176,20 @@ impl<'ast, T> Visit<'ast> for Collector<'_, T> {
         visit::visit_trait_item_fn(self, node);
     }
 
+    fn visit_item(
+        &mut self,
+        node: &'ast Item,
+    ) {
+        if !self.test_code.skips_block(node) {
+            visit::visit_item(self, node);
+        }
+    }
+
     fn visit_file(
         &mut self,
         node: &'ast File,
     ) {
-        if !is_cfg_test(&node.attrs) {
+        if !self.test_code.skips_module(&node.attrs) {
             visit::visit_file(self, node);
         }
     }
@@ -179,7 +200,7 @@ impl<'ast, T> Visit<'ast> for Collector<'_, T> {
     ) {
         // Not recursed into at all: everything inside a module gated on
         // `test` is test code, whatever it is named.
-        if !is_cfg_test(&node.attrs) {
+        if !self.test_code.skips_module(&node.attrs) {
             visit::visit_item_mod(self, node);
         }
     }
@@ -196,6 +217,16 @@ pub fn functions_in_source(
 ) -> Result<Vec<FunctionPrint>, syn::Error> {
     let file: File = syn::parse_file(src)?;
     Ok(functions_in_file(&file, path))
+}
+
+/// [`functions_in_source`], leaving test code out or in as `test_code` says.
+pub(crate) fn functions_in_source_with(
+    src: &str,
+    path: &Path,
+    test_code: TestCode,
+) -> Result<Vec<FunctionPrint>, syn::Error> {
+    let file: File = syn::parse_file(src)?;
+    Ok(collect(&file, path, test_code, print))
 }
 
 #[cfg(test)]
@@ -386,6 +417,25 @@ mod tests {
             fn kept(v: &[i32]) -> i32 { let mut n = 0; for x in v { n += x; } n }",
         );
         assert_eq!(production, ["kept"]);
+    }
+
+    #[test]
+    fn single_items_that_only_tests_compile_are_not_extracted() {
+        let found = names(
+            "#[cfg(test)] fn gated() -> i32 { 1 }
+            #[tokio::test] async fn runs() {}
+            #[cfg(test)] impl S { fn probe(&self) -> i32 { 1 } }
+            #[cfg(test)] trait Fake { fn stub(&self) -> i32 { 1 } }
+            impl S { #[cfg(test)] fn peek(&self) -> i32 { 1 } fn kept(&self) -> i32 { 1 } }
+            trait Real { #[cfg(test)] fn hook(&self) -> i32 { 1 } fn used(&self) -> i32 { 1 } }",
+        );
+        assert_eq!(found, ["kept", "used"]);
+    }
+
+    #[test]
+    fn test_code_is_extracted_when_included() {
+        let all = functions_in_source_with(MIXED, Path::new("a.rs"), TestCode::Include);
+        assert_eq!(all.expect("parses").len(), 6);
     }
 
     #[test]

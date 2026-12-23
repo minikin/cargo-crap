@@ -10,7 +10,7 @@ pub(crate) mod section;
 
 pub use section::{ChangedSection, PR_COMMENT_ROWS, Presentation};
 
-use crate::complexity::{FunctionComplexity, analyze_source};
+use crate::complexity::{FunctionComplexity, TestCode, analyze_source_with};
 use crate::entry::CrapEntry;
 use crate::filter::AllowSet;
 use crate::score::Severity;
@@ -76,6 +76,8 @@ pub struct ChangedFiles {
     /// Changed `.rs` files the walk did not cover, relative to the
     /// repository root with forward slashes, sorted.
     pub skipped: Vec<String>,
+    /// Whether the head side holds test code. The base side follows it.
+    test_code: TestCode,
 }
 
 /// A function the diff touches.
@@ -99,6 +101,15 @@ impl Touched {
 }
 
 impl ChangedFiles {
+    /// The same files, for an analysis that left test code out or in.
+    #[must_use]
+    pub fn with_test_code(
+        self,
+        test_code: TestCode,
+    ) -> Self {
+        Self { test_code, ..self }
+    }
+
     /// The functions the diff touches. Taken before scoring, which consumes
     /// the functions and keeps no end line.
     #[must_use]
@@ -176,6 +187,7 @@ pub fn compare(
         edits,
         base_paths,
         skipped,
+        test_code: TestCode::Skip,
     })
 }
 
@@ -209,7 +221,7 @@ pub fn base_complexities(
         let source = blobs
             .read(&files.comparison.merge_base, old)
             .map_err(base_error)?;
-        let base = base_functions(file, source, try_weight);
+        let base = base_functions(file, source, try_weight, files.test_code);
         let base = only_by_name(&base);
         let head = only_by_name(functions.iter().filter(|function| function.file == file));
         found.extend(touched.iter().filter_map(|one| {
@@ -225,10 +237,11 @@ fn base_functions(
     file: &Path,
     source: Vec<u8>,
     try_weight: f64,
+    test_code: TestCode,
 ) -> Vec<FunctionComplexity> {
     String::from_utf8(source)
         .ok()
-        .and_then(|source| analyze_source(file, &source, try_weight).ok())
+        .and_then(|source| analyze_source_with(file, &source, try_weight, test_code).ok())
         .unwrap_or_default()
 }
 
@@ -601,6 +614,7 @@ mod tests {
                 .collect();
             let id = CommitId::parse(&"a".repeat(40)).expect("a commit id");
             let files = ChangedFiles {
+                test_code: TestCode::Skip,
                 comparison: Comparison {
                     rev: "main".to_owned(),
                     commit: id.clone(),

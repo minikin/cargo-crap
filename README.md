@@ -168,10 +168,10 @@ To see which lines to test, set `uncovered-hints = true` in
 Uncovered column with each function's uncovered line ranges: `26–56` for
 `crappy` above.
 
-Test code is not scored. `#[test]` functions and `#[cfg(test)]` modules are
-skipped, and `tests/**`, `benches/**` and `examples/**` are excluded by
-default. [What gets a score](docs/reference/complexity.md) lists what counts as a
-branch.
+Test code is not scored. `#[test]` functions and everything under
+`#[cfg(test)]`, including a module in a file of its own, are skipped,
+and `tests/**`, `benches/**` and `examples/**` are excluded by default.
+[What gets a score](docs/reference/complexity.md) lists what counts as a branch.
 
 ## Add it to CI
 

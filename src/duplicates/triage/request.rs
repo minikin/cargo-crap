@@ -1,7 +1,8 @@
 //! Rust excerpts and question wording for the shared triage providers.
 
+use crate::complexity::TestCode;
 use crate::duplicates::compare::DuplicatePair;
-use crate::duplicates::extract::{FunctionSpan, Location, function_spans};
+use crate::duplicates::extract::{FunctionSpan, Location, function_spans_with};
 use crate::duplicates::triage::cache::CacheKey;
 use crate::duplicates::triage::provider::{Provider, QuestionSet};
 use crate::duplicates::triage::verdict::Kind;
@@ -128,7 +129,8 @@ impl SharedLines {
                     ),
                 )
             })?;
-            spans.extend(function_spans(&parsed, file));
+            // Test code can be in a pair, and can share a line either way.
+            spans.extend(function_spans_with(&parsed, file, TestCode::Include));
         }
         Ok(Self::new(&spans))
     }
@@ -285,7 +287,7 @@ pub fn read_span(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::duplicates::extract::Location;
+    use crate::duplicates::extract::{Location, function_spans};
     use crate::duplicates::triage::provider::typesafe::TypeSafe;
     use crate::duplicates::triage::verdict::{
         DIVERGENCE_QUESTION, KIND_QUESTION, Kind, WORTH_QUESTION,

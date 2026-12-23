@@ -13,6 +13,7 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use proc_macro2::{TokenStream, TokenTree};
 use rayon::prelude::*;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use syn::{
@@ -81,8 +82,23 @@ pub fn analyze_source(
     source: &str,
     try_weight: f64,
 ) -> Result<Vec<FunctionComplexity>> {
+    analyze_source_with(path, source, try_weight, TestCode::Skip)
+}
+
+/// [`analyze_source`], leaving test code out or in as `test_code` says.
+///
+/// # Errors
+///
+/// When `source` is not valid Rust.
+pub fn analyze_source_with(
+    path: &Path,
+    source: &str,
+    try_weight: f64,
+    test_code: TestCode,
+) -> Result<Vec<FunctionComplexity>> {
     let syntax = syn::parse_file(source).with_context(|| format!("parsing {}", path.display()))?;
     let mut visitor = FunctionVisitor {
+        test_code,
         file: path,
         out: Vec::new(),
         impl_type: None,
@@ -92,13 +108,71 @@ pub fn analyze_source(
     Ok(visitor.out)
 }
 
-/// Returns `true` if `attrs` contains an attribute with the given simple name,
-/// e.g. `has_attr(attrs, "test")` matches `#[test]`.
-pub(crate) fn has_attr(
-    attrs: &[syn::Attribute],
-    name: &str,
-) -> bool {
-    attrs.iter().any(|a| a.path().is_ident(name))
+/// Whether the code that only tests compile is analyzed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TestCode {
+    /// Leave it out: the default.
+    #[default]
+    Skip,
+    /// Treat it like any other source.
+    Include,
+}
+
+impl TestCode {
+    pub(crate) fn skips_function(
+        self,
+        attrs: &[syn::Attribute],
+    ) -> bool {
+        self == Self::Skip && is_test_code(attrs)
+    }
+
+    /// Whether to skip a file or module with these attributes.
+    pub(crate) fn skips_module(
+        self,
+        attrs: &[syn::Attribute],
+    ) -> bool {
+        self == Self::Skip && is_cfg_test(attrs)
+    }
+
+    /// Whether to skip `item` as gated as a whole.
+    pub(crate) fn skips_block(
+        self,
+        item: &syn::Item,
+    ) -> bool {
+        self == Self::Skip && is_test_block(item)
+    }
+
+    fn skipped_files(
+        self,
+        files: &[PathBuf],
+    ) -> HashSet<PathBuf> {
+        match self {
+            Self::Skip => crate::test_files::test_only(files),
+            Self::Include => HashSet::new(),
+        }
+    }
+}
+
+/// Returns `true` for a function that only tests compile: `#[test]`, a test
+/// attribute of a runtime such as `#[tokio::test]`, or a gate on `test`.
+pub(crate) fn is_test_code(attrs: &[syn::Attribute]) -> bool {
+    is_cfg_test(attrs)
+        || attrs
+            .iter()
+            .any(|a| a.path().segments.last().is_some_and(|s| s.ident == "test"))
+}
+
+/// Returns `true` for an `impl`, trait, constant or static gated on `test`
+/// as a whole. The last two can hold functions in their value. The
+/// visitors of the other items look at their own attributes.
+pub(crate) fn is_test_block(item: &syn::Item) -> bool {
+    match item {
+        syn::Item::Impl(block) => is_cfg_test(&block.attrs),
+        syn::Item::Trait(block) => is_cfg_test(&block.attrs),
+        syn::Item::Const(value) => is_cfg_test(&value.attrs),
+        syn::Item::Static(value) => is_cfg_test(&value.attrs),
+        _ => false,
+    }
 }
 
 /// Returns `true` if `attrs` holds a `#[cfg]` whose predicate requires `test`.
@@ -174,16 +248,26 @@ struct FunctionVisitor<'a> {
     impl_type: Option<String>,
     /// What each `?` operator adds to a function's CC.
     try_weight: f64,
+    test_code: TestCode,
 }
 
 impl<'ast> Visit<'ast> for FunctionVisitor<'_> {
+    fn visit_item(
+        &mut self,
+        node: &'ast syn::Item,
+    ) {
+        if !self.test_code.skips_block(node) {
+            visit::visit_item(self, node);
+        }
+    }
+
     fn visit_item_fn(
         &mut self,
         node: &'ast ItemFn,
     ) {
         // Skip test functions — they are never in LCOV output and would
         // always score as 0% covered, producing misleading CRAP scores.
-        if has_attr(&node.attrs, "test") {
+        if self.test_code.skips_function(&node.attrs) {
             return;
         }
         let name = node.sig.ident.to_string();
@@ -247,7 +331,7 @@ impl<'ast> Visit<'ast> for FunctionVisitor<'_> {
         &mut self,
         node: &'ast syn::File,
     ) {
-        if !is_cfg_test(&node.attrs) {
+        if !self.test_code.skips_module(&node.attrs) {
             visit::visit_file(self, node);
         }
     }
@@ -258,7 +342,7 @@ impl<'ast> Visit<'ast> for FunctionVisitor<'_> {
     ) {
         // Skip the entire module gated on `test`: functions inside it never
         // appear in coverage reports and would all score pessimistically.
-        if !is_cfg_test(&node.attrs) {
+        if !self.test_code.skips_module(&node.attrs) {
             visit::visit_item_mod(self, node);
         }
     }
@@ -273,7 +357,7 @@ impl FunctionVisitor<'_> {
         sig: &syn::Signature,
         block: &syn::Block,
     ) {
-        if has_attr(attrs, "test") {
+        if self.test_code.skips_function(attrs) {
             return;
         }
         let method = sig.ident.to_string();
@@ -425,6 +509,7 @@ pub struct ExcludeMatcher {
     workspace_root: Option<PathBuf>,
     /// One flag per user glob: whether any [`check`](Self::check) matched it.
     matched: Vec<AtomicBool>,
+    test_code: TestCode,
 }
 
 /// What [`ExcludeMatcher::check`] decided for one file.
@@ -452,7 +537,21 @@ impl ExcludeMatcher {
             user: build_exclude_set(user)?,
             workspace_root: workspace_root.map(Path::to_path_buf),
             matched: user.iter().map(|_| AtomicBool::new(false)).collect(),
+            test_code: TestCode::Skip,
         })
+    }
+
+    /// The same globs, with test code left out of the walk or in it.
+    #[must_use]
+    pub fn with_test_code(
+        self,
+        test_code: TestCode,
+    ) -> Self {
+        Self { test_code, ..self }
+    }
+
+    pub(crate) fn test_code(&self) -> TestCode {
+        self.test_code
     }
 
     /// Every glob member-only and no workspace root: the single-base
@@ -563,7 +662,8 @@ pub struct TreeWalk {
 
 /// Analyze every `.rs` file under `root` that `excludes` leaves in, serving
 /// unchanged files from `cache` when there is one. A cache computes under
-/// its own `?` weight, which is expected to equal `try_weight`.
+/// its own `?` weight, which is expected to equal `try_weight`. Its entries
+/// hold no test code, so a walk that includes test code does not use it.
 #[must_use]
 pub fn walk_tree(
     root: &Path,
@@ -571,6 +671,7 @@ pub fn walk_tree(
     try_weight: f64,
     cache: Option<&ComplexityCache>,
 ) -> TreeWalk {
+    let cache = cache.filter(|_| excludes.test_code == TestCode::Skip);
     let files = rust_files_matching(root, excludes);
     let canonical_root = cache.and_then(|_| std::fs::canonicalize(root).ok());
     // Each file is independent, so rayon can schedule them across all
@@ -579,7 +680,7 @@ pub fn walk_tree(
         .par_iter()
         .map(|path| {
             let entry = cache.zip(cache_key(path, root, canonical_root.as_deref()));
-            analyze_walked_file(path, try_weight, entry)
+            analyze_walked_file(path, try_weight, entry, excludes.test_code)
         })
         .collect();
     let mut walk = TreeWalk::default();
@@ -654,8 +755,9 @@ fn analyze_walked_file(
     path: &Path,
     try_weight: f64,
     entry: Option<(&ComplexityCache, PathBuf)>,
+    test_code: TestCode,
 ) -> Option<AnalysedFile> {
-    analyze_bytes(path, try_weight, entry)
+    analyze_bytes(path, try_weight, entry, test_code)
         .inspect_err(|err| eprintln!("warning: could not analyze {}: {err}", path.display()))
         .ok()
 }
@@ -664,6 +766,7 @@ fn analyze_bytes(
     path: &Path,
     try_weight: f64,
     entry: Option<(&ComplexityCache, PathBuf)>,
+    test_code: TestCode,
 ) -> Result<AnalysedFile> {
     let context = || format!("reading source file {}", path.display());
     let bytes = std::fs::read(path).with_context(context)?;
@@ -673,12 +776,13 @@ fn analyze_bytes(
         return Ok((hit.functions, Some(hit.record)));
     }
     let source = std::str::from_utf8(&bytes).with_context(context)?;
-    let functions = analyze_source(path, source, try_weight)?;
+    let functions = analyze_source_with(path, source, try_weight, test_code)?;
     let record = entry.map(|(_, key)| FileRecord::new(key, &bytes, &functions));
     Ok((functions, record))
 }
 
-/// Every `.rs` file under `root` that survives `excludes` and `.gitignore`.
+/// Every `.rs` file under `root` that survives `excludes` and `.gitignore`,
+/// and that not only tests compile unless `excludes` takes test code in.
 ///
 /// Shared by the complexity pass and the duplicate pass so the two can never
 /// disagree about which files are in scope.
@@ -702,7 +806,7 @@ pub fn rust_files_matching(
 ) -> Vec<PathBuf> {
     // Single-threaded walk — the filesystem is inherently sequential and the
     // ignore crate is not Send.
-    ignore::WalkBuilder::new(root)
+    let files: Vec<PathBuf> = ignore::WalkBuilder::new(root)
         .standard_filters(true)
         .build()
         .filter_map(|result| {
@@ -719,11 +823,14 @@ pub fn rust_files_matching(
             if entry.path().extension().and_then(|e| e.to_str()) != Some("rs") {
                 return None;
             }
-            if excludes.check(root, entry.path()).excluded {
-                return None;
-            }
             Some(entry.path().to_path_buf())
         })
+        .collect();
+    // An excluded file can still declare modules, so this comes first.
+    let tests = excludes.test_code.skipped_files(&files);
+    files
+        .into_iter()
+        .filter(|file| !excludes.check(root, file).excluded && !tests.contains(file))
         .collect()
 }
 
@@ -1108,7 +1215,7 @@ impl Foo {
 
     #[test]
     fn test_functions_are_excluded() {
-        // Kills: removing the `has_attr(&node.attrs, "test")` early return.
+        // Kills: removing the `is_test_code(&node.attrs)` early return.
         let f = write_temp(
             r"
 fn real() -> i32 { 42 }
@@ -1280,7 +1387,7 @@ mod other_attribute {
     }
 
     #[test]
-    fn cfg_test_on_a_single_function_or_impl_is_still_scored() {
+    fn cfg_test_on_a_single_function_or_impl_is_not_scored() {
         let f = write_temp(
             r"
 #[cfg(test)]
@@ -1290,11 +1397,112 @@ struct S;
 impl S {
     fn gated_method(&self) -> i32 { 1 }
 }
+#[cfg(test)]
+trait Fake { fn stub(&self) -> i32 { 1 } }
+#[cfg(test)]
+const _: () = { fn in_const() {} };
+#[cfg(test)]
+static CALL: fn() = { fn in_static() {} in_static };
+#[tokio::test]
+async fn runs() {}
+#[cfg(not(test))]
+fn shipped() -> i32 { 1 }
+impl S {
+    #[cfg(test)]
+    fn peek(&self) -> i32 { 1 }
+    fn kept(&self) -> i32 { 1 }
+}
 ",
         );
         let fns = analyze_file(f.path()).expect("analyze");
         let names: Vec<_> = fns.iter().map(|fc| fc.name.as_str()).collect();
-        assert_eq!(names, ["gated_fn", "S::gated_method"]);
+        assert_eq!(names, ["shipped", "S::kept"]);
+        let source = std::fs::read_to_string(f.path()).expect("read");
+        let all = analyze_source_with(f.path(), &source, 1.0, TestCode::Include).expect("analyze");
+        assert_eq!(all.len(), 9, "{all:?}");
+    }
+
+    /// The files of a small crate that are in scope.
+    fn in_scope(files: &[(&str, &str)]) -> Vec<String> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, text) in files {
+            let file = dir.path().join(name);
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("folder");
+            std::fs::write(file, text).expect("write");
+        }
+        let excludes = ExcludeMatcher::member_only(&["tests/**", "**/*_tests.rs"]).expect("globs");
+        let mut found: Vec<String> = rust_files_matching(dir.path(), &excludes)
+            .iter()
+            .map(|f| {
+                let below = f.strip_prefix(dir.path()).expect("below");
+                below.to_string_lossy().replace('\\', "/")
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn files_that_only_tests_compile_are_out_of_scope() {
+        let files = [
+            (
+                "src/lib.rs",
+                "#[cfg(test)] mod fixtures; #[cfg(test)] mod parser_tests; mod parser;\n\
+                 #[cfg(test)] #[path = \"odd/name.rs\"] mod other;\n\
+                 mod inner { #[cfg(all(test, unix))] mod deep; }",
+            ),
+            ("src/fixtures.rs", "mod data; pub fn f() {}"),
+            ("src/fixtures/data.rs", "pub fn f() {}"),
+            ("src/parser_tests.rs", "mod cases;"),
+            ("src/parser_tests/cases.rs", "pub fn f() {}"),
+            ("src/parser.rs", "#[cfg(test)] mod samples; mod token;"),
+            ("src/parser/samples.rs", "pub fn f() {}"),
+            ("src/parser/token.rs", "pub fn f() {}"),
+            ("src/odd/name.rs", "pub fn f() {}"),
+            ("src/inner/deep.rs", "pub fn f() {}"),
+        ];
+        assert_eq!(
+            in_scope(&files),
+            ["src/lib.rs", "src/parser.rs", "src/parser/token.rs"]
+        );
+    }
+
+    #[test]
+    fn a_file_that_production_code_can_reach_stays_in_scope() {
+        let files = [
+            // Declared twice: for tests, and by another crate root without a gate.
+            (
+                "src/lib.rs",
+                "#[cfg(test)] mod shared; #[cfg(any(test, feature = \"x\"))] mod helper;",
+            ),
+            (
+                "src/main.rs",
+                "mod shared; #[cfg(not(test))] mod live; #[cfg(test)] mod listed;",
+            ),
+            ("src/shared.rs", "mod part;"),
+            ("src/shared/part.rs", "pub fn f() {}"),
+            ("src/helper.rs", "pub fn f() {}"),
+            ("src/live.rs", "pub fn f() {}"),
+            ("src/listed.rs", "pub fn f() {}"),
+            // A macro says nothing about when it applies.
+            (
+                "src/bin/tool.rs",
+                "cfg_if! { if #[cfg(unix)] { #[path = \"x\"] mod os; mod beside; } }",
+            ),
+            ("src/bin/beside.rs", "pub fn f() {}"),
+            // Nobody declares these two, and the third cannot be read.
+            ("src/lost.rs", "#[cfg(test)] mod r#type; pub fn f() {}"),
+            ("src/lost/type.rs", "pub fn f() {}"),
+            ("src/broken.rs", "#[cfg(test)] mod below; fn ("),
+            ("src/broken/below.rs", "pub fn f() {}"),
+        ];
+        let kept = in_scope(&files);
+        let gone: Vec<&str> = files
+            .iter()
+            .map(|f| f.0)
+            .filter(|f| !kept.iter().any(|k| k == f))
+            .collect();
+        assert_eq!(gone, ["src/listed.rs", "src/lost/type.rs"]);
     }
 
     #[test]
@@ -1784,6 +1992,27 @@ fn allowed() -> i32 { 42 }
     }
 
     #[test]
+    fn a_walk_that_includes_test_code_does_not_use_the_cache() {
+        use crate::cache::complexity::{ComplexityCache, Executable, Header};
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("a.rs"), "#[test] fn t() {}").expect("write");
+        let cache = ComplexityCache::empty(Header {
+            executable: Executable::current().expect("executable"),
+            try_weight: 1.0,
+        });
+        let excludes = ExcludeMatcher::default();
+        assert_eq!(
+            walk_tree(dir.path(), &excludes, 1.0, Some(&cache))
+                .records
+                .len(),
+            1
+        );
+        let excludes = excludes.with_test_code(TestCode::Include);
+        let walk = walk_tree(dir.path(), &excludes, 1.0, Some(&cache));
+        assert_eq!((walk.functions.len(), walk.records.len()), (1, 0));
+    }
+
+    #[test]
     fn a_missing_source_produces_no_functions_or_cache_record() {
         use crate::cache::complexity::{ComplexityCache, Executable, Header};
         let dir = tempfile::tempdir().unwrap();
@@ -1796,7 +2025,9 @@ fn allowed() -> i32 { 42 }
             },
             try_weight: 1.0,
         });
-        assert!(analyze_walked_file(&path, 1.0, Some((&cache, path.clone()))).is_none());
+        assert!(
+            analyze_walked_file(&path, 1.0, Some((&cache, path.clone())), TestCode::Skip).is_none()
+        );
     }
 
     #[test]
@@ -1834,7 +2065,7 @@ fn allowed() -> i32 { 42 }
         let dir = tempfile::tempdir().expect("temp dir");
         let file = dir.path().join("a.rs");
         std::fs::write(&file, "fn a() { if true {} }\n").expect("write");
-        let (fns, record) = analyze_walked_file(&file, 1.0, None).expect("parses");
+        let (fns, record) = analyze_walked_file(&file, 1.0, None, TestCode::Skip).expect("parses");
         assert_eq!(fns.len(), 1);
         assert!((fns[0].cyclomatic - 2.0).abs() < f64::EPSILON);
         assert!(record.is_none());

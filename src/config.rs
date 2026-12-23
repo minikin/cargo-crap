@@ -95,6 +95,13 @@ pub struct Config {
     #[serde(alias = "default_excludes")]
     pub default_excludes: Option<Vec<String>>,
 
+    /// Analyze test code like any other source: `#[test]` functions,
+    /// everything under `#[cfg(test)]`, and `tests/**` unless
+    /// `default-excludes` is set. Defaults to false.
+    /// Accepted as `include-tests` (house style) or `include_tests`.
+    #[serde(alias = "include_tests")]
+    pub include_tests: Option<bool>,
+
     /// Only show the top N crappiest functions.
     pub top: Option<usize>,
 
@@ -437,6 +444,18 @@ allow = ["Foo::*"]
             cfg.default_excludes.as_deref(),
             Some(&["tests/**".to_string()][..])
         );
+    }
+
+    #[test]
+    fn include_tests_is_parsed_in_both_spellings() {
+        for (text, expected) in [
+            ("", None),
+            ("include-tests = true\n", Some(true)),
+            ("include_tests = false\n", Some(false)),
+        ] {
+            let cfg: Config = toml::from_str(text).expect("valid config");
+            assert_eq!(cfg.include_tests, expected, "{text}");
+        }
     }
 
     #[test]

@@ -115,7 +115,7 @@ mod tests {
 
     /// The merge fixtures canonicalize temporary files, so test-only code must be excluded from this check.
     fn merge_delegates(source: &str) -> bool {
-        use crate::complexity::{has_attr, is_cfg_test};
+        use crate::complexity::{is_cfg_test, is_test_code};
         use syn::visit::{self, Visit};
         #[derive(Clone, Copy, Default)]
         enum Scope {
@@ -143,7 +143,7 @@ mod tests {
                     syn::Item::Fn(f) => &f.attrs,
                     _ => &[],
                 };
-                if has_attr(attrs, "test") || is_cfg_test(attrs) {
+                if is_test_code(attrs) {
                     return;
                 }
                 let parent = self.scope;
