@@ -4,6 +4,14 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ## [Unreleased]
 
+### Changed
+
+- crapts parses with oxc 0.164 instead of 0.159. The newer parser rejects more
+  invalid syntax, such as a Unicode escape in a JSX name (`<a\u200Db />`) or
+  `@(decorator)(args)`. A file that uses it gets a parse warning, and is an
+  input error under `--base` when it changed. The wording of some parse
+  warnings changed too.
+
 ## [0.2.0] - 2026-12-05
 
 ### Added

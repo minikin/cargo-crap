@@ -306,6 +306,40 @@ fn encoded_segments_preserve_distinct_utf16_content() {
 }
 
 #[test]
+fn literal_keys_name_every_member_form() {
+    for (key, expected) in [
+        ("\"a-b\"", "\"a-b\""),
+        ("\"ab\"", "ab"),
+        ("0x10", "16"),
+        ("0x10n", "16"),
+    ] {
+        for form in ["KEY", "[KEY]"] {
+            let source = "const o = { KEY() {}, get KEY() { return 1 }, set KEY(v) {} };
+                const p = { KEY: () => 0 };
+                class C { KEY() {} static KEY = () => 0; accessor KEY = () => 0 }
+                ({ KEY: x = () => 0 } = o);"
+                .replace("KEY", &form.replace("KEY", key));
+            assert_eq!(
+                clean_names("keys.ts", &source),
+                [
+                    "o::KEY",
+                    "o::get KEY",
+                    "o::set KEY",
+                    "p::KEY",
+                    "C::KEY",
+                    "C::static KEY",
+                    "C::constructor",
+                    "C::KEY#2",
+                    "KEY::x",
+                ]
+                .map(|name| name.replace("KEY", expected)),
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
 fn encode_segment_content_before_joining_segments() {
     for (source, expected) in [
         (r"const obj = { a\u200Db() {} }", &["obj::a%E2%80%8Db"][..]),
@@ -335,14 +369,27 @@ fn encode_segment_content_before_joining_segments() {
         clean_names("tag.tsx", "const e = <ns:Box ns:cb={() => 0} />"),
         ["e::<ns%3ABox ns%3Acb>"]
     );
-    assert_eq!(
-        clean_names("tag.tsx", r"const e = <a\u200Db c\u200Dd={() => 1}/>"),
-        ["e::<a%E2%80%8Db c%E2%80%8Dd>"]
-    );
-    assert_eq!(
-        clean_names("tag.tsx", r"const e = <A.\u{10400} x:a\u{200C}b={()=>1}/>"),
-        ["e::<A.𐐀 x%3Aa%E2%80%8Cb>"]
-    );
+    // JSX names take no escapes, so an escaped spelling is a recovered parse
+    // with the name of the literal one.
+    for (escaped, literal, expected) in [
+        (
+            r"const e = <a\u200Db c\u200Dd={() => 1}/>",
+            "const e = <a\u{200D}b c\u{200D}d={() => 1}/>",
+            "e::<a%E2%80%8Db c%E2%80%8Dd>",
+        ),
+        (
+            r"const e = <A.\u{10400} x:a\u{200C}b={()=>1}/>",
+            "const e = <A.\u{10400} x:a\u{200C}b={()=>1}/>",
+            "e::<A.𐐀 x%3Aa%E2%80%8Cb>",
+        ),
+    ] {
+        assert_eq!(clean_names("tag.tsx", literal), [expected]);
+        let analysis = analyze(Path::new("tag.tsx"), escaped.as_bytes(), Mode::Ordinary).unwrap();
+        assert_eq!(analysis.status, FileStatus::Recovered, "{escaped}");
+        assert_eq!(analysis.warnings.len(), 1, "{:?}", analysis.warnings);
+        assert_eq!(analysis.rows.len(), 1, "{escaped}");
+        assert_eq!(analysis.rows[0].name, expected, "{escaped}");
+    }
     let module = analyze(
         Path::new("module.ts"),
         br#"module "a/%2F\"b" { function f(){} }"#,
