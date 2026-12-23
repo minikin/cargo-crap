@@ -1116,6 +1116,14 @@ fn object_method_marker(kind: ObjectMethodKind) -> &'static str {
     }
 }
 
+fn class_method_marker(kind: MethodDefinitionKind) -> &'static str {
+    match kind {
+        MethodDefinitionKind::Get => "get ",
+        MethodDefinitionKind::Set => "set ",
+        _ => "",
+    }
+}
+
 fn member_binding(
     node: AstKind<'_>,
     source: Source<'_>,
@@ -1130,20 +1138,11 @@ fn member_binding(
             (&n.key, target, false, object_method_marker(n.kind))
         },
         AstKind::MethodDefinition(n) => {
-            let marker = match n.kind {
-                MethodDefinitionKind::Get => "get ",
-                MethodDefinitionKind::Set => "set ",
-                _ => "",
+            let target = Target {
+                direct: n.value.span,
+                scope: n.span,
             };
-            (
-                &n.key,
-                Target {
-                    direct: n.value.span,
-                    scope: n.span,
-                },
-                n.r#static,
-                marker,
-            )
+            (&n.key, target, n.r#static, class_method_marker(n.kind))
         },
         AstKind::PropertyDefinition(n) => (
             &n.key,
@@ -1175,6 +1174,17 @@ fn member_key(
     match key {
         PropertyKey::StaticIdentifier(id) => unquoted(id.name.as_str()),
         PropertyKey::PrivateIdentifier(id) => format!("#{}", unquoted(id.name.as_str())),
+        _ => value_key(key, source),
+    }
+}
+
+/// The name of a computed key, or of a string, number or `BigInt` written
+/// without brackets.
+fn value_key(
+    key: &PropertyKey<'_>,
+    source: Source<'_>,
+) -> String {
+    match key {
         PropertyKey::StaticStringLiteral(s) => string_key(s.value),
         PropertyKey::StaticNumericLiteral(n) => n.value.to_js_string(),
         PropertyKey::StaticBigIntLiteral(n) => n.value.to_string(),
