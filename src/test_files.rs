@@ -381,6 +381,53 @@ mod tests {
     }
 
     #[test]
+    fn macro_tokens_that_name_no_module_leave_the_gate_alone() {
+        let gated = "#[cfg(test)] mod shared;";
+        for tokens in [
+            "note! { let shared; }",
+            "note! { mod shared, }",
+            "note! { file = \"shared.rs\" }",
+            "note! { print!(\"shared.rs\") }",
+        ] {
+            let files = [
+                ("src/lib.rs", gated),
+                ("src/main.rs", &format!("mod other; {tokens}")),
+                ("src/shared.rs", ""),
+            ];
+            assert_eq!(dropped(&files), ["src/shared.rs"], "{tokens}");
+        }
+    }
+
+    #[test]
+    fn a_path_attribute_is_relative_to_the_folder_of_its_file() {
+        let files = [
+            ("src/lib.rs", "mod a;"),
+            ("src/a.rs", "#[cfg(test)] #[path = \"x.rs\"] mod y;"),
+            ("src/x.rs", ""),
+            ("src/a/x.rs", ""),
+        ];
+        assert_eq!(dropped(&files), ["src/x.rs"]);
+    }
+
+    #[test]
+    fn only_a_path_attribute_names_a_file() {
+        let lib = "#[cfg(test)] #[doc = \"other.rs\"] mod shared;";
+        let files = [
+            ("src/lib.rs", lib),
+            ("src/shared.rs", ""),
+            ("src/other.rs", ""),
+        ];
+        assert_eq!(dropped(&files), ["src/shared.rs"]);
+    }
+
+    #[test]
+    fn a_main_file_outside_the_target_folders_is_no_root() {
+        let lib = "#[cfg(test)] #[path = \"fake/main.rs\"] mod fake;";
+        let files = [("src/lib.rs", lib), ("src/fake/main.rs", "")];
+        assert_eq!(dropped(&files), ["src/fake/main.rs"]);
+    }
+
+    #[test]
     fn a_target_root_is_production_code_whoever_declares_it() {
         let tests = "#[cfg(test)] #[path = \"main.rs\"] mod cli;\n\
                      #[cfg(test)] #[path = \"bin/tool.rs\"] mod tool;\n\
