@@ -10,8 +10,8 @@ use oxc_ast::ast::{
     ClassBody, ClassElement, ClassType, ComputedMemberExpression, Declaration, Decorator,
     ExportDeclaration, ExportDefaultDeclaration, ExportDefaultDeclarationKind, Expression,
     Function, FunctionType, IdentifierName, LogicalExpression, MethodDefinition,
-    MethodDefinitionKind, ObjectProperty, ParenthesizedExpression, PrivateFieldExpression,
-    PrivateIdentifier, PropertyDefinition, PropertyKey, PropertyKind, Statement, StaticBlock,
+    MethodDefinitionKind, ObjectMethodProperty, ParenthesizedExpression, PrivateFieldExpression,
+    PrivateIdentifier, PropertyDefinition, PropertyKey, Statement, StaticBlock,
     StaticMemberExpression, TSAsExpression, TSClassImplements, TSInstantiationExpression,
     TSInterfaceDeclaration, TSNonNullExpression, TSSatisfiesExpression, TSType, TSTypeAssertion,
     TSTypeParameterInstantiation, TaggedTemplateExpression, TemplateLiteral,
@@ -713,11 +713,10 @@ impl<'s> Collector<'s> {
     fn key_extent(
         &self,
         key: &PropertyKey<'_>,
-        computed: bool,
         member: Span,
     ) -> Span {
         let span = key.span();
-        if !computed {
+        if !key.is_computed() {
             return span;
         }
         let tokens = self.source.tokens;
@@ -1254,7 +1253,7 @@ impl<'a> Visit<'a> for Collector<'_> {
         }
         let member = Span::new(method.span.start, method.value.span.start);
         let key = (method.kind != MethodDefinitionKind::Constructor)
-            .then(|| self.key_extent(&method.key, method.computed, member));
+            .then(|| self.key_extent(&method.key, member));
         let method_site = Method {
             function: method.value.span,
             start: method.span.start,
@@ -1265,24 +1264,20 @@ impl<'a> Visit<'a> for Collector<'_> {
         });
     }
 
-    fn visit_object_property(
+    fn visit_object_method_property(
         &mut self,
-        property: &ObjectProperty<'a>,
+        property: &ObjectMethodProperty<'a>,
     ) {
-        if property.method || property.kind != PropertyKind::Init {
-            let function = property.value.span();
-            let member = Span::new(property.span.start, function.start);
-            let method = Method {
-                function,
-                start: property.span.start,
-                key: Some(self.key_extent(&property.key, property.computed, member)),
-            };
-            self.with_method(method, |v| {
-                walk::walk_object_property(v, property);
-            });
-        } else {
-            walk::walk_object_property(self, property);
-        }
+        let function = property.value.span;
+        let member = Span::new(property.span.start, function.start);
+        let method = Method {
+            function,
+            start: property.span.start,
+            key: Some(self.key_extent(&property.key, member)),
+        };
+        self.with_method(method, |v| {
+            walk::walk_object_method_property(v, property);
+        });
     }
 
     fn visit_statement(

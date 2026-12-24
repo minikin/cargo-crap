@@ -74,13 +74,13 @@ indicatif = "0.18.4"
 lcov = "0.8"
 libc = "0.2"
 owo-colors = "4"
-oxc_allocator = "=0.159.0"
-oxc_ast = "=0.159.0"
-oxc_ast_visit = "=0.159.0"
-oxc_parser = "=0.159.0"
-oxc_span = "=0.159.0"
-oxc_str = "=0.159.0"
-oxc_syntax = "=0.159.0"
+oxc_allocator = "=0.164.0"
+oxc_ast = "=0.164.0"
+oxc_ast_visit = "=0.164.0"
+oxc_parser = "=0.164.0"
+oxc_span = "=0.164.0"
+oxc_str = "=0.164.0"
+oxc_syntax = "=0.164.0"
 percent-encoding = "2"
 proc-macro2 = "1"
 serde = "1"
@@ -161,6 +161,12 @@ pkg-fmt = "zip"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# With debug assertions on, oxc_parser checks every pointer of a parsed AST by
+# recursion, which overflows the stack on the long chains crapts walks without
+# recursing. The check guards Oxc's transfer to JavaScript, unused here.
+[profile.dev.package.oxc_parser]
+debug-assertions = false
 
 [profile.mutants]
 inherits = "dev"

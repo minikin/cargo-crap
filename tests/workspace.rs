@@ -294,7 +294,7 @@ fn add_the_analysis_library_and_its_pinned_dependencies() {
     for name in parser_pins {
         assert_eq!(
             shared["workspace"]["dependencies"][name].as_str(),
-            Some("=0.159.0"),
+            Some("=0.164.0"),
             "{name}"
         );
     }

@@ -3,11 +3,8 @@ use std::borrow::Cow;
 
 pub(super) type Tag = Cow<'static, str>;
 
-pub(super) fn key_kind(
-    key: &PropertyKey<'_>,
-    computed: bool,
-) -> &'static str {
-    if computed {
+pub(super) fn key_kind(key: &PropertyKey<'_>) -> &'static str {
+    if key.is_computed() {
         "computed"
     } else if key.is_private_identifier() {
         "private"
