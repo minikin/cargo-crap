@@ -1,25 +1,38 @@
 [package]
 name = "cargo-crap"
-version = "0.8.0"
-edition = "2024"
+version = "0.12.0"
+edition.workspace = true
 rust-version = "1.88"
-authors = ["Oleksandr Prokhorenko <warbles.lieu_04@icloud.com>"]
-license = "MIT"
+authors.workspace = true
+license.workspace = true
 description = "Change Risk Anti-Patterns (CRAP) metric for Rust projects"
-repository = "https://github.com/minikin/cargo-crap"
-homepage = "https://github.com/minikin/cargo-crap"
+repository.workspace = true
+homepage.workspace = true
 documentation = "https://docs.rs/cargo-crap"
 readme = "README.md"
 exclude = [
+    "AGENTS.md",
     "CLAUDE.md",
     "KEELER.md",
     "Justfile",
-    ".cargo-mutants.toml",
+    "llms.txt",
+    ".cargo/mutants.toml",
+    ".cargo-crap.toml",
     ".claude/",
     ".github/",
     ".idea/",
-    "docs/",
+    "actions/",
+    # Spec 66: the binary embeds this one page.
+    "docs/*",
+    "!docs/agent-guide.md",
+    "npm/",
     "reviews/",
+    "scripts/action/crapts/",
+    "scripts/action/test.sh",
+    "scripts/bench/",
+    "scripts/corpus/",
+    "scripts/gates/",
+    "scripts/release/",
     "specs/",
     "tests/",
     "clippy.toml",
@@ -30,6 +43,68 @@ exclude = [
 keywords = ["cargo", "code-quality", "coverage", "complexity", "metrics"]
 categories = ["development-tools::cargo-plugins", "development-tools::testing"]
 
+# `examples/` and `tests/fixtures/` hold packages of their own. Cargo refuses
+# a package under a workspace that neither lists nor excludes it.
+[workspace]
+members = ["crates/cargo-crap-core", "crates/crapts"]
+exclude = ["examples", "tests/fixtures"]
+resolver = "3"
+
+# No `version` here: each package carries its own. The goldens record the
+# report version as a placeholder only when it equals cargo-crap's, so they
+# catch a report stamped by the core only while the two differ.
+# `scripts/release/prep.sh` edits the first `version =` line of this file,
+# and badges.yml reads the first `license =` line.
+[workspace.package]
+edition = "2024"
+authors = ["Oleksandr Prokhorenko <warbles.lieu_04@icloud.com>"]
+license = "MIT"
+repository = "https://github.com/minikin/cargo-crap"
+homepage = "https://github.com/minikin/cargo-crap"
+
+[workspace.dependencies]
+cargo-crap-core = { path = "crates/cargo-crap-core", version = "=0.4.0" }
+anyhow = "1"
+clap = "4.4"
+comfy-table = "7"
+globset = "0.4"
+ignore = "0.4"
+rayon = "1"
+indicatif = "0.18.4"
+lcov = "0.8"
+libc = "0.2"
+owo-colors = "4"
+oxc_allocator = "=0.164.0"
+oxc_ast = "=0.164.0"
+oxc_ast_visit = "=0.164.0"
+oxc_parser = "=0.164.0"
+oxc_span = "=0.164.0"
+oxc_str = "=0.164.0"
+oxc_syntax = "=0.164.0"
+percent-encoding = "2"
+proc-macro2 = "1"
+serde = "1"
+serde_json = "1"
+sha2 = { version = "=0.10.9", default-features = false }
+quote = "1"
+syn = "2"
+toml = { version = "0.8", default-features = false }
+# Display width of table text, the same measure comfy-table lays out by.
+unicode-width = "0.2"
+# TypeSafe triage (spec 30): a small blocking client, no gzip.
+ureq = { version = "3.4", default-features = false }
+
+tempfile = "3"
+assert_cmd = "2"
+predicates = "3"
+flate2 = { version = "1", default-features = false }
+jsonschema = { version = "0.46", default-features = false }
+proptest = "1.11.0"
+# Scheme 1's reference tables must stay on Unicode 16.0.0.
+regex-syntax = "=0.8.12"
+# Snapshots of the human tables at fixed widths (spec 20).
+insta = "1"
+
 [[bin]]
 name = "cargo-crap"
 path = "src/main.rs"
@@ -39,42 +114,34 @@ name = "cargo_crap"
 path = "src/lib.rs"
 
 [dependencies]
-anyhow = "1"
-clap = { version = "4.4", features = ["derive"] }
-comfy-table = "7"
-globset = "0.4"
-ignore = "0.4"
-rayon = "1"
-indicatif = "0.18.4"
-lcov = "0.8"
-owo-colors = "4"
-percent-encoding = "2"
-proc-macro2 = { version = "1", features = ["span-locations"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
-quote = "1"
-syn = { version = "2", features = ["full", "visit", "printing"] }
-toml = { version = "0.8", default-features = false, features = ["parse"] }
-# Display width of table text, the same measure comfy-table lays out by.
-unicode-width = "0.2"
-# TypeSafe triage (spec 30): a small blocking client; rustls, no gzip.
-# Optional: only the `triage` feature compiles a network client in.
-ureq = { version = "3.4", default-features = false, features = ["rustls"], optional = true }
+cargo-crap-core.workspace = true
+anyhow.workspace = true
+clap = { workspace = true, features = ["derive"] }
+globset.workspace = true
+ignore.workspace = true
+rayon.workspace = true
+indicatif.workspace = true
+proc-macro2 = { workspace = true, features = ["span-locations"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+quote.workspace = true
+syn = { workspace = true, features = ["full", "visit", "printing"] }
+toml = { workspace = true, features = ["parse"] }
 
 [features]
 # Duplicate-pair triage by a TypeSafe model (spec 30). Off by default: a plain
 # `cargo install cargo-crap` compiles no HTTP client and no TLS stack. The
 # release binaries are built with it.
-triage = ["dep:ureq"]
+triage = ["cargo-crap-core/triage"]
 
 [dev-dependencies]
-tempfile = "3"
-assert_cmd = "2"
-predicates = "3"
-jsonschema = { version = "0.46", default-features = false }
-proptest = "1.11.0"
-# Snapshots of the human tables at fixed widths (spec 20).
-insta = "1"
+tempfile.workspace = true
+assert_cmd.workspace = true
+predicates.workspace = true
+jsonschema.workspace = true
+proptest.workspace = true
+insta.workspace = true
+unicode-width.workspace = true
 
 # docs.rs documents every feature, so the triage client appears in the docs.
 [package.metadata.docs.rs]
@@ -95,11 +162,20 @@ pkg-fmt = "zip"
 lto = "thin"
 codegen-units = 1
 
+# With debug assertions on, oxc_parser checks every pointer of a parsed AST by
+# recursion, which overflows the stack on the long chains crapts walks without
+# recursing. The check guards Oxc's transfer to JavaScript, unused here.
+[profile.dev.package.oxc_parser]
+debug-assertions = false
+
 [profile.mutants]
 inherits = "dev"
 debug = 0
 
-[lints.clippy]
+[lints]
+workspace = true
+
+[workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 # Require `#[expect(clippy::rule)]` instead of `#[allow(clippy::rule)]`.
 # `expect` errors if the lint stops firing, forcing maintainers to remove

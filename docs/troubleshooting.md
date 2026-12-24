@@ -1,14 +1,18 @@
 # Troubleshooting
 
-**Every function shows `—` or 0% coverage.** One cause is a missing `--lcov`.
-Every function is then scored as if it had 0% coverage, CRAP collapses to
-`CC² + CC` and the whole table reads red, which is a look at the complexity
-distribution rather than a CRAP run. The other cause is an LCOV file and an
-analyzed tree that describe different scopes, usually a coverage run scoped
-to one crate against an analysis scoped to the workspace, or the reverse.
-`cargo-crap` detects that case and prints analyzed / LCOV / matched file
-counts to stderr before the report, with examples of files present on only
-one side.
+**The report shows missing coverage or 0%.** A dash in the coverage column
+means the function's file matched no LCOV `SF` record or its span contained
+no `DA` records. For example, a `#[cfg(windows)]` function has no line data
+in a Linux coverage run. Use `--missing skip` to omit functions with missing
+coverage, or merge LCOV reports across targets to include their line data.
+Measured 0% means the span contains `DA` records and none of those lines ran.
+
+If every function has missing coverage, check that you passed `--lcov` and
+that coverage and analysis use the same scope. By default, missing coverage
+is scored as 0%, giving `CC² + CC`. When the file sets diverge, such as a
+single-crate coverage run analyzed as a workspace, `cargo-crap` prints
+analyzed, LCOV and matched file counts to stderr with examples of files
+present on only one side.
 
 See [The path-matching problem](explanation/path-matching.md) for how coverage paths are matched to source files.
 
@@ -19,7 +23,10 @@ See [The path-matching problem](explanation/path-matching.md) for how coverage p
 `?` counts, and the same section explains why.
 
 **`--baseline` reports functions as `removed` that clearly still exist.**
-Baseline entries are filtered through the current run's exclusions before
-comparison, so this is usually a scope change instead: a `-p` subset run
-against a whole-workspace baseline, or an `--exclude` added since. Match
-the scope, or regenerate the baseline once.
+Baseline entries are filtered through the current run's exclusions and `-p`
+selection before comparison, so neither causes it. A renamed function shows
+as removed beside a `new` row, and so does a moved function whose match is
+ambiguous, such as one of several same-named functions. A run with a
+narrower `--path` than the baseline's leaves every function outside it
+removed. Record the baseline with the run's own `--path`, or regenerate it
+once.

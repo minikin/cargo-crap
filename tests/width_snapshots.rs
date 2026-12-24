@@ -27,6 +27,9 @@ fn entry(
         coverage,
         crap,
         crate_name: None,
+        signals: None,
+        fingerprint: None,
+        signal_spans: cargo_crap::signals::Spans::default(),
         uncovered: Vec::new(),
     }
 }
@@ -67,7 +70,7 @@ fn options(
         format: Format::Human,
         uncovered_hints,
         width: Some(width),
-        ..RenderOptions::default()
+        ..RenderOptions::new(&cargo_crap::tool::CARGO_CRAP)
     }
 }
 
@@ -153,6 +156,8 @@ fn delta(
         current,
         baseline_crap,
         status,
+        baseline_signals: None,
+        reasons: Vec::new(),
         previous_file: previous_file.map(PathBuf::from),
     }
 }

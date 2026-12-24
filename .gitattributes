@@ -1,0 +1,4 @@
+crates/crapts/tests/fixtures/corpus/** -text
+*.gz binary
+# `cargo crap --agent-guide` prints this file: the same bytes on every system.
+docs/agent-guide.md text eol=lf

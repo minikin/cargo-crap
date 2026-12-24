@@ -4,47 +4,16 @@
 //! arbitrary span. Nested items are visited so that a `fn` declared inside
 //! another function's body is a candidate in its own right.
 
-use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use syn::visit::{self, Visit};
 use syn::{Block, File, ImplItemFn, ItemFn, ItemMod, Signature, TraitItemFn};
 
-use super::fingerprint::{Fingerprint, fingerprints};
+use super::fingerprint::fingerprints;
 use super::normalize::normalize;
 use crate::complexity::{has_attr, is_cfg_test};
 
-/// Where one function is, and what it is called.
-///
-/// Carried apart from the fingerprints because it is all a reported pair
-/// needs: the sets answer "how alike", the location answers "which two", and
-/// only the second survives into the report.
-///
-/// The field order is the ordering. File and start line alone are not a total
-/// order — `fn a() {} fn b() {}` on one line share both, and a tie there would
-/// let the order functions happened to be discovered in leak into the report.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Location {
-    /// File the function was found in.
-    pub file: PathBuf,
-    /// 1-indexed first line, inclusive.
-    pub start_line: usize,
-    /// 1-indexed last line, inclusive.
-    pub end_line: usize,
-    /// Function or method name, as written.
-    pub name: String,
-}
-
-/// One function, located and fingerprinted.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FunctionPrint {
-    /// Where it is and what it is called.
-    pub location: Location,
-    /// Number of nodes in the normalized tree.
-    pub node_count: usize,
-    /// Every distinct normalized subtree shape in the function.
-    pub prints: BTreeSet<Fingerprint>,
-}
+pub use super::model::{FunctionPrint, Location};
 
 /// Fingerprint every function and method in a parsed file.
 #[must_use]
@@ -52,46 +21,107 @@ pub fn functions_in_file(
     file: &File,
     path: &Path,
 ) -> Vec<FunctionPrint> {
+    collect(file, path, print)
+}
+
+/// Where one function's text starts and ends: its location plus the
+/// columns of its `fn` token on the first line and of the end of its
+/// closing brace on the last. Columns count characters, as `proc-macro2`
+/// does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionSpan {
+    pub location: Location,
+    pub start_column: usize,
+    pub end_column: usize,
+}
+
+/// The span of every function [`functions_in_file`] would fingerprint, in
+/// the same order, without fingerprinting any.
+#[must_use]
+pub fn function_spans(
+    file: &File,
+    path: &Path,
+) -> Vec<FunctionSpan> {
+    collect(file, path, span)
+}
+
+/// One `each` result per function in scope, in visiting order, so
+/// fingerprinting and span collection agree on which functions exist.
+fn collect<T>(
+    file: &File,
+    path: &Path,
+    each: fn(&Path, &Signature, &Block) -> T,
+) -> Vec<T> {
     let mut collector = Collector {
-        file: path.to_path_buf(),
+        path,
+        each,
         out: Vec::new(),
     };
     collector.visit_file(file);
     collector.out
 }
 
-struct Collector {
-    file: PathBuf,
-    out: Vec<FunctionPrint>,
+fn print(
+    path: &Path,
+    sig: &Signature,
+    block: &Block,
+) -> FunctionPrint {
+    let tree = normalize(sig, block);
+    FunctionPrint {
+        location: location(path, sig, block),
+        node_count: tree.node_count(),
+        prints: fingerprints(&tree),
+    }
 }
 
-impl Collector {
-    /// Fingerprint one function and file it under its location.
-    ///
-    /// A free `fn`, a method in an `impl` and a trait's default method are
-    /// different syntax for the same thing here, and all reach this through
-    /// their signature and block — so the span arithmetic that locates a
-    /// function is written once and the forms cannot drift apart.
+fn span(
+    path: &Path,
+    sig: &Signature,
+    block: &Block,
+) -> FunctionSpan {
+    FunctionSpan {
+        location: location(path, sig, block),
+        start_column: sig.fn_token.span.start().column,
+        end_column: block.brace_token.span.close().end().column,
+    }
+}
+
+/// A free `fn`, a method in an `impl` and a trait's default method are
+/// different syntax for the same thing here, and all reach this through
+/// their signature and block, so the span arithmetic that locates a
+/// function is written once and the forms cannot drift apart.
+fn location(
+    path: &Path,
+    sig: &Signature,
+    block: &Block,
+) -> Location {
+    Location {
+        file: path.to_path_buf(),
+        start_line: sig.fn_token.span.start().line,
+        end_line: block.brace_token.span.close().end().line,
+        name: sig.ident.to_string(),
+    }
+}
+
+/// Walks a file and keeps `each` of every function in scope.
+struct Collector<'p, T> {
+    path: &'p Path,
+    each: fn(&Path, &Signature, &Block) -> T,
+    out: Vec<T>,
+}
+
+impl<T> Collector<'_, T> {
     fn record(
         &mut self,
         sig: &Signature,
         block: &Block,
     ) {
-        let tree = normalize(sig, block);
-        self.out.push(FunctionPrint {
-            location: Location {
-                file: self.file.clone(),
-                start_line: sig.fn_token.span.start().line,
-                end_line: block.brace_token.span.close().end().line,
-                name: sig.ident.to_string(),
-            },
-            node_count: tree.node_count(),
-            prints: fingerprints(&tree),
-        });
+        let item = (self.each)(self.path, sig, block);
+        self.out.push(item);
     }
 }
 
-impl<'ast> Visit<'ast> for Collector {
+impl<'ast, T> Visit<'ast> for Collector<'_, T> {
     fn visit_item_fn(
         &mut self,
         node: &'ast ItemFn,
@@ -134,12 +164,21 @@ impl<'ast> Visit<'ast> for Collector {
         visit::visit_trait_item_fn(self, node);
     }
 
+    fn visit_file(
+        &mut self,
+        node: &'ast File,
+    ) {
+        if !is_cfg_test(&node.attrs) {
+            visit::visit_file(self, node);
+        }
+    }
+
     fn visit_item_mod(
         &mut self,
         node: &'ast ItemMod,
     ) {
-        // Not recursed into at all: everything inside a `#[cfg(test)]` module
-        // is test code, whatever it is named.
+        // Not recursed into at all: everything inside a module gated on
+        // `test` is test code, whatever it is named.
         if !is_cfg_test(&node.attrs) {
             visit::visit_item_mod(self, node);
         }
@@ -162,6 +201,85 @@ pub fn functions_in_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::duplicates::compare::{find_pairs, jaccard};
+
+    fn fns(src: &str) -> Vec<FunctionPrint> {
+        functions_in_source(src, Path::new("a.rs")).expect("test source must parse")
+    }
+
+    const ALPHA_BETA: &str = "
+        fn alpha(xs: &[i32]) -> Vec<i32> {
+            let mut ys = Vec::new();
+            for x in xs { if x % 2 == 1 { ys.push(x + 1); } }
+            ys
+        }
+        fn beta(items: &[i32]) -> Vec<i32> {
+            let mut kept = Vec::new();
+            for item in items { if item % 2 == 0 { kept.push(item + 1); } }
+            kept
+        }
+    ";
+
+    #[test]
+    fn the_alpha_beta_pair_scores_one() {
+        let f = fns(ALPHA_BETA);
+        assert_eq!(f.len(), 2);
+        assert!((jaccard(&f[0], &f[1]) - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn parsed_locations_span_each_function_from_fn_to_closing_brace() {
+        let functions = fns(ALPHA_BETA);
+        let locations: Vec<_> = functions
+            .iter()
+            .map(|f| {
+                (
+                    f.location.name.as_str(),
+                    f.location.start_line,
+                    f.location.end_line,
+                )
+            })
+            .collect();
+        assert_eq!(locations, [("alpha", 2, 6), ("beta", 7, 11)]);
+    }
+
+    #[test]
+    fn identical_functions_are_reported_at_one() {
+        let f = fns("fn a(x: i32) -> i32 { x + 1 } fn b(x: i32) -> i32 { x + 1 }");
+        let pairs = find_pairs(&f, 0.82);
+        assert_eq!(pairs.len(), 1);
+        assert!((pairs[0].score - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn partially_similar_functions_score_between_the_extremes() {
+        let f = fns("
+            fn a(v: V) { for x in v { if p(x) { g(x); } } }
+            fn b(v: V) { for x in v { if p(x) { g(x); } } h(v); k(v); m(v); }
+        ");
+        let score = jaccard(&f[0], &f[1]);
+        assert!(
+            score > 0.0 && score < 1.0,
+            "expected a partial score, got {score}"
+        );
+    }
+
+    #[test]
+    fn unrelated_functions_fall_below_the_default_threshold() {
+        let f = fns(r#"
+            fn a(name: &str) -> String { format!("{}-{}", name, name.len()) }
+            fn b(path: &Path) -> Result<usize, Error> {
+                let file = File::open(path)?;
+                let mut n = 0;
+                for line in BufReader::new(file).lines() { if line?.is_empty() { n += 1; } }
+                Ok(n)
+            }
+        "#);
+        assert!(
+            find_pairs(&f, 0.82).is_empty(),
+            "unrelated shapes must not pair"
+        );
+    }
 
     const MIXED: &str = "
         fn real_a(xs: &[i32]) -> i32 { let mut n = 0; for x in xs { n += x; } n }
@@ -241,6 +359,33 @@ mod tests {
             2,
             "exactly the production functions: {found:?}"
         );
+    }
+
+    #[test]
+    fn modules_gated_on_test_and_more_are_not_compared() {
+        let f = fns(r#"
+            fn real(xs: &[i32]) -> i32 { let mut n = 0; for x in xs { n += x; } n }
+            #[cfg(all(test, feature = "integration"))]
+            mod integration {
+                fn helper(v: &[i32]) -> i32 { let mut n = 0; for x in v { n += x; } n }
+            }
+        "#);
+        let found: Vec<_> = f.iter().map(|p| p.location.name.as_str()).collect();
+        assert_eq!(found, ["real"]);
+    }
+
+    #[test]
+    fn a_file_gated_on_test_is_not_extracted() {
+        let gated = names(
+            "#![cfg(all(test, feature = \"integration\"))]
+            fn helper(v: &[i32]) -> i32 { let mut n = 0; for x in v { n += x; } n }",
+        );
+        assert_eq!(gated, Vec::<String>::new());
+        let production = names(
+            "#![cfg(not(test))]
+            fn kept(v: &[i32]) -> i32 { let mut n = 0; for x in v { n += x; } n }",
+        );
+        assert_eq!(production, ["kept"]);
     }
 
     #[test]

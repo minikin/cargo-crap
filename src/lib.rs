@@ -50,6 +50,7 @@
 //!     complexity, coverage,
 //!     merge::{MissingCoveragePolicy, merge},
 //!     report::{RenderOptions, render},
+//!     tool::CARGO_CRAP,
 //! };
 //! use std::io;
 //!
@@ -67,9 +68,9 @@
 //! //    treated as 0% covered (the pessimistic default, safest for CI gates).
 //! let entries = merge(fns, cov, MissingCoveragePolicy::Pessimistic).entries;
 //!
-//! // 4. Render the human-readable table to stdout. `RenderOptions`
-//! //    defaults to the CLI defaults: threshold 30, human format.
-//! render(&entries, &RenderOptions::default(), &mut io::stdout())?;
+//! // `RenderOptions::new`
+//! //    takes the CLI defaults: threshold 30, human format.
+//! render(&entries, &RenderOptions::new(&CARGO_CRAP), &mut io::stdout())?;
 //!
 //! # Ok::<(), anyhow::Error>(())
 //! ```
@@ -116,6 +117,7 @@
 //!     delta::{DEFAULT_EPSILON, compute_delta, load_baseline},
 //!     merge::{MissingCoveragePolicy, merge},
 //!     report::{RenderOptions, render_delta},
+//!     tool::CARGO_CRAP,
 //! };
 //! use std::io;
 //!
@@ -127,12 +129,12 @@
 //! let entries = merge(fns, cov, MissingCoveragePolicy::Pessimistic).entries;
 //!
 //! // Load baseline saved by a previous `--format json --output baseline.json` run.
-//! let baseline = load_baseline(std::path::Path::new("baseline.json"))?;
+//! let baseline = load_baseline(std::path::Path::new("baseline.json"), &CARGO_CRAP)?;
 //! let report = compute_delta(&entries, &baseline, DEFAULT_EPSILON);
 //!
 //! // Exit non-zero if any function regressed.
 //! if report.regression_count() > 0 {
-//!     render_delta(&report, &RenderOptions::default(), &mut io::stdout())?;
+//!     render_delta(&report, &RenderOptions::new(&CARGO_CRAP), &mut io::stdout())?;
 //!     std::process::exit(1);
 //! }
 //! # Ok::<(), anyhow::Error>(())
@@ -143,21 +145,35 @@
 //! | Module | Role |
 //! |---|---|
 //! | [`cache`] | What is kept on disk between runs, under `<target>/cargo-crap/`. |
+//! | [`changed`] | Functions touched since a merge base: selection, verdicts and the report section. |
+//! | [`plan`] | Whether a coverage run can change the changed-function gate. |
 //! | [`score`] | The CRAP formula and the `Clean`/`Crappy` classifier. No I/O. |
 //! | [`complexity`] | `syn`-based AST walker. Produces `(file, function, span, CC)` per function. |
-//! | [`coverage`] | LCOV parser. Produces `(file, line) → hit-count` maps. |
-//! | [`merge`] | Joins complexity with coverage. Handles all path-matching cases. |
+//! | [`signals::model`], [`signals::config`], [`signals::compute`](mod@signals::compute) | Signal measurements, configuration and Rust syntax walker. |
+//! | [`entry`], [`paths`] | Report rows, ordering, scope diagnostics and coverage path assignment. |
+//! | [`duplicates::model`], [`duplicates::verdict`] | Duplicate function identities, fingerprints and triage verdicts. |
+//! | [`coverage::lcov`] | LCOV parser. Produces `(file, line) → hit-count` maps. |
+//! | [`merge`] | Joins Rust function spans with assigned coverage records. |
 //! | [`delta`] | Baseline comparison. Computes per-function deltas and regression counts. |
 //! | [`duplicates`] | Structural duplicate detection: normalize each function's AST, fingerprint its subtrees, compare pairs by Jaccard similarity. Optional triage of the pairs by a `TypeSafe` model lives in `duplicates::triage` (the HTTP client needs the `triage` feature). |
 //! | [`report`] | Renders `Vec<CrapEntry>` or `DeltaReport` as a human table, JSON, GitHub annotations, Markdown, a PR comment, SARIF, or a Shields.io badge. |
 //! | [`config`] | Loads `.cargo-crap.toml` by walking up from CWD. |
+//! | [`gate`] | Score and signal gate verdicts for a completed report. |
+//! | [`filter`] | Compiles allow patterns and selects rows for display. |
+//! | [`run`] | Prepares baselines, renders reports, flushes the output and returns the gate outcome. |
+//! | [`policy`] | A front end's choices for rendering, row ordering, baseline pairing and gates. |
+//! | [`tool`] | cargo-crap's [`report::Tool`]: the name, version and URLs its reports carry. |
+
+pub use cargo_crap_core::{
+    coverage, delta, entry, filter, gate, paths, policy, report, run, score,
+};
 
 pub mod cache;
+pub mod changed;
 pub mod complexity;
 pub mod config;
-pub mod coverage;
-pub mod delta;
 pub mod duplicates;
 pub mod merge;
-pub mod report;
-pub mod score;
+pub mod plan;
+pub mod signals;
+pub mod tool;

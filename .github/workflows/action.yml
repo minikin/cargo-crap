@@ -1,0 +1,1740 @@
+name: Action
+
+# No job reads untrusted event text: outputs reach `run:` through `env:`.
+on:
+  pull_request:
+    paths:
+      - 'action.yml'
+      - 'actions/crapts/**'
+      - 'scripts/action/crapts/**'
+      - 'npm/crapts/**'
+      - 'crates/crapts/**'
+      - '.github/workflows/release-crapts.yml'
+      - 'scripts/action/**'
+      - '.github/workflows/action.yml'
+      - 'src/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  push:
+    branches: [main]
+    paths:
+      - 'action.yml'
+      - 'actions/crapts/**'
+      - 'scripts/action/crapts/**'
+      - 'npm/crapts/**'
+      - 'crates/crapts/**'
+      - '.github/workflows/release-crapts.yml'
+      - 'scripts/action/**'
+      - '.github/workflows/action.yml'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  scripts:
+    name: Action scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Shell tests
+        run: bash scripts/action/test.sh
+      - name: Shellcheck
+        run: shellcheck -x scripts/action/*.sh scripts/action/crapts/*.sh
+      # Catches what a run cannot: a context used where it is not allowed
+      # rejects the whole workflow, and a bare `! grep` never fails a step.
+      - name: Actionlint
+        run: |
+          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.7/scripts/download-actionlint.bash) 1.7.7
+          ./actionlint -ignore SC2016 .github/workflows/_build.yml .github/workflows/release.yml .github/workflows/release-crapts.yml .github/workflows/ci.yml .github/workflows/action.yml .github/workflows/demo.yml .github/workflows/mutants-full.yml
+
+  build:
+    name: Build cargo-crap
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --features triage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: target/release/cargo-crap
+          retention-days: 1
+
+  push-report:
+    name: A push run writes the report to the job summary
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A small tested crate
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/cargo-crap"
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop"
+      - uses: ./
+        id: crap
+        with:
+          # A push run: the workflow's own pull request is not this one.
+          base: ""
+          comment: false
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+      - name: The report, the summary and the outputs
+        env:
+          CRAPPY: ${{ steps.crap.outputs.crappy }}
+          REPORT: ${{ steps.crap.outputs.report }}
+        run: |
+          test "$CRAPPY" = 0
+          grep -q '`shipping`' "$REPORT"
+          grep -q 'none exceed CRAP threshold' "$REPORT"
+          # The step's job summary, copied beside the report.
+          grep -q '`shipping`' "$(dirname "$REPORT")/summary.md"
+
+  version:
+    name: A chosen cargo-crap version is installed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: A small tested crate
+        run: scripts/action/fixture.sh "$RUNNER_TEMP/shop"
+      - uses: ./
+        with:
+          # A push run: the workflow's own pull request is not this one.
+          base: ""
+          # Not the default, so the input is what picks it.
+          version: 0.6.1
+          working-directory: ${{ runner.temp }}/shop
+      - name: That release is on the path
+        run: test "$(cargo-crap --version)" = "cargo-crap 0.6.1"
+
+  binary:
+    name: A given binary is used instead of a download
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      # No chmod: the artifact arrives without its execute bit, and the
+      # Action restores it.
+      - name: A small tested crate
+        run: scripts/action/fixture.sh "$RUNNER_TEMP/shop"
+      - uses: ./
+        with:
+          # A push run: the workflow's own pull request is not this one.
+          base: ""
+          comment: false
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+      - name: Nothing was downloaded, and a copy of the built binary scored
+        run: |
+          test ! -e "$RUNNER_TEMP/cargo-crap-bin"
+          used="$(command -v cargo-crap)"
+          case "$used" in "$RUNNER_TEMP"/cargo-crap-given.*/cargo-crap) ;; *) exit 1 ;; esac
+          cmp "$used" "$RUNNER_TEMP/bin/cargo-crap"
+
+  binary-renamed:
+    name: A renamed binary is used, and not a sibling named cargo-crap
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: The binary under another name, beside a decoy
+        run: |
+          mv "$RUNNER_TEMP/bin/cargo-crap" "$RUNNER_TEMP/bin/crap-under-test"
+          printf '#!/bin/sh\nexit 3\n' > "$RUNNER_TEMP/bin/cargo-crap"
+          chmod +x "$RUNNER_TEMP/bin/cargo-crap"
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop"
+      - uses: ./
+        id: crap
+        with:
+          base: ""
+          comment: false
+          binary: ${{ runner.temp }}/bin/crap-under-test
+          working-directory: ${{ runner.temp }}/shop
+      - name: The renamed binary scored
+        env:
+          CRAPPY: ${{ steps.crap.outputs.crappy }}
+        run: test "$CRAPPY" = 0
+
+  fail-above:
+    name: The fail-above gate fails the step after the outputs are set
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A small tested crate
+        run: scripts/action/fixture.sh "$RUNNER_TEMP/shop"
+      - uses: ./
+        id: crap
+        continue-on-error: true
+        with:
+          # A push run: the workflow's own pull request is not this one.
+          base: ""
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          args: --threshold 2
+          fail-above: true
+      - name: The step failed, and still counted
+        env:
+          OUTCOME: ${{ steps.crap.outcome }}
+          CRAPPY: ${{ steps.crap.outputs.crappy }}
+        run: |
+          test "$OUTCOME" = failure
+          test "$CRAPPY" = 1
+
+  pr-regression:
+    name: A pull request is compared with its base commit
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A pull request that raises one function's score
+        id: shop
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" regress
+          echo "base=$(fixture_git -C "$RUNNER_TEMP/shop" rev-parse HEAD~1)" >> "$GITHUB_OUTPUT"
+      - uses: ./
+        id: crap
+        continue-on-error: true
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          base: ${{ steps.shop.outputs.base }}
+          comment: false
+      - name: The regression is reported, counted and fails the step
+        env:
+          OUTCOME: ${{ steps.crap.outcome }}
+          REGRESSED: ${{ steps.crap.outputs.regressed }}
+          REPORT: ${{ steps.crap.outputs.report }}
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          test "$OUTCOME" = failure
+          test "$REGRESSED" = 1
+          grep -q '1 CRAP regression' "$REPORT"
+          test "$(fixture_git -C "$RUNNER_TEMP/shop" log -1 --format=%s)" = pr
+
+  pr-steady:
+    name: A pull request without regressions passes
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A pull request that only rewords a comment, and a local edit
+        id: shop
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" steady
+          echo "base=$(fixture_git -C "$RUNNER_TEMP/shop" rev-parse HEAD~1)" >> "$GITHUB_OUTPUT"
+          echo "// generated by the job" >> "$RUNNER_TEMP/shop/src/lib.rs"
+      - uses: ./
+        id: crap
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          base: ${{ steps.shop.outputs.base }}
+          comment: false
+      - name: No regression is reported, and the local edit survived
+        env:
+          REGRESSED: ${{ steps.crap.outputs.regressed }}
+          REPORT: ${{ steps.crap.outputs.report }}
+        run: |
+          test "$REGRESSED" = 0
+          grep -q 'No CRAP regressions' "$REPORT"
+          tail -n 1 "$RUNNER_TEMP/shop/src/lib.rs" | grep -q 'generated by the job'
+
+  pr-broken-base:
+    name: A base commit that fails leaves the pull request checked out
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A base commit that does not compile
+        id: shop
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" broken-base
+          echo "base=$(fixture_git -C "$RUNNER_TEMP/shop" rev-parse HEAD~1)" >> "$GITHUB_OUTPUT"
+      - uses: ./
+        id: crap
+        continue-on-error: true
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          base: ${{ steps.shop.outputs.base }}
+          comment: false
+      - name: The step failed, on the pull request's commit, with a clean tree
+        env:
+          OUTCOME: ${{ steps.crap.outcome }}
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          test "$OUTCOME" = failure
+          test "$(fixture_git -C "$RUNNER_TEMP/shop" log -1 --format=%s)" = pr
+          test -z "$(fixture_git -C "$RUNNER_TEMP/shop" status --porcelain --untracked-files=no)"
+
+  given-lcov:
+    name: An existing LCOV file skips the coverage run
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A pull request, a baseline of its base commit, and an LCOV file
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          chmod +x "$RUNNER_TEMP/bin/cargo-crap"
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" regress
+          cd "$RUNNER_TEMP/shop"
+          fixture_git checkout -q HEAD~1
+          "$RUNNER_TEMP/bin/cargo-crap" --path . --format json --output base.json
+          fixture_git checkout -q -
+          # Every line of `shipping` covered: a run of its own tests would not.
+          { echo "SF:src/lib.rs"; for l in $(seq 2 14); do echo "DA:$l,1"; done; echo end_of_record; } > lcov.info
+      - uses: ./
+        id: crap
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          lcov: lcov.info
+          baseline: base.json
+          comment: false
+      - name: No tests ran, and the given coverage and baseline were used
+        env:
+          REPORT: ${{ steps.crap.outputs.report }}
+        run: |
+          # Not installed, and no coverage file of the Action's own.
+          if command -v cargo-llvm-cov; then exit 1; fi
+          test ! -e "$(dirname "$REPORT")/lcov.info"
+          grep -q '| 100.0 |' "$REPORT"
+          # Compared with the file: no base-commit run left its record.
+          test ! -e "$(dirname "$REPORT")/base.json"
+          grep -q '↑ 0 regressed' "$REPORT"
+
+  given-baseline:
+    name: A given baseline file replaces the base-commit run
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A pull request and a baseline recorded without coverage
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          chmod +x "$RUNNER_TEMP/bin/cargo-crap"
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" steady
+          cd "$RUNNER_TEMP/shop"
+          fixture_git checkout -q HEAD~1
+          "$RUNNER_TEMP/bin/cargo-crap" --path . --format json --output base.json
+          fixture_git checkout -q -
+      - uses: ./
+        id: crap
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          baseline: base.json
+          comment: false
+          # No such commit, and never looked up: the baseline replaces it.
+          base: "0000000000000000000000000000000000000000"
+      - name: Compared with the file, not with a run of the base commit
+        env:
+          REPORT: ${{ steps.crap.outputs.report }}
+        run: |
+          # Without coverage the file scored `shipping` higher, so it improved.
+          # A base-commit run with coverage would leave it unchanged.
+          grep -q '↓ 1 improved' "$REPORT"
+          test ! -e "$(dirname "$REPORT")/base.json"
+
+  pr-unknown-base:
+    name: A base commit that cannot be found fails the step
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A pull request
+        run: scripts/action/fixture.sh "$RUNNER_TEMP/shop" steady
+      - uses: ./
+        id: crap
+        continue-on-error: true
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          base: "1234567890123456789012345678901234567890"
+          comment: false
+      - name: Failed, rather than compared with the pull request itself
+        env:
+          OUTCOME: ${{ steps.crap.outcome }}
+          REPORT: ${{ steps.crap.outputs.report }}
+        run: |
+          test "$OUTCOME" = failure
+          test -z "$REPORT"
+
+  given-lcov-alone:
+    name: An LCOV file without a baseline cannot gate a pull request
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A pull request and an LCOV file
+        id: shop
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" steady
+          echo "base=$(fixture_git -C "$RUNNER_TEMP/shop" rev-parse HEAD~1)" >> "$GITHUB_OUTPUT"
+          { echo "SF:src/lib.rs"; echo "DA:2,1"; echo end_of_record; } > "$RUNNER_TEMP/shop/lcov.info"
+      - uses: ./
+        id: gated
+        continue-on-error: true
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          base: ${{ steps.shop.outputs.base }}
+          comment: false
+          lcov: lcov.info
+      - uses: ./
+        id: ungated
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          base: ${{ steps.shop.outputs.base }}
+          comment: false
+          lcov: lcov.info
+          fail-regression: false
+      - name: Refused under the gate, reported without it
+        env:
+          GATED: ${{ steps.gated.outcome }}
+          REPORT: ${{ steps.ungated.outputs.report }}
+        run: |
+          test "$GATED" = failure
+          grep -q '`shipping`' "$REPORT"
+
+  pr-config:
+    name: The base-commit run uses the pull request's config
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A base commit whose config excludes the crate
+        id: shop
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" config-skew
+          echo "base=$(fixture_git -C "$RUNNER_TEMP/shop" rev-parse HEAD~1)" >> "$GITHUB_OUTPUT"
+      - uses: ./
+        id: crap
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          base: ${{ steps.shop.outputs.base }}
+          comment: false
+      - name: Under the base commit's own config every function would be new
+        env:
+          REPORT: ${{ steps.crap.outputs.report }}
+        run: grep -q '★ 0 new' "$REPORT"
+
+  pr-triage:
+    name: The base-commit run never pays for triage
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A pair only the base holds, a new pair in the pull request, triage on
+        id: shop
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" lone-copy
+          printf '[duplicates]\nenabled = true\n\n[duplicates.triage]\nenabled = true\n' \
+            > "$RUNNER_TEMP/shop/.cargo-crap.toml"
+          echo "base=$(fixture_git -C "$RUNNER_TEMP/shop" rev-parse HEAD~1)" >> "$GITHUB_OUTPUT"
+          python3 scripts/action/stub.py 8765 "$RUNNER_TEMP/api.log" triage &
+          sleep 1
+      - uses: ./
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          base: ${{ steps.shop.outputs.base }}
+          comment: false
+        env:
+          TYPESAFE_API_KEY: not-a-key
+          TYPESAFE_BASE_URL: http://127.0.0.1:8765
+      - name: Only the pull request's new pair was asked about
+        run: |
+          grep -q 'keep_a' "$RUNNER_TEMP/api.log"
+          if grep -q 'fn two' "$RUNNER_TEMP/api.log"; then exit 1; fi
+          if grep -q '"triage"' "$RUNNER_TEMP"/cargo-crap.*/base.json; then exit 1; fi
+
+  pr-budget:
+    name: The triage budget is spent once per job
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: Five new groups, none cached, and a budget of two
+        id: shop
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" five-groups
+          printf '[duplicates]\nenabled = true\n\n[duplicates.triage]\nenabled = true\nmax-requests = 2\n' \
+            > "$RUNNER_TEMP/shop/.cargo-crap.toml"
+          echo "base=$(fixture_git -C "$RUNNER_TEMP/shop" rev-parse HEAD~1)" >> "$GITHUB_OUTPUT"
+          python3 scripts/action/stub.py 8765 "$RUNNER_TEMP/api.log" verdicts &
+          sleep 1
+      - uses: ./
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          base: ${{ steps.shop.outputs.base }}
+          comment: false
+        env:
+          TYPESAFE_API_KEY: not-a-key
+          TYPESAFE_BASE_URL: http://127.0.0.1:8765
+      # Five groups, so a second paid run would have three more to ask.
+      - name: Two requests in the whole job, over five groups
+        run: |
+          test "$(grep -c '/v1/systemone' "$RUNNER_TEMP/api.log")" = 2
+          groups="$(cargo-crap --path "$RUNNER_TEMP/shop" --duplicates --format json 2> /dev/null \
+            | python3 -c 'import json, sys; print(len(json.load(sys.stdin)["duplicate_groups"]))')"
+          test "$groups" = 5
+
+  bad-args:
+    name: Arguments that cannot be split fail the step
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A small tested crate
+        run: scripts/action/fixture.sh "$RUNNER_TEMP/shop"
+      - uses: ./
+        id: crap
+        continue-on-error: true
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          base: ""
+          args: --threshold 20'
+      # The split is the first thing the score step writes to its directory:
+      # an empty words file and nothing else means it stopped there.
+      - name: Failed at the split, before anything was scored
+        env:
+          OUTCOME: ${{ steps.crap.outcome }}
+          REPORT: ${{ steps.crap.outputs.report }}
+        run: |
+          test "$OUTCOME" = failure
+          test -z "$REPORT"
+          work=("$RUNNER_TEMP"/cargo-crap.*)
+          test "${#work[@]}" = 1
+          test "$(ls -A "${work[0]}")" = args.words
+          test ! -s "${work[0]}/args.words"
+
+  pr-args:
+    name: Extra arguments reach cargo-crap
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A file both commits hold
+        id: shop
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" extra
+          echo "base=$(fixture_git -C "$RUNNER_TEMP/shop" rev-parse HEAD~1)" >> "$GITHUB_OUTPUT"
+      - uses: ./
+        id: crap
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          base: ${{ steps.shop.outputs.base }}
+          comment: false
+          args: --exclude 'src/extra.rs'
+      # The comparison would hide a base run that ignored them: the loaded
+      # baseline is filtered with the pull request's excludes anyway. So the
+      # base run's own record is what is read.
+      - name: The base run excluded the file too
+        env:
+          REPORT: ${{ steps.crap.outputs.report }}
+        run: |
+          base="$(dirname "$REPORT")/base.json"
+          grep -q '"shipping"' "$base"
+          if grep -q 'extra_one' "$base"; then exit 1; fi
+
+  changed-skipped:
+    name: A pull request whose verdict needs no coverage runs no tests
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      CARGO_CRAP_TEST_API_URL: http://127.0.0.1:8765
+      CARGO_CRAP_TEST_PR_NUMBER: "42"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A pull request that edits a simple function, and an API
+        id: shop
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" small-edit
+          echo "base=$(fixture_git -C "$RUNNER_TEMP/shop" rev-parse HEAD~1)" >> "$GITHUB_OUTPUT"
+          python3 scripts/action/stub.py 8765 "$RUNNER_TEMP/api.log" github &
+          sleep 1
+      - uses: ./
+        id: crap
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          base: ${{ steps.shop.outputs.base }}
+          fail-changed: true
+          github-token: fixture-token
+      - name: Nothing was installed or built, and the comment says why
+        env:
+          COVERAGE: ${{ steps.crap.outputs.coverage }}
+          CHANGED: ${{ steps.crap.outputs.changed }}
+          REPORT: ${{ steps.crap.outputs.report }}
+        run: |
+          test "$COVERAGE" = skipped
+          test "$CHANGED" = 0
+          if command -v cargo-llvm-cov; then exit 1; fi
+          test ! -e "$RUNNER_TEMP/shop/target/llvm-cov-target"
+          grep -q 'No coverage run is needed' "$REPORT"
+          grep -q '"method": "POST".*No coverage run is needed' "$RUNNER_TEMP/api.log"
+
+  changed-failing:
+    name: A pull request whose verdict depends on coverage runs it once
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      CARGO_CRAP_TEST_API_URL: http://127.0.0.1:8765
+      CARGO_CRAP_TEST_PR_NUMBER: "42"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A pull request that adds an untested function, and an API
+        id: shop
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" add-untested
+          echo "base=$(fixture_git -C "$RUNNER_TEMP/shop" rev-parse HEAD~1)" >> "$GITHUB_OUTPUT"
+          python3 scripts/action/stub.py 8765 "$RUNNER_TEMP/api.log" github &
+          sleep 1
+      - uses: ./
+        id: crap
+        continue-on-error: true
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          base: ${{ steps.shop.outputs.base }}
+          fail-changed: true
+          github-token: fixture-token
+      - name: Commented, then failed, with no run of the base commit
+        env:
+          OUTCOME: ${{ steps.crap.outcome }}
+          COVERAGE: ${{ steps.crap.outputs.coverage }}
+          CHANGED: ${{ steps.crap.outputs.changed }}
+          REPORT: ${{ steps.crap.outputs.report }}
+        run: |
+          test "$OUTCOME" = failure
+          test "$COVERAGE" = ran
+          test "$CHANGED" = 1
+          test ! -e "$(dirname "$REPORT")/base.json"
+          grep -q '"method": "POST".*legacy' "$RUNNER_TEMP/api.log"
+
+  changed-shallow:
+    name: A checkout of one commit is enough
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A checkout of one commit, whose base has moved on
+        id: shop
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          scripts/action/fixture.sh "$RUNNER_TEMP/origin" small-edit
+          cd "$RUNNER_TEMP/origin"
+          fixture_git branch feature
+          fixture_git checkout -q -b target HEAD~1
+          fixture_git -c user.name=f -c user.email=f@e commit -q --allow-empty -m 'target moves on'
+          fixture_git clone -q --depth 1 --branch feature "file://$PWD" "$RUNNER_TEMP/shop"
+          echo "base=$(fixture_git rev-parse target)" >> "$GITHUB_OUTPUT"
+          echo "merge-base=$(fixture_git rev-parse --short=12 feature~1)" >> "$GITHUB_OUTPUT"
+      - uses: ./
+        id: crap
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          base: ${{ steps.shop.outputs.base }}
+          fail-changed: true
+          comment: false
+      - name: Compared with the merge base
+        env:
+          COVERAGE: ${{ steps.crap.outputs.coverage }}
+          MERGE_BASE: ${{ steps.shop.outputs.merge-base }}
+          REPORT: ${{ steps.crap.outputs.report }}
+        run: |
+          test "$COVERAGE" = skipped
+          grep -q "merge base $MERGE_BASE" "$REPORT"
+
+  comment-update:
+    name: A second run updates the comment instead of adding one
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      CARGO_CRAP_TEST_API_URL: http://127.0.0.1:8765
+      CARGO_CRAP_TEST_PR_NUMBER: "42"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A regression, and an API holding the comment of an earlier run
+        run: |
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" regress
+          scripts/action/prepared.sh "$RUNNER_TEMP/shop" "$RUNNER_TEMP/bin/cargo-crap"
+          python3 scripts/action/stub.py 8765 "$RUNNER_TEMP/api.log" github \
+            --foreign-bot $'<!-- cargo-crap-report -->\nanother bot\'s report' \
+            --existing $'<!-- cargo-crap-report -->\nan earlier report' &
+          sleep 1
+      - uses: ./
+        id: crap
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          lcov: lcov.info
+          baseline: base.json
+          github-token: fixture-token
+          fail-regression: false
+      - name: The earlier comment was updated, not the other bot's, and none was added
+        env:
+          REPORT: ${{ steps.crap.outputs.report }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          grep -q '"method": "PATCH", "path": "/repos/[^/]*/[^/]*/issues/comments/7"' "$RUNNER_TEMP/api.log"
+          if grep -q '"method": "PATCH", "path": "/repos/[^/]*/[^/]*/issues/comments/6"' "$RUNNER_TEMP/api.log"; then exit 1; fi
+          if grep -q '"method": "POST", "path": "/repos/' "$RUNNER_TEMP/api.log"; then exit 1; fi
+          # The links name the pull request's head, or the pushed commit.
+          grep -q "/blob/${HEAD_SHA:-$GITHUB_SHA}/" "$REPORT"
+
+  comment-fork:
+    name: A fork's pull request gets the report in the job summary
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      CARGO_CRAP_TEST_API_URL: http://127.0.0.1:8765
+      CARGO_CRAP_TEST_PR_NUMBER: "42"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A regression, and an API that refuses every write
+        run: |
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" regress
+          scripts/action/prepared.sh "$RUNNER_TEMP/shop" "$RUNNER_TEMP/bin/cargo-crap"
+          python3 scripts/action/stub.py 8765 "$RUNNER_TEMP/api.log" github --forbid &
+          sleep 1
+      - uses: ./
+        id: gated
+        continue-on-error: true
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          lcov: lcov.info
+          baseline: base.json
+          github-token: fixture-token
+      # Without the gate, a refused comment alone must not fail the step:
+      # it warns, it does not crash.
+      - uses: ./
+        id: ungated
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          lcov: lcov.info
+          baseline: base.json
+          github-token: fixture-token
+          fail-regression: false
+      - name: Refused, summarised, and still gated
+        env:
+          GATED: ${{ steps.gated.outcome }}
+          REPORT: ${{ steps.gated.outputs.report }}
+        run: |
+          grep -q '"method": "POST"' "$RUNNER_TEMP/api.log"
+          grep -q '1 CRAP regression' "$(dirname "$REPORT")/summary.md"
+          test "$GATED" = failure
+
+  comment-markers:
+    name: Two comments with their own markers stay apart
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      CARGO_CRAP_TEST_API_URL: http://127.0.0.1:8765
+      CARGO_CRAP_TEST_PR_NUMBER: "42"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A pull request, and a stand-in GitHub API
+        run: |
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" steady
+          scripts/action/prepared.sh "$RUNNER_TEMP/shop" "$RUNNER_TEMP/bin/cargo-crap"
+          python3 scripts/action/stub.py 8765 "$RUNNER_TEMP/api.log" github &
+          sleep 1
+      - uses: ./
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          lcov: lcov.info
+          baseline: base.json
+          github-token: fixture-token
+      - uses: ./
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          lcov: lcov.info
+          baseline: base.json
+          github-token: fixture-token
+          comment-marker: "<!-- cargo-crap-report-demo -->"
+      - uses: ./
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          lcov: lcov.info
+          baseline: base.json
+          github-token: fixture-token
+      - uses: ./
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          lcov: lcov.info
+          baseline: base.json
+          github-token: fixture-token
+          comment-marker: "<!-- cargo-crap-report-demo -->"
+      - name: Two comments, each updated by its own step
+        run: |
+          python3 - "$RUNNER_TEMP/api.log" <<'PY'
+          import json, sys
+          log = [json.loads(line) for line in open(sys.argv[1])]
+          posts = [json.loads(r["body"])["body"] for r in log if r["method"] == "POST"]
+          patches = [(r["path"].rsplit("/", 1)[1], json.loads(r["body"])["body"]) for r in log if r["method"] == "PATCH"]
+          first = [p.splitlines()[0] for p in posts]
+          assert first == ["<!-- cargo-crap-report -->", "<!-- cargo-crap-report-demo -->"], first
+          updated = [(i, b.splitlines()[0]) for i, b in patches]
+          assert updated == [("100", "<!-- cargo-crap-report -->"), ("101", "<!-- cargo-crap-report-demo -->")], updated
+          demo = [b for i, b in patches if i == "101"]
+          assert all("<!-- cargo-crap-report -->" not in b for b in demo), demo
+          PY
+
+  comment-empty-marker:
+    name: An empty comment marker is refused
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      CARGO_CRAP_TEST_API_URL: http://127.0.0.1:8765
+      CARGO_CRAP_TEST_PR_NUMBER: "42"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A pull request, and someone else's comment on it
+        run: |
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" steady
+          scripts/action/prepared.sh "$RUNNER_TEMP/shop" "$RUNNER_TEMP/bin/cargo-crap"
+          python3 scripts/action/stub.py 8765 "$RUNNER_TEMP/api.log" github \
+            --existing 'Looks good to me' &
+          sleep 1
+      - uses: ./
+        id: crap
+        continue-on-error: true
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          lcov: lcov.info
+          baseline: base.json
+          github-token: fixture-token
+          comment-marker: ""
+      - name: Refused, and the other comment untouched
+        env:
+          OUTCOME: ${{ steps.crap.outcome }}
+        run: |
+          test "$OUTCOME" = failure
+          if grep -q '"method": "PATCH"' "$RUNNER_TEMP/api.log"; then exit 1; fi
+
+  links-in-subdirectory:
+    name: Links reach a crate in a subdirectory
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A regression in a crate under crates/shop
+        run: |
+          scripts/action/fixture.sh "$RUNNER_TEMP/repo" regress crates/shop
+          scripts/action/prepared.sh "$RUNNER_TEMP/repo/crates/shop" "$RUNNER_TEMP/bin/cargo-crap"
+      - uses: ./
+        id: crap
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/repo/crates/shop
+          lcov: lcov.info
+          baseline: base.json
+          fail-regression: false
+          comment: false
+      - name: The links carry the subdirectory
+        env:
+          REPORT: ${{ steps.crap.outputs.report }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: grep -q "/blob/${HEAD_SHA:-$GITHUB_SHA}/crates/shop/" "$REPORT"
+
+  own-checkout:
+    name: The Action survives running inside the checkout it compares
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      # The demo's case: `uses: ./` from the repository being compared, whose
+      # base commit does not hold the Action's scripts at all.
+      - name: A pull request that also adds the Action itself
+        id: shop
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          scripts/action/fixture.sh "$GITHUB_WORKSPACE/selftest" steady
+          : > selftest/.cargo-crap.toml
+          mkdir -p selftest/scripts
+          cp action.yml selftest/
+          cp -R scripts/action selftest/scripts/
+          fixture_git -C selftest add -A
+          fixture_git -C selftest -c user.name=fixture -c user.email=fixture@example.com commit -q --amend --no-edit
+          echo "base=$(fixture_git -C selftest rev-parse HEAD~1)" >> "$GITHUB_OUTPUT"
+      - uses: ./selftest
+        id: crap
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: selftest
+          base: ${{ steps.shop.outputs.base }}
+          comment: false
+      - name: Compared, and back on the pull request's commit
+        env:
+          REPORT: ${{ steps.crap.outputs.report }}
+        run: |
+          grep -q 'No CRAP regressions' "$REPORT"
+          test -f selftest/scripts/action/score.sh
+
+  platforms:
+    name: It runs on Linux, macOS and Windows runners (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      # A pull request, so the base-commit run is exercised on every platform.
+      - name: A pull request that only rewords a comment
+        id: shop
+        shell: bash
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" steady
+          echo "base=$(fixture_git -C "$RUNNER_TEMP/shop" rev-parse HEAD~1)" >> "$GITHUB_OUTPUT"
+      - uses: ./
+        id: crap
+        with:
+          # The newest release that exists: the default names this commit's
+          # version, released only after it lands. The release workflow runs
+          # the Action with the default on every platform before moving v1.
+          version: latest
+          base: ${{ steps.shop.outputs.base }}
+          comment: false
+          working-directory: ${{ runner.temp }}/shop
+      - name: The comparison was written, back on the pull request's commit
+        shell: bash
+        env:
+          REPORT: ${{ steps.crap.outputs.report }}
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          grep -q 'No CRAP regressions' "$REPORT"
+          test "$(fixture_git -C "$RUNNER_TEMP/shop" log -1 --format=%s)" = pr
+
+  comment-anonymous:
+    name: A token whose account cannot be told writes a new comment
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      CARGO_CRAP_TEST_API_URL: http://127.0.0.1:8765
+      CARGO_CRAP_TEST_PR_NUMBER: "42"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A bot comment with the marker, and an API that will not say who the token is
+        run: |
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" steady
+          scripts/action/prepared.sh "$RUNNER_TEMP/shop" "$RUNNER_TEMP/bin/cargo-crap"
+          python3 scripts/action/stub.py 8765 "$RUNNER_TEMP/api.log" github --anonymous \
+            --foreign-bot $'<!-- cargo-crap-report -->\nanother bot\'s report' &
+          sleep 1
+      - uses: ./
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          lcov: lcov.info
+          baseline: base.json
+          github-token: fixture-token
+      - name: A new comment, and the bot's untouched
+        run: |
+          grep -q '"method": "POST", "path": "/repos/' "$RUNNER_TEMP/api.log"
+          if grep -q '"method": "PATCH"' "$RUNNER_TEMP/api.log"; then exit 1; fi
+
+  comment-refused:
+    name: A comment GitHub refuses as too large warns, and the gate decides
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      CARGO_CRAP_TEST_API_URL: http://127.0.0.1:8765
+      CARGO_CRAP_TEST_PR_NUMBER: "42"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: An API that refuses every body over ten characters
+        run: |
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" steady
+          scripts/action/prepared.sh "$RUNNER_TEMP/shop" "$RUNNER_TEMP/bin/cargo-crap"
+          python3 scripts/action/stub.py 8765 "$RUNNER_TEMP/api.log" github --reject-over 10 &
+          sleep 1
+      - uses: ./
+        id: crap
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          lcov: lcov.info
+          baseline: base.json
+          github-token: fixture-token
+      - name: Passed, after the write was tried
+        env:
+          OUTCOME: ${{ steps.crap.outcome }}
+        run: |
+          test "$OUTCOME" = success
+          grep -q '"method": "POST", "path": "/repos/' "$RUNNER_TEMP/api.log"
+
+  comment-marker-lines:
+    name: A marker of more than one line, or with spaces around it, is refused
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      CARGO_CRAP_TEST_API_URL: http://127.0.0.1:8765
+      CARGO_CRAP_TEST_PR_NUMBER: "42"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A pull request, and a stand-in GitHub API
+        run: |
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" steady
+          scripts/action/prepared.sh "$RUNNER_TEMP/shop" "$RUNNER_TEMP/bin/cargo-crap"
+          python3 scripts/action/stub.py 8765 "$RUNNER_TEMP/api.log" github &
+          sleep 1
+      - uses: ./
+        id: two-lines
+        continue-on-error: true
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          lcov: lcov.info
+          baseline: base.json
+          github-token: fixture-token
+          comment-marker: |
+            <!-- one -->
+            <!-- two -->
+      - uses: ./
+        id: spaced
+        continue-on-error: true
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          lcov: lcov.info
+          baseline: base.json
+          github-token: fixture-token
+          comment-marker: "<!-- spaced --> "
+      - name: Both refused, and nothing written
+        env:
+          TWO_LINES: ${{ steps.two-lines.outcome }}
+          SPACED: ${{ steps.spaced.outcome }}
+        run: |
+          test "$TWO_LINES" = failure
+          test "$SPACED" = failure
+          if grep -q -e '"method": "POST"' -e '"method": "PATCH"' "$RUNNER_TEMP/api.log"; then exit 1; fi
+
+  pr-filtered-baseline:
+    name: A rise across a min in config is a regression, not a new function
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      # `shipping` scores 3.2 at the base and 6.2 in the pull request.
+      - name: A pull request whose regression crosses the config's min
+        id: shop
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" regress
+          printf '"min" = 5\n' > "$RUNNER_TEMP/shop/.cargo-crap.toml"
+          echo "base=$(fixture_git -C "$RUNNER_TEMP/shop" rev-parse HEAD~1)" >> "$GITHUB_OUTPUT"
+      - uses: ./
+        id: crap
+        continue-on-error: true
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          base: ${{ steps.shop.outputs.base }}
+          comment: false
+      - uses: ./
+        id: pr-old-binary
+        continue-on-error: true
+        with:
+          version: 0.9.0
+          working-directory: ${{ runner.temp }}/shop
+          base: ${{ steps.shop.outputs.base }}
+          comment: false
+      - name: Caught, and the release without --all-rows refuses rather than passes
+        env:
+          OUTCOME: ${{ steps.crap.outcome }}
+          REGRESSED: ${{ steps.crap.outputs.regressed }}
+          REPORT: ${{ steps.crap.outputs.report }}
+          OLD: ${{ steps.pr-old-binary.outcome }}
+          OLD_REPORT: ${{ steps.pr-old-binary.outputs.report }}
+        run: |
+          test "$OUTCOME" = failure
+          test "$REGRESSED" = 1
+          grep -q '"shipping"' "$(dirname "$REPORT")/base.json"
+          test "$OLD" = failure
+          test -z "$OLD_REPORT"
+
+  config-gates:
+    name: A gate in config or args still delivers the report
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      CARGO_CRAP_TEST_API_URL: http://127.0.0.1:8765
+      CARGO_CRAP_TEST_PR_NUMBER: "42"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A config that gates on a threshold both commits cross
+        id: shop
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" steady
+          printf 'fail-above = true\nthreshold = 2\n' > "$RUNNER_TEMP/shop/.cargo-crap.toml"
+          echo "base=$(fixture_git -C "$RUNNER_TEMP/shop" rev-parse HEAD~1)" >> "$GITHUB_OUTPUT"
+          python3 scripts/action/stub.py 8765 "$RUNNER_TEMP/api.log" github &
+          sleep 1
+      - uses: ./
+        id: config
+        continue-on-error: true
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          base: ${{ steps.shop.outputs.base }}
+          github-token: fixture-token
+      - uses: ./
+        id: args
+        continue-on-error: true
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          base: ""
+          comment: false
+          args: --threshold 2 --fail-above
+          fail-above: true
+      - name: Both failed, after the outputs, the summary and the comment
+        env:
+          CONFIG: ${{ steps.config.outcome }}
+          CONFIG_CRAPPY: ${{ steps.config.outputs.crappy }}
+          CONFIG_REPORT: ${{ steps.config.outputs.report }}
+          ARGS: ${{ steps.args.outcome }}
+          ARGS_CRAPPY: ${{ steps.args.outputs.crappy }}
+        run: |
+          test "$CONFIG" = failure
+          test "$CONFIG_CRAPPY" = 1
+          grep -q '`shipping`' "$(dirname "$CONFIG_REPORT")/summary.md"
+          grep -q '"method": "POST", "path": "/repos/' "$RUNNER_TEMP/api.log"
+          test "$ARGS" = failure
+          test "$ARGS_CRAPPY" = 1
+
+  pr-signals:
+    name: A signal-only regression is counted, hidden rows included
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A pull request that nests a branch deeper, signals on
+        run: |
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" signal
+          printf '[signals]\nenabled = true\n' > "$RUNNER_TEMP/shop/.cargo-crap.toml"
+          scripts/action/prepared.sh "$RUNNER_TEMP/shop" "$RUNNER_TEMP/bin/cargo-crap"
+      - uses: ./
+        id: crap
+        continue-on-error: true
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          lcov: lcov.info
+          baseline: base.json
+          comment: false
+          # Hides every row: the signal count covers them all the same.
+          args: --min 100
+      - name: Failed with no score regression and two gated signals
+        env:
+          OUTCOME: ${{ steps.crap.outcome }}
+          REGRESSED: ${{ steps.crap.outputs.regressed }}
+          SIGNALS: ${{ steps.crap.outputs.signal-regressions }}
+        run: |
+          test "$OUTCOME" = failure
+          test "$REGRESSED" = 0
+          test "$SIGNALS" = 2
+
+  pr-keys:
+    name: Provider keys reach no build script and no test
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A pull request whose build script and test record what they see
+        id: shop
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" key-probe
+          echo "base=$(fixture_git -C "$RUNNER_TEMP/shop" rev-parse HEAD~1)" >> "$GITHUB_OUTPUT"
+      - uses: ./
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          base: ${{ steps.shop.outputs.base }}
+          comment: false
+        env:
+          KEY_PROBE: ${{ runner.temp }}/seen
+          TYPESAFE_API_KEY: not-a-key
+          OPENAI_API_KEY: not-a-key
+      - name: No key on either commit
+        run: |
+          test "$(grep -c '^unset$' "$RUNNER_TEMP/seen")" -ge 4
+          if grep -q '^set$' "$RUNNER_TEMP/seen"; then exit 1; fi
+
+  pr-checkout-state:
+    name: The base-commit run leaves the caller's checkout as it was
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A branch, a staged and an unstaged edit, an untracked file the base tracks, a sibling worktree
+        id: shop
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" base-only
+          cd "$RUNNER_TEMP/shop"
+          echo "base=$(fixture_git rev-parse HEAD~1)" >> "$GITHUB_OUTPUT"
+          fixture_git switch -q -c feature
+          echo "// staged" >> src/lib.rs
+          fixture_git add src/lib.rs
+          echo "// unstaged" >> src/lib.rs
+          echo local > src/old.rs
+          fixture_git worktree add -q --detach "$RUNNER_TEMP/sibling" HEAD
+      - uses: ./
+        id: crap
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          base: ${{ steps.shop.outputs.base }}
+          comment: false
+      - name: Everything kept, and only the sibling worktree left
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/shop"
+          test "$(fixture_git symbolic-ref --short HEAD)" = feature
+          fixture_git diff --cached | grep -q '^+// staged'
+          test "$(tail -n 1 src/lib.rs)" = "// unstaged"
+          test "$(cat src/old.rs)" = local
+          test "$(fixture_git worktree list | wc -l)" -eq 2
+          test -f "$RUNNER_TEMP/sibling/src/lib.rs"
+
+  pr-submodule:
+    name: A base commit whose submodules cannot be fetched fails the step
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A base commit with a submodule nobody can fetch
+        id: shop
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" submodule
+          echo "base=$(fixture_git -C "$RUNNER_TEMP/shop" rev-parse HEAD~1)" >> "$GITHUB_OUTPUT"
+      - uses: ./
+        id: crap
+        continue-on-error: true
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          base: ${{ steps.shop.outputs.base }}
+          comment: false
+      - name: Failed, with no worktree left behind
+        env:
+          OUTCOME: ${{ steps.crap.outcome }}
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          test "$OUTCOME" = failure
+          test "$(fixture_git -C "$RUNNER_TEMP/shop" worktree list | wc -l)" -eq 1
+
+  args-owned:
+    name: A flag the Action sets itself is refused in args
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A small tested crate
+        run: scripts/action/fixture.sh "$RUNNER_TEMP/shop"
+      - uses: ./
+        id: crap
+        continue-on-error: true
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/shop
+          base: ""
+          comment: false
+          args: --format json
+      - name: Failed before anything was scored
+        env:
+          OUTCOME: ${{ steps.crap.outcome }}
+          REPORT: ${{ steps.crap.outputs.report }}
+        run: |
+          test "$OUTCOME" = failure
+          test -z "$REPORT"
+
+  links-with-spaces:
+    name: Links reach a crate whose directory has a space
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-crap-under-test
+          path: ${{ runner.temp }}/bin
+      - name: A crate under "crates/my shop"
+        run: scripts/action/fixture.sh "$RUNNER_TEMP/repo" "" "crates/my shop"
+      - uses: ./
+        id: crap
+        with:
+          binary: ${{ runner.temp }}/bin/cargo-crap
+          working-directory: ${{ runner.temp }}/repo/crates/my shop
+          base: ""
+          comment: false
+      - name: The link encodes the space
+        env:
+          REPORT: ${{ steps.crap.outputs.report }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: grep -q "/blob/${HEAD_SHA:-$GITHUB_SHA}/crates/my%20shop/" "$REPORT"
+
+  platforms-candidate:
+    name: The candidate compares a pull request on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p cargo-crap
+      # A target directory of the job's own choosing, which the base run
+      # must share, and a symlinked path to the crate on the runners that
+      # have symlinks.
+      - name: A pull request with a head-only Cargo target directory
+        id: shop
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          scripts/action/fixture.sh "$RUNNER_TEMP/shop" target-dir
+          mkdir "$RUNNER_TEMP/shop/.cargo"
+          printf '[build]\ntarget-dir = "../target"\n' > "$RUNNER_TEMP/shop/.cargo/config.toml"
+          echo "base=$(fixture_git -C "$RUNNER_TEMP/shop" rev-parse HEAD~1)" >> "$GITHUB_OUTPUT"
+          dir="$RUNNER_TEMP/shop"
+          if [ "$RUNNER_OS" != Windows ]; then
+            ln -s "$RUNNER_TEMP/shop" "$RUNNER_TEMP/link"
+            dir="$RUNNER_TEMP/link"
+          fi
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+      - uses: ./
+        id: crap
+        env:
+          BASE_TARGET_LOG: ${{ runner.temp }}/base-target
+        with:
+          binary: ${{ github.workspace }}/target/debug/cargo-crap${{ runner.os == 'Windows' && '.exe' || '' }}
+          working-directory: ${{ steps.shop.outputs.dir }}
+          base: ${{ steps.shop.outputs.base }}
+          comment: false
+      - name: Compared, in the job's target directory, back on the pull request
+        env:
+          REPORT: ${{ steps.crap.outputs.report }}
+          REGRESSED: ${{ steps.crap.outputs.regressed }}
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          grep -q 'No CRAP regressions' "$REPORT"
+          test "$REGRESSED" = 0
+          python3 - <<'PYTHON'
+          import os
+          from pathlib import Path
+          temp = Path(os.environ["RUNNER_TEMP"])
+          base_out = Path((temp / "base-target").read_text().strip()).resolve()
+          assert base_out.is_relative_to((temp / "target").resolve()), base_out
+          PYTHON
+          test -d "$RUNNER_TEMP/target/llvm-cov-target"
+          test ! -e "$RUNNER_TEMP/shop/target/llvm-cov-target"
+          test "$(fixture_git -C "$RUNNER_TEMP/shop" log -1 --format=%s)" = pr
+          test "$(fixture_git -C "$RUNNER_TEMP/shop" worktree list | wc -l)" -eq 1
+
+  mixed-comments:
+    name: Both candidate Actions update their own comment
+    if: github.repository == 'minikin/cargo-crap'
+    runs-on: ubuntu-latest
+    env:
+      CARGO_CRAP_TEST_PR_NUMBER: '42'
+      CRAPTS_TEST_PR_NUMBER: '42'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p cargo-crap -p crapts
+      - name: Prepare mixed PR and local services
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/mixed"
+          python3 scripts/action/crapts/tests/mixed.py setup "$dir/project"
+          python3 scripts/action/stub.py 18442 "$dir/api.log" github > "$dir/stub.log" 2>&1 &
+          echo 'CARGO_CRAP_TEST_API_URL=http://127.0.0.1:18442' >> "$GITHUB_ENV"
+          echo 'CRAPTS_TEST_API_URL=http://127.0.0.1:18442' >> "$GITHUB_ENV"
+          bash scripts/action/crapts/registry.sh "$dir"
+      - uses: ./
+        with:
+          working-directory: ${{ runner.temp }}/mixed/project/rust
+          binary: ${{ github.workspace }}/target/debug/cargo-crap
+          args: --threshold 0
+          lcov: hits.info
+          base: ''
+          github-token: fixture-token
+      - uses: ./actions/crapts
+        with:
+          working-directory: ${{ runner.temp }}/mixed/project/ts
+          package: ${{ runner.temp }}/mixed/candidate wrapper.tgz
+          args: --threshold 0
+          coverage: hits.info
+          base: ''
+          github-token: fixture-token
+      - run: python3 scripts/action/crapts/tests/mixed.py update "$RUNNER_TEMP/mixed/project" "$CRAPTS_TEST_API_URL"
+      - uses: ./
+        with:
+          working-directory: ${{ runner.temp }}/mixed/project/rust
+          binary: ${{ github.workspace }}/target/debug/cargo-crap
+          args: --threshold 0
+          lcov: hits.info
+          base: ''
+          github-token: fixture-token
+      - uses: ./actions/crapts
+        with:
+          working-directory: ${{ runner.temp }}/mixed/project/ts
+          package: ${{ runner.temp }}/mixed/candidate wrapper.tgz
+          args: --threshold 0
+          coverage: hits.info
+          base: ''
+          github-token: fixture-token
+      - run: python3 scripts/action/crapts/tests/mixed.py check "$RUNNER_TEMP/mixed/project" "$CRAPTS_TEST_API_URL"
+
+  crapts-candidate:
+    name: Candidate crapts Action (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p crapts --features triage
+      - run: bash scripts/action/crapts/test.sh
+        env:
+          CRAPTS_REQUIRE_TRIAGE: '1'
+      - run: bash scripts/action/crapts/registry.sh "$RUNNER_TEMP/crapts-smoke"
+      - name: Prepare push and shallow PR
+        id: fixture
+        run: bash scripts/action/crapts/python.sh scripts/action/crapts/tests/smoke.py setup "$RUNNER_TEMP/crapts-smoke"
+      - uses: ./actions/crapts
+        id: push-score
+        if: github.event_name == 'push'
+        with:
+          working-directory: ${{ runner.temp }}/crapts-smoke/push
+          package: ${{ runner.temp }}/crapts-smoke/candidate wrapper.tgz
+          base: ''
+          coverage: hits.info
+          comment: 'false'
+          github-token: fixture-token
+      - name: Check push report and launcher
+        if: github.event_name == 'push'
+        env:
+          CRAPPY: ${{ steps.push-score.outputs.crappy }}
+          REGRESSED: ${{ steps.push-score.outputs.regressed }}
+          CHANGED: ${{ steps.push-score.outputs.changed }}
+          REPORT: ${{ steps.push-score.outputs.report }}
+          OUTCOME: ${{ steps.push-score.outcome }}
+        run: LAUNCHER_VERSION="$(crapts --version)" bash scripts/action/crapts/python.sh scripts/action/crapts/tests/smoke.py push "$RUNNER_TEMP/crapts-smoke"
+      - uses: ./actions/crapts
+        id: pr-score
+        continue-on-error: true
+        env:
+          TRACE: ${{ runner.temp }}/crapts-smoke/trace
+          CRAPTS_TEST_PR_NUMBER: '42'
+        with:
+          working-directory: ${{ runner.temp }}/crapts-smoke/checkout/packages/shop
+          package: ${{ runner.temp }}/crapts-smoke/candidate wrapper.tgz
+          base: ${{ steps.fixture.outputs.base }}
+          install-command: bash "scripts with spaces/install deps.sh"
+          coverage-command: bash "scripts with spaces/run coverage.sh"
+          coverage-file: coverage.info
+          comment: 'false'
+          github-token: fixture-token
+      - name: Check PR gate and restored checkout
+        env:
+          CRAPPY: ${{ steps.pr-score.outputs.crappy }}
+          REGRESSED: ${{ steps.pr-score.outputs.regressed }}
+          CHANGED: ${{ steps.pr-score.outputs.changed }}
+          REPORT: ${{ steps.pr-score.outputs.report }}
+          OUTCOME: ${{ steps.pr-score.outcome }}
+        run: bash scripts/action/crapts/python.sh scripts/action/crapts/tests/smoke.py pr "$RUNNER_TEMP/crapts-smoke"
+
+  crapts-scenarios:
+    name: crapts Action budget, signals and coverage-free duplicates
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p crapts --features triage
+      - run: bash scripts/action/crapts/registry.sh "$RUNNER_TEMP/scenarios"
+      - name: Five new groups, a pair only the base holds, a budget of two
+        id: budget
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          dir="$RUNNER_TEMP/scenarios"
+          python3 scripts/action/crapts/tests/scenarios.py budget-setup "$dir/budget"
+          python3 scripts/action/crapts/tests/scenarios.py triage-stub "$dir" > "$dir/stub.log" 2>&1 &
+          for _ in $(seq 50); do [[ -s $dir/triage-url ]] && break; sleep 0.2; done
+          echo "url=$(cat "$dir/triage-url")" >> "$GITHUB_OUTPUT"
+          echo "base=$(fixture_git -C "$dir/budget" rev-parse base)" >> "$GITHUB_OUTPUT"
+      - uses: ./actions/crapts
+        env:
+          TYPESAFE_API_KEY: not-a-key
+          TYPESAFE_BASE_URL: ${{ steps.budget.outputs.url }}
+          XDG_CACHE_HOME: ${{ runner.temp }}/scenarios/cold-cache
+          TRACE: ${{ runner.temp }}/scenarios/budget-trace
+        with:
+          working-directory: ${{ runner.temp }}/scenarios/budget
+          package: ${{ runner.temp }}/scenarios/candidate wrapper.tgz
+          base: ${{ steps.budget.outputs.base }}
+          coverage-command: bash cover.sh
+          coverage-file: coverage.info
+          comment: 'false'
+          github-token: fixture-token
+      - name: Two requests in the whole job, none about the base pair, no key in project commands
+        run: python3 scripts/action/crapts/tests/scenarios.py budget-check "$RUNNER_TEMP/scenarios"
+      - name: A debugger added to a covered function
+        id: signals
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          python3 scripts/action/crapts/tests/scenarios.py signals-setup "$RUNNER_TEMP/scenarios/signals"
+          echo "base=$(fixture_git -C "$RUNNER_TEMP/scenarios/signals" rev-parse base)" >> "$GITHUB_OUTPUT"
+      - uses: ./actions/crapts
+        id: signal-score
+        continue-on-error: true
+        with:
+          working-directory: ${{ runner.temp }}/scenarios/signals
+          package: ${{ runner.temp }}/scenarios/candidate wrapper.tgz
+          base: ${{ steps.signals.outputs.base }}
+          coverage-command: bash cover.sh
+          coverage-file: coverage.info
+          comment: 'false'
+          github-token: fixture-token
+      - name: Only the signal count explains the failure
+        env:
+          OUTCOME: ${{ steps.signal-score.outcome }}
+          CRAPPY: ${{ steps.signal-score.outputs.crappy }}
+          REGRESSED: ${{ steps.signal-score.outputs.regressed }}
+          CHANGED: ${{ steps.signal-score.outputs.changed }}
+          SIGNALS: ${{ steps.signal-score.outputs.signal-regressions }}
+        run: test "$OUTCOME $CRAPPY $REGRESSED $CHANGED $SIGNALS" = "failure 0 0 0 1"
+      - name: A matching pair and no coverage input
+        id: dups
+        run: |
+          source scripts/action/isolated-git.sh && FIXTURE_GIT_SCRATCH="$RUNNER_TEMP"
+          python3 scripts/action/crapts/tests/scenarios.py duplicates-setup "$RUNNER_TEMP/scenarios/dups"
+          echo "base=$(fixture_git -C "$RUNNER_TEMP/scenarios/dups" rev-parse base)" >> "$GITHUB_OUTPUT"
+      - uses: ./actions/crapts
+        id: dup-score
+        with:
+          working-directory: ${{ runner.temp }}/scenarios/dups
+          package: ${{ runner.temp }}/scenarios/candidate wrapper.tgz
+          base: ${{ steps.dups.outputs.base }}
+          args: --duplicates
+          comment: 'false'
+          github-token: fixture-token
+      - name: The scan ran without coverage
+        env:
+          REPORT: ${{ steps.dup-score.outputs.report }}
+          CHANGED: ${{ steps.dup-score.outputs.changed }}
+        run: |
+          grep -q 'No coverage supplied' "$REPORT"
+          python3 scripts/action/crapts/tests/scenarios.py duplicates-check "$REPORT"
+          test "$CHANGED" = 0
+      - uses: ./actions/crapts
+        id: no-coverage
+        continue-on-error: true
+        with:
+          working-directory: ${{ runner.temp }}/scenarios/dups
+          package: ${{ runner.temp }}/scenarios/candidate wrapper.tgz
+          base: ${{ steps.dups.outputs.base }}
+          comment: 'false'
+          github-token: fixture-token
+      - name: Without --duplicates the same project needs coverage
+        env:
+          OUTCOME: ${{ steps.no-coverage.outcome }}
+          CRAPPY: ${{ steps.no-coverage.outputs.crappy }}
+        run: test "$OUTCOME:$CRAPPY" = "failure:"

@@ -144,18 +144,40 @@ fn the_flags_table_states_the_default_the_code_uses() {
 /// Every key `.cargo-crap.toml` accepts, as dotted paths in kebab-case,
 /// read from the field lists of `Config` and the tables nested in it.
 fn config_keys() -> BTreeSet<String> {
-    let file = syn::parse_file(&read("src/config.rs")).unwrap();
-    let structs: BTreeMap<String, Vec<(String, String)>> = file
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            syn::Item::Struct(s) => Some((s.ident.to_string(), struct_fields(s))),
-            _ => None,
-        })
-        .collect();
+    let mut structs = BTreeMap::new();
+    for source in [
+        "src/config.rs",
+        "crates/cargo-crap-core/src/signals/config.rs",
+    ] {
+        for item in syn::parse_file(&read(source)).unwrap().items {
+            if let syn::Item::Struct(item) = item {
+                let previous = structs.insert(item.ident.to_string(), struct_fields(&item));
+                assert!(
+                    previous.is_none(),
+                    "duplicate config struct {} in {source}",
+                    item.ident
+                );
+            }
+        }
+    }
     let mut keys = BTreeSet::new();
     collect_keys("", "Config", &structs, &mut keys);
     keys
+}
+
+#[test]
+fn the_config_docs_test_reads_the_moved_signals_tables() {
+    let keys = config_keys();
+    for key in [
+        "signals.enabled",
+        "signals.gate",
+        "signals.limits.nesting",
+        "signals.limits.lines",
+        "signals.limits.bumps",
+        "signals.limits.bool-ops",
+    ] {
+        assert!(keys.contains(key), "missing config key {key}");
+    }
 }
 
 /// `(field name, last segment of its type)` for each named field.
@@ -323,4 +345,105 @@ fn every_marked_sample_output_matches_a_real_run() {
         checked >= 2,
         "expected the README and getting-started samples"
     );
+}
+
+/// The `default:` of input `name`, under `inputs:` in `action.yml`.
+fn action_input_default(name: &str) -> Option<String> {
+    let action = read("action.yml");
+    let mut lines = action
+        .lines()
+        .skip_while(|l| *l != "inputs:")
+        .skip(1)
+        .take_while(|l| l.is_empty() || l.starts_with(' '))
+        .skip_while(|l| *l != format!("  {name}:"));
+    lines.next()?;
+    lines
+        .take_while(|l| l.starts_with("    "))
+        .find_map(|l| l.trim().strip_prefix("default:"))
+        .map(|v| v.trim().trim_matches('"').to_owned())
+}
+
+#[test]
+fn the_action_installs_this_release_by_default() {
+    // `uses: minikin/cargo-crap@v1` must install the release its tag was
+    // cut with, so the default moves with `Cargo.toml` in the release
+    // pull request.
+    assert_eq!(
+        action_input_default("version").as_deref(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
+fn the_test_seams_are_ignored_outside_this_repository() {
+    // The scenario jobs run only here, so the guard itself is what is
+    // checked: every read of a seam sits behind the repository test and the
+    // scenario jobs' dummy token, so code that writes the job's environment
+    // cannot send a real token elsewhere, and `github.api_url` and the
+    // event's pull request are the fallbacks.
+    let action = read("action.yml");
+    let guard = "github.repository == 'minikin/cargo-crap' && inputs.github-token == 'fixture-token' && env.CARGO_CRAP_TEST_";
+    let reads = action.matches("env.CARGO_CRAP_TEST_").count();
+    assert_eq!(
+        reads, 4,
+        "the score step's and the comment's pull request, the if and the API URL"
+    );
+    assert_eq!(action.matches(guard).count(), reads, "an unguarded seam");
+    assert!(action.contains("env.CARGO_CRAP_TEST_API_URL) || github.api_url"));
+    assert_eq!(
+        action
+            .matches("env.CARGO_CRAP_TEST_PR_NUMBER) || github.event.pull_request.number")
+            .count(),
+        3
+    );
+    assert!(
+        !action.contains("steps.score.outputs.pr"),
+        "the comment's pull request never comes from the step that runs the project's code"
+    );
+}
+
+#[test]
+fn the_actions_keyless_runs_clear_every_providers_key() {
+    use cargo_crap::duplicates::triage::provider::{by_id, ids};
+    // A provider whose key `keyless` misses would reach the project's build
+    // and tests, and let the base, badge and gate runs spend the triage
+    // budget again.
+    let lib = read("scripts/action/lib.sh");
+    let key_pattern = lib
+        .lines()
+        .find_map(|line| line.trim().strip_suffix(") unset \"$name\" ;;"))
+        .expect("the provider key pattern");
+    for id in ids() {
+        let var = by_id(id).expect("a listed provider").key_var();
+        assert!(key_pattern.split(" | ").any(|key| key == var), "{var}");
+    }
+    // Every cargo-crap and coverage run but the report run is keyless.
+    let score = ["settings.sh", "plan.sh", "score.sh"]
+        .map(|script| read(&format!("scripts/action/{script}")))
+        .join("\n");
+    let runs: Vec<&str> = score
+        .lines()
+        .map(str::trim_start)
+        .filter(|l| {
+            l.contains("cargo-crap --") || l.contains("crap --format") || l.contains(" cover \"")
+        })
+        // `crap` itself is defined once and called by the runs below.
+        .filter(|l| {
+            !l.starts_with('#')
+                && !l.starts_with("echo")
+                && !l.starts_with("cargo-crap --lcov \"$lcov\"")
+        })
+        .collect();
+    assert!(runs.len() >= 6, "{runs:#?}");
+    for line in runs {
+        let paid = line.starts_with("report_run crap ");
+        assert!(paid || line.contains("keyless "), "not keyless: {line}");
+    }
+    assert_eq!(
+        score.matches("report_run crap ").count(),
+        1,
+        "one run may spend the triage budget"
+    );
+    let install = read("scripts/action/install.sh");
+    assert!(install.contains("keyless \"$dir/$name\" --version"));
 }

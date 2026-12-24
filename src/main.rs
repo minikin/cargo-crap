@@ -12,29 +12,29 @@ use cargo_crap::{
         complexity::{FileRecord, Session},
         target::target_dir,
     },
+    changed::{self, ChangedFiles, ChangedSection, Presentation, Touched},
     complexity,
     coverage::{self, FileCoverage},
-    delta::{Baseline, compute_delta, load_baseline_with_weight},
+    delta::{Baseline, load_baseline_with_weight},
     duplicates,
     duplicates::compare::DuplicatePair,
-    duplicates::extract::Location,
     duplicates::triage::provider::{Provider, default_provider},
     duplicates::triage::verdict::Assessment,
-    merge::{MissingCoveragePolicy, ScopeDiagnostics, SortOrder, merge, sort_entries},
-    report::{
-        self, Format, RenderOptions, SourceLinks, TriagedBy, crappy_count, output_width, render,
-        render_delta, render_delta_counts, render_summary, set_color_enabled,
-    },
+    filter::AllowSet,
+    merge::{MissingCoveragePolicy, ScopeDiagnostics, SortOrder, score_functions},
+    plan::{Outcome, Plan, Rules},
+    report::{Format, Section, SourceLinks, TriagedBy, output_width, set_color_enabled},
+    run::{self, BaselineFilter, PreparedBaseline, RenderExtras, Scope},
     score::DEFAULT_THRESHOLD,
 };
 use clap::{Parser, ValueEnum};
-use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufWriter, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Parser, Debug)]
@@ -42,11 +42,12 @@ use std::time::Duration;
     name = "cargo-crap",
     about = "Compute the CRAP (Change Risk Anti-Patterns) metric for Rust projects.",
     long_about = None,
-    version
+    version,
+    mut_args(refuse_beside_agent_guide)
 )]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "the bools come from clap-derived `--flag` switches (--workspace, --summary, --fail-above, --fail-regression, --no-default-excludes, --show-unchanged); not a struct-design smell"
+    reason = "the bools come from clap-derived `--flag` switches (--workspace, --summary, --fail-above, --fail-regression, --fail-changed, --no-default-excludes, --show-unchanged, --all-rows, --agent-guide); not a struct-design smell"
 )]
 struct Cli {
     /// Path to an LCOV coverage file (e.g. from `cargo llvm-cov --lcov --output-path lcov.info`).
@@ -83,9 +84,11 @@ struct Cli {
     )]
     package: Vec<String>,
 
-    /// Glob patterns for files to skip (relative to `--path`).
+    /// Glob patterns for files to skip, relative to `--path`, or in workspace
+    /// mode to each member's directory or the workspace root.
     /// Use `**` to cross directory boundaries. May be repeated.
     /// Appends to the default exclusions (see `--no-default-excludes`).
+    /// A glob that excludes no file gets a warning.
     ///
     /// Examples: `--exclude 'src/generated/**'`  `--exclude '**/build.rs'`
     #[arg(long, value_name = "GLOB")]
@@ -119,6 +122,13 @@ struct Cli {
     /// functions below the threshold.
     #[arg(long, value_name = "N")]
     top: Option<usize>,
+
+    /// Clear `--top` and `--min`, from the flags and from `.cargo-crap.toml`.
+    /// Meant for a `--format json` baseline, which has to hold every
+    /// function: a function missing from it reads as new, so a rise in its
+    /// score is never compared. The human table keeps its cap.
+    #[arg(long)]
+    all_rows: bool,
 
     /// How to handle functions with complexity data but no coverage data.
     /// Falls back to `.cargo-crap.toml` → built-in default (pessimistic).
@@ -157,10 +167,34 @@ struct Cli {
     #[arg(long, value_name = "FILE")]
     baseline: Option<PathBuf>,
 
+    /// With --output and --baseline, write the full gated signal count to stdout
+    /// as JSON. A null means no signal comparison was available.
+    #[arg(long, requires_all = ["output", "baseline"])]
+    print_signal_regressions: bool,
+
     /// Exit non-zero if any function's CRAP score increased since `--baseline`.
     /// Requires `--baseline`.
     #[arg(long)]
     fail_regression: bool,
+
+    /// Compare the working tree with the merge base of REV and HEAD, and
+    /// report the functions whose own lines changed. Staged, unstaged and
+    /// untracked edits count.
+    #[arg(long, value_name = "REV")]
+    base: Option<String>,
+
+    /// Exit with a non-zero status if a function changed since `--base`
+    /// scores above `--threshold`, whether or not the change made it worse.
+    /// Requires `--base`.
+    #[arg(long)]
+    fail_changed: bool,
+
+    /// Report whether a coverage run can change the verdict of
+    /// `--fail-changed`, and nothing else. Exits 0 only when every function
+    /// changed since `--base` passes whatever its coverage. Requires
+    /// `--base`, and takes `--format human` or `json`.
+    #[arg(long)]
+    coverage_plan: bool,
 
     /// Show `Unchanged` rows in `--baseline` mode (human / markdown formats).
     /// By default only changed functions are listed. Requires `--baseline`.
@@ -180,6 +214,11 @@ struct Cli {
     /// baseline: `--format json --output baseline.json`.
     #[arg(long, value_name = "FILE")]
     output: Option<PathBuf>,
+
+    /// Print the guide for coding agents and exit. It matches this version
+    /// and needs no network. Takes no other flag.
+    #[arg(long)]
+    agent_guide: bool,
 
     /// Maximum number of threads used for parallel source-file analysis.
     /// Defaults to rayon's host-sized pool. Useful in memory-constrained
@@ -297,25 +336,95 @@ impl From<FormatArg> for Format {
 /// `--no-default-excludes`.
 const DEFAULT_EXCLUDES: &[&str] = &["tests/**", "benches/**", "examples/**"];
 
-/// Assemble the effective exclude list (spec 14 precedence): the default
-/// list (built-in, or replaced by `default-excludes`, or emptied by
-/// `--no-default-excludes`), followed by config and CLI `exclude` globs,
-/// which always append and never replace.
+/// A run's exclude globs, kept apart by how they match (spec 40): the
+/// defaults only ever below each walked root, the user's also below the
+/// workspace root in workspace mode.
+#[derive(Debug, Clone, Default)]
+struct Excludes {
+    defaults: Vec<String>,
+    /// Config `exclude`, then `--exclude`.
+    user: Vec<String>,
+    /// Where the `--exclude` globs start in `user`: the only ones a no-match
+    /// warning names (spec 40).
+    cli_start: usize,
+}
+
+/// Assemble the effective excludes (spec 14 precedence): the default list
+/// (built-in, or replaced by `default-excludes`, or emptied by
+/// `--no-default-excludes`), and the config and CLI `exclude` globs, which
+/// always add to it and never replace it.
 fn effective_excludes(
     no_default_excludes: bool,
     config_default_excludes: Option<Vec<String>>,
     config_exclude: Vec<String>,
     cli_exclude: Vec<String>,
-) -> Vec<String> {
-    let mut out = if no_default_excludes {
+) -> Excludes {
+    let defaults = if no_default_excludes {
         Vec::new()
     } else {
         config_default_excludes
             .unwrap_or_else(|| DEFAULT_EXCLUDES.iter().map(ToString::to_string).collect())
     };
-    out.extend(config_exclude);
-    out.extend(cli_exclude);
-    out
+    let cli_start = config_exclude.len();
+    let mut user = config_exclude;
+    user.extend(cli_exclude);
+    Excludes {
+        defaults,
+        user,
+        cli_start,
+    }
+}
+
+/// The `--exclude` globs that `matched` (one flag per `excludes.user`
+/// glob) says excluded no file in the run.
+fn unmatched_cli_excludes<'a>(
+    excludes: &'a Excludes,
+    matched: &[bool],
+) -> Vec<&'a str> {
+    debug_assert_eq!(excludes.user.len(), matched.len());
+    let mut unmatched: Vec<&str> = Vec::new();
+    for (glob, _) in excludes
+        .user
+        .iter()
+        .zip(matched)
+        .skip(excludes.cli_start)
+        .filter(|(_, hit)| !**hit)
+    {
+        if !unmatched.contains(&glob.as_str()) {
+            unmatched.push(glob);
+        }
+    }
+    unmatched
+}
+
+/// The workspace root in `--workspace` and `-p` mode, as every walked root
+/// records it; `None` in single-path mode.
+fn workspace_root(roots: &[ScanRoot]) -> Option<&Path> {
+    roots.iter().find_map(|r| r.workspace_root.as_deref())
+}
+
+/// One stderr warning per `--exclude` glob the walk never matched (spec 40).
+fn warn_unmatched_excludes(
+    excludes: &Excludes,
+    matched: &[bool],
+    roots: &[ScanRoot],
+) {
+    let workspace = workspace_root(roots).is_some();
+    for glob in unmatched_cli_excludes(excludes, matched) {
+        eprintln!("{}", no_match_warning(glob, workspace));
+    }
+}
+
+fn no_match_warning(
+    glob: &str,
+    workspace: bool,
+) -> String {
+    let base = if workspace {
+        "each member's directory or the workspace root"
+    } else {
+        "`--path`"
+    };
+    format!("warning: --exclude '{glob}' excluded no file; globs are relative to {base}")
 }
 
 /// Strip the leading `crap` token inserted by cargo when invoked as a subcommand.
@@ -327,73 +436,6 @@ fn strip_cargo_subcommand(mut args: Vec<String>) -> Vec<String> {
         args.remove(1);
     }
     args
-}
-
-/// True when an `--allow` entry should be treated as a path glob rather than a
-/// function-name glob. The rule is intentionally simple: contains `/` or `**`.
-/// This is documented in the `--allow` help text so users can predict the
-/// classification.
-fn is_path_allow_pattern(pattern: &str) -> bool {
-    pattern.contains('/') || pattern.contains("**")
-}
-
-/// Build a `GlobSet` for matching function names from allow-list patterns.
-///
-/// Unlike file-path exclusions, we do NOT set `literal_separator` — this lets
-/// `*` match across `::` so that `"Foo::*"` suppresses all methods on `Foo`.
-fn build_allow_set(patterns: &[&str]) -> Result<GlobSet> {
-    let mut builder = GlobSetBuilder::new();
-    for pat in patterns {
-        let glob = GlobBuilder::new(pat)
-            .build()
-            .with_context(|| format!("invalid allow pattern: {pat:?}"))?;
-        builder.add(glob);
-    }
-    builder.build().context("building allow glob set")
-}
-
-/// Build a `GlobSet` for matching file paths. `what` names the option in
-/// error messages (`"allow"` / `"exclude"`).
-///
-/// Mirrors `analyze_tree`'s exclude build (`literal_separator(true)` so `*`
-/// stays within one path component and `**` is required to cross directories).
-fn build_path_set(
-    patterns: &[&str],
-    what: &str,
-) -> Result<GlobSet> {
-    let mut builder = GlobSetBuilder::new();
-    for pat in patterns {
-        let glob = GlobBuilder::new(pat)
-            .literal_separator(true)
-            .build()
-            .with_context(|| format!("invalid {what} pattern: {pat:?}"))?;
-        builder.add(glob);
-    }
-    builder
-        .build()
-        .with_context(|| format!("building {what} path glob set"))
-}
-
-/// True if any path-glob in `set` matches a component-suffix of `path`.
-///
-/// Walking suffixes lets a relative pattern like `src/generated/**` match an
-/// absolute file path like `/home/u/project/src/generated/foo.rs` without the
-/// caller having to know which form `entry.file` takes.
-fn path_set_matches_suffix(
-    set: &GlobSet,
-    path: &Path,
-) -> bool {
-    if set.is_empty() {
-        return false;
-    }
-    let components: Vec<_> = path.components().collect();
-    for i in 0..components.len() {
-        let suffix: PathBuf = components[i..].iter().collect();
-        if set.is_match(&suffix) {
-            return true;
-        }
-    }
-    false
 }
 
 /// One Cargo workspace member: package name + the directory containing its
@@ -412,14 +454,58 @@ struct WorkspaceMember {
 #[derive(Debug, Clone)]
 struct ScanRoot {
     dir: PathBuf,
-    excludes: Vec<String>,
+    /// Shared with the baseline scope after the walk has captured its match counts.
+    matcher: Arc<complexity::ExcludeMatcher>,
+    /// `None` outside workspace mode, where `dir` is the only base.
+    workspace_root: Option<PathBuf>,
+}
+
+impl ScanRoot {
+    /// `dir` under the run's `excludes`, plus `nested` (other members' roots
+    /// below `dir`), which match below `dir` only, like the defaults.
+    fn new(
+        dir: PathBuf,
+        excludes: &Excludes,
+        nested: Vec<String>,
+        workspace_root: Option<PathBuf>,
+    ) -> Result<Self> {
+        let mut member_only = excludes.defaults.clone();
+        member_only.extend(nested);
+        let context = format!("analyzing {}", dir.display());
+        let matcher = complexity::ExcludeMatcher::new(
+            &member_only,
+            &excludes.user,
+            workspace_root.as_deref(),
+        )
+        .context(context);
+        Self::from_matcher(dir, matcher, workspace_root)
+    }
+
+    fn from_matcher(
+        dir: PathBuf,
+        matcher: Result<complexity::ExcludeMatcher>,
+        workspace_root: Option<PathBuf>,
+    ) -> Result<Self> {
+        Ok(Self {
+            dir,
+            matcher: Arc::new(matcher?),
+            workspace_root,
+        })
+    }
 }
 
 /// What [`analyze_sources`] hands back to `main`.
 struct AnalyzedSources {
     fns: Vec<complexity::FunctionComplexity>,
+    /// Every file walked, in any root.
+    files: Vec<PathBuf>,
+    /// The files among them that did not parse.
+    failed: Vec<PathBuf>,
     /// Every root walked, in order, with its effective excludes.
     roots: Vec<ScanRoot>,
+    /// One flag per user exclude glob: whether the complexity walk excluded
+    /// any file with it, in any root.
+    user_globs_matched: Vec<bool>,
     /// The analyzed workspace members: all of them under `--workspace`, the
     /// selected subset under `-p/--package`, empty for single-root runs.
     members: Vec<WorkspaceMember>,
@@ -443,7 +529,7 @@ fn analyze_sources(
     workspace: bool,
     packages: &[String],
     path: &std::path::Path,
-    excludes: &[String],
+    excludes: &Excludes,
     knobs: &AnalysisKnobs,
 ) -> Result<AnalyzedSources> {
     if let Some(n) = knobs.jobs {
@@ -453,13 +539,14 @@ fn analyze_sources(
             .with_context(|| format!("configuring rayon thread pool to {n} threads"))?;
     }
     if !workspace && packages.is_empty() {
-        let (fns, target) = analyze_path(path, excludes, knobs)?;
+        let root = ScanRoot::new(path.to_path_buf(), excludes, Vec::new(), None)?;
+        let (walk, target) = analyze_path(&root, knobs);
         return Ok(AnalyzedSources {
-            fns,
-            roots: vec![ScanRoot {
-                dir: path.to_path_buf(),
-                excludes: excludes.to_vec(),
-            }],
+            fns: walk.functions,
+            files: walk.files,
+            failed: walk.failed,
+            user_globs_matched: root.matcher.user_globs_matched(),
+            roots: vec![root],
             members: Vec::new(),
             member_scope: None,
             target,
@@ -472,10 +559,10 @@ fn analyze_sources(
 /// target directory to keep it in (spec 10). Without one, or when the
 /// running executable cannot be identified, the walk is uncached.
 fn analyze_path(
-    path: &Path,
-    excludes: &[String],
+    root: &ScanRoot,
     knobs: &AnalysisKnobs,
-) -> Result<(Vec<complexity::FunctionComplexity>, Option<PathBuf>)> {
+) -> (complexity::TreeWalk, Option<PathBuf>) {
+    let path = &root.dir;
     let config_dir = knobs.config_dir.as_deref();
     let target = target_dir(None, path, config_dir, &knobs.cwd, |name| {
         std::env::var(name).ok()
@@ -484,37 +571,34 @@ fn analyze_path(
         .as_deref()
         .filter(|_| knobs.cache)
         .and_then(|target| Session::open(target, knobs.try_weight));
-    let mut records = Vec::new();
-    let fns = analyze_root(
-        path,
-        excludes,
-        knobs.try_weight,
-        session.as_ref(),
-        &mut records,
-    )?;
+    let mut walk = analyze_root(root, knobs.try_weight, session.as_ref());
     if let Some(session) = session {
-        session.save(&[path.to_path_buf()], records);
+        session.save(
+            std::slice::from_ref(path),
+            std::mem::take(&mut walk.records),
+        );
     }
-    Ok((fns, target))
+    (walk, target)
 }
 
-/// Walk one root, through `session`'s cache when there is one, adding the
-/// records to store to `records`.
+/// Walk one root, through `session`'s cache when there is one.
 fn analyze_root(
-    dir: &Path,
-    excludes: &[String],
+    root: &ScanRoot,
     try_weight: f64,
     session: Option<&Session>,
-    records: &mut Vec<FileRecord>,
-) -> Result<Vec<complexity::FunctionComplexity>> {
-    let context = || format!("analyzing {}", dir.display());
-    let Some(session) = session else {
-        return complexity::analyze_tree_weighted(dir, excludes, try_weight).with_context(context);
-    };
-    let analysis =
-        complexity::analyze_tree_cached(dir, excludes, session.cache()).with_context(context)?;
-    records.extend(analysis.records);
-    Ok(analysis.functions)
+) -> complexity::TreeWalk {
+    let cache = session.map(Session::cache);
+    complexity::walk_tree(&root.dir, &root.matcher, try_weight, cache)
+}
+
+/// Mark in `all` every user glob `root` says matched under one more root.
+fn add_matches(
+    all: &mut [bool],
+    root: &[bool],
+) {
+    for (any, &hit) in all.iter_mut().zip(root) {
+        *any |= hit;
+    }
 }
 
 /// The workspace side of [`analyze_sources`]: discover members, narrow to
@@ -522,7 +606,7 @@ fn analyze_root(
 /// walk each selected member's root.
 fn analyze_workspace_members(
     packages: &[String],
-    excludes: &[String],
+    excludes: &Excludes,
     knobs: &AnalysisKnobs,
 ) -> Result<AnalyzedSources> {
     let Workspace {
@@ -542,33 +626,36 @@ fn analyze_workspace_members(
         .then(|| Session::open(&target, knobs.try_weight))
         .flatten();
     let cache = session.as_ref();
-    let mut records = Vec::new();
-    let mut fns = Vec::new();
+    let mut all = complexity::TreeWalk::default();
     let mut roots = Vec::new();
+    let mut user_globs_matched = vec![false; excludes.user.len()];
     for m in &members {
         // Nested exclusion is computed against every discovered member, not
         // just the selected ones: an unselected nested member's files must
         // not leak into its parent's walk either.
-        let mut walk_excludes = excludes.to_vec();
-        walk_excludes.extend(nested_member_excludes(&m.dir, &discovered));
-        fns.extend(analyze_root(
-            &m.dir,
-            &walk_excludes,
-            knobs.try_weight,
-            cache,
-            &mut records,
-        )?);
-        roots.push(ScanRoot {
-            dir: m.dir.clone(),
-            excludes: walk_excludes,
-        });
+        let root = ScanRoot::new(
+            m.dir.clone(),
+            excludes,
+            nested_member_excludes(&m.dir, &discovered),
+            Some(workspace_root.clone()),
+        )?;
+        let walk = analyze_root(&root, knobs.try_weight, cache);
+        all.functions.extend(walk.functions);
+        all.records.extend(walk.records);
+        all.files.extend(walk.files);
+        all.failed.extend(walk.failed);
+        add_matches(&mut user_globs_matched, &root.matcher.user_globs_matched());
+        roots.push(root);
     }
-    save_members(session, &discovered, &members, records);
+    save_members(session, &discovered, &members, all.records);
     let member_scope =
         (!packages.is_empty()).then(|| MemberScope::new(&workspace_root, &discovered, &members));
     Ok(AnalyzedSources {
-        fns,
+        fns: all.functions,
+        files: all.files,
+        failed: all.failed,
         roots,
+        user_globs_matched,
         members,
         member_scope,
         target: Some(target),
@@ -758,179 +845,82 @@ fn nested_member_excludes(
         .collect()
 }
 
-/// Assign a Cargo workspace member name to each entry by matching the entry's
-/// file path against member root directories. When a path lies inside more
+/// The Cargo workspace member that owns `file`. When a path lies inside more
 /// than one root (nested workspaces), the longest match wins so the deepest
-/// crate claims the file. No-op when `members` is empty.
-fn assign_crate_names(
-    entries: &mut [cargo_crap::merge::CrapEntry],
+/// crate claims the file.
+fn crate_of(
+    file: &Path,
+    members: &[WorkspaceMember],
+) -> Option<String> {
+    members
+        .iter()
+        .filter(|member| file.starts_with(&member.dir))
+        .max_by_key(|member| member.dir.as_os_str().len())
+        .map(|member| member.name.clone())
+}
+
+/// Name the owning workspace member in each entry. No-op when `members` is
+/// empty.
+fn assign_crate_names<'e>(
+    entries: impl IntoIterator<Item = &'e mut cargo_crap::merge::CrapEntry>,
     members: &[WorkspaceMember],
 ) {
-    if members.is_empty() {
-        return;
-    }
-    // Pre-sort roots by descending path length so the first containing match
-    // is also the deepest.
-    let mut sorted: Vec<&WorkspaceMember> = members.iter().collect();
-    sorted.sort_by_key(|m| std::cmp::Reverse(m.dir.as_os_str().len()));
-
-    for entry in entries.iter_mut() {
-        for m in &sorted {
-            if entry.file.starts_with(&m.dir) {
-                entry.crate_name = Some(m.name.clone());
-                break;
-            }
-        }
+    for entry in entries {
+        entry.crate_name = crate_of(&entry.file, members);
     }
 }
 
-/// Apply allow-list, min-score, and top-N filters to the entry list in place.
-///
-/// `--allow` entries split into two buckets via [`is_path_allow_pattern`]:
-/// path globs match the entry's source file, function-name globs match the
-/// entry's function name. An entry is dropped when either set matches.
-fn apply_filters(
-    entries: &mut Vec<cargo_crap::merge::CrapEntry>,
-    allow_patterns: &[String],
-) -> Result<()> {
-    if !allow_patterns.is_empty() {
-        let (path_pats, name_pats): (Vec<&str>, Vec<&str>) = allow_patterns
-            .iter()
-            .map(String::as_str)
-            .partition(|p| is_path_allow_pattern(p));
-        let name_set = build_allow_set(&name_pats)?;
-        let path_set = build_path_set(&path_pats, "allow")?;
-        entries.retain(|e| {
-            !name_set.is_match(&e.function) && !path_set_matches_suffix(&path_set, &e.file)
-        });
-    }
-    Ok(())
+struct CargoScope {
+    /// Deepest root first, so a nested member owns its files.
+    roots: Vec<(PathBuf, Arc<complexity::ExcludeMatcher>)>,
+    members: Option<MemberScope>,
 }
 
-/// The rows a run shows, in the requested order. Without `min` or `top`
-/// every entry is shown, so `entries` is sorted in place and `None` comes
-/// back: the run keeps one list. With a slice, `entries` stays whole and in
-/// CRAP order for the baseline comparison, and the slice is a sorted copy.
-fn shown_rows(
-    entries: &mut [cargo_crap::merge::CrapEntry],
-    min: Option<f64>,
-    top: Option<usize>,
-    order: SortOrder,
-) -> Option<Vec<cargo_crap::merge::CrapEntry>> {
-    if !is_sliced(min, top) {
-        sort_entries(entries, order);
-        return None;
-    }
-    let mut shown = slice_of(entries, min, top);
-    sort_entries(&mut shown, order);
-    Some(shown)
-}
-
-/// The rows `min` and `top` select: scores at or above the cutoff, then the
-/// N highest. `entries` must be in descending CRAP order, as `merge` leaves
-/// them.
-fn slice_of(
-    entries: &[cargo_crap::merge::CrapEntry],
-    min: Option<f64>,
-    top: Option<usize>,
-) -> Vec<cargo_crap::merge::CrapEntry> {
-    entries
-        .iter()
-        .filter(|e| min.is_none_or(|cutoff| e.crap >= cutoff))
-        .take(top.unwrap_or(usize::MAX))
-        .cloned()
-        .collect()
-}
-
-/// Drops baseline entries that the current run's identity-based filters
-/// would have dropped (spec 18): exclude globs (default + user, matched
-/// relative to the analyzed roots, exactly as the walk applies them) and
-/// `--allow` patterns (same path/name split as [`apply_filters`]).
-///
-/// Without this, changing the exclusion set between the baseline run and the
-/// current run floods `removed` with functions that were not deleted — and
-/// leaves those stale entries eligible for the delta's pass-2 name matcher,
-/// which can pair them with unrelated new functions as phantom moves.
-struct BaselineFilter {
-    exclude_set: GlobSet,
-    name_allow: GlobSet,
-    path_allow: GlobSet,
-    /// Analyzed roots (workspace member dirs, or the single `--path` root),
-    /// sorted longest-first so the deepest root claims the prefix — the same
-    /// longest-match rule as [`assign_crate_names`].
-    roots: Vec<PathBuf>,
-}
-
-impl BaselineFilter {
+impl CargoScope {
     fn new(
-        excludes: &[String],
-        allow_patterns: &[String],
-        mut roots: Vec<PathBuf>,
-    ) -> Result<Self> {
-        let exclude_pats: Vec<&str> = excludes.iter().map(String::as_str).collect();
-        let (path_pats, name_pats): (Vec<&str>, Vec<&str>) = allow_patterns
+        roots: &[ScanRoot],
+        members: Option<MemberScope>,
+    ) -> Self {
+        let mut roots: Vec<_> = roots
             .iter()
-            .map(String::as_str)
-            .partition(|p| is_path_allow_pattern(p));
-        roots.sort_by_key(|r| std::cmp::Reverse(r.as_os_str().len()));
-        Ok(Self {
-            exclude_set: build_path_set(&exclude_pats, "exclude")?,
-            name_allow: build_allow_set(&name_pats)?,
-            path_allow: build_path_set(&path_pats, "allow")?,
-            roots,
-        })
+            .map(|root| (root.dir.clone(), Arc::clone(&root.matcher)))
+            .collect();
+        roots.sort_by_key(|(dir, _)| std::cmp::Reverse(dir.as_os_str().len()));
+        Self { roots, members }
     }
 
-    /// True when the exclude globs match `file` once it is normalized to
-    /// forward slashes (cross-platform baselines) and stripped of the
-    /// deepest analyzed-root prefix (excludes are root-relative).
+    /// True when the walk would have excluded `file`, normalized to forward
+    /// slashes (cross-platform baselines): matched by the deepest analyzed
+    /// root's matcher. A path under no root is matched whole.
     fn is_excluded(
         &self,
         file: &Path,
     ) -> bool {
-        if self.exclude_set.is_empty() {
-            return false;
-        }
         let normalized = PathBuf::from(file.to_string_lossy().replace('\\', "/"));
-        let rel = self
+        let owner = self
             .roots
             .iter()
-            .find_map(|root| normalized.strip_prefix(root).ok())
-            .unwrap_or(&normalized);
-        self.exclude_set.is_match(rel)
+            .find(|(dir, _)| normalized.starts_with(dir))
+            .map(|(dir, excludes)| (dir.as_path(), excludes))
+            .or_else(|| {
+                self.roots
+                    .last()
+                    .map(|(_, excludes)| (Path::new(""), excludes))
+            });
+        owner.is_some_and(|(dir, excludes)| excludes.check(dir, &normalized).excluded)
     }
+}
 
-    /// Drop every duplicate group member the current run's duplicate scan
-    /// would not have seen: the exclude globs only, since the scan never
-    /// reads the `--allow` patterns.
-    fn retain_members(
-        &self,
-        groups: &mut [Vec<Location>],
-    ) {
-        for members in groups {
-            members.retain(|m| !self.is_excluded(&m.file));
-        }
-    }
-
-    /// True when the current run would produce `function` in `file`.
+impl Scope for CargoScope {
     fn keeps(
         &self,
         file: &Path,
-        function: &str,
     ) -> bool {
         !self.is_excluded(file)
-            && !self.name_allow.is_match(function)
-            && !path_set_matches_suffix(&self.path_allow, file)
-    }
-
-    /// Drop every entry the current run would not have produced. Filtered
-    /// entries vanish for delta purposes: they appear in no bucket
-    /// (`removed` included) and cannot pair in the name-fallback pass.
-    fn retain(
-        &self,
-        entries: &mut Vec<cargo_crap::merge::CrapEntry>,
-    ) {
-        entries.retain(|e| self.keeps(&e.file, &e.function));
+            && self
+                .members
+                .as_ref()
+                .is_none_or(|scope| !scope.is_out_of_scope(file))
     }
 }
 
@@ -992,7 +982,8 @@ fn prepare_output(path: Option<&PathBuf>) -> Result<Box<dyn Write>> {
                 format!("creating output file {}", p.display())
             })?))
         },
-        None => Box::new(io::stdout()),
+        // Bare stdout is line-buffered, so pretty JSON costs a write per line.
+        None => Box::new(BufWriter::new(io::stdout().lock())),
     })
 }
 
@@ -1182,17 +1173,22 @@ fn resolve_missing(
         .unwrap_or(MissingCoveragePolicy::Pessimistic)
 }
 
-/// Whether the user asked for a slice of the entries with `top` or `min`,
-/// which turns off the human table's cap. Keeps the `||` out of `run`.
-fn is_sliced(
-    min: Option<f64>,
-    top: Option<usize>,
-) -> bool {
-    min.is_some() || top.is_some()
+/// The `(min, top)` display limits: the flag over the config, or neither
+/// with `--all-rows`.
+fn display_limits(
+    all_rows: bool,
+    cli: (Option<f64>, Option<usize>),
+    config: (Option<f64>, Option<usize>),
+) -> (Option<f64>, Option<usize>) {
+    if all_rows {
+        (None, None)
+    } else {
+        (cli.0.or(config.0), cli.1.or(config.1))
+    }
 }
 
 /// Bail when `flag` is set but `--baseline` is absent. Keeps the per-flag
-/// `&& baseline.is_none()` checks out of [`validate_args`].
+/// `&& baseline.is_none()` checks out of [`validate_comparisons`].
 fn require_baseline(
     flag_set: bool,
     baseline_present: bool,
@@ -1200,6 +1196,69 @@ fn require_baseline(
 ) -> Result<()> {
     if flag_set && !baseline_present {
         bail!("{flag} requires --baseline");
+    }
+    Ok(())
+}
+
+/// Refuse the flags that depend on a comparison this run does not make.
+fn validate_comparisons(cli: &Cli) -> Result<()> {
+    let has_baseline = cli.baseline.is_some();
+    require_baseline(cli.fail_regression, has_baseline, "--fail-regression")?;
+    require_baseline(cli.show_unchanged, has_baseline, "--show-unchanged")?;
+    validate_base(cli)?;
+    validate_plan(cli)
+}
+
+/// Refuse the flag pairs around `--base` that no run can honour, before any
+/// Git call.
+fn validate_base(cli: &Cli) -> Result<()> {
+    if cli.fail_changed && cli.base.is_none() {
+        bail!("--fail-changed requires --base");
+    }
+    if cli.base.is_some() && matches!(cli.format, FormatArg::Sarif) {
+        bail!("SARIF does not support --base; use another --format");
+    }
+    Ok(())
+}
+
+/// Refuse the flags `--coverage-plan` cannot honour, before any Git call.
+fn validate_plan(cli: &Cli) -> Result<()> {
+    if !cli.coverage_plan {
+        return Ok(());
+    }
+    if cli.base.is_none() {
+        bail!("--coverage-plan requires --base");
+    }
+    for (given, flag) in [
+        (cli.lcov.is_some(), "--lcov"),
+        (cli.baseline.is_some(), "--baseline"),
+    ] {
+        if given {
+            bail!("--coverage-plan does not support {flag}: it reads no coverage and no report");
+        }
+    }
+    if !matches!(cli.format, FormatArg::Human | FormatArg::Json) {
+        bail!("--coverage-plan supports only --format human and --format json");
+    }
+    Ok(())
+}
+
+/// Refuse a gate from the flags or the config that a plan does not speak
+/// for: it can fail on a function the diff does not touch.
+fn validate_plan_gates(
+    cli: &Cli,
+    settings: &Settings,
+) -> Result<()> {
+    for (gate, name) in [
+        (settings.fail_above, "fail-above"),
+        (settings.fail_regression, "fail-regression"),
+    ] {
+        if cli.coverage_plan && gate {
+            bail!(
+                "--coverage-plan does not support {name}: it can fail on functions \
+                 the diff does not touch"
+            );
+        }
     }
     Ok(())
 }
@@ -1224,9 +1283,7 @@ fn validate_merged_values(
     dup: &DupSettings,
     try_weight: f64,
 ) -> Result<()> {
-    if epsilon < 0.0 {
-        bail!("invalid epsilon value (--epsilon or config): must be non-negative");
-    }
+    validate_epsilon(epsilon, "epsilon value (--epsilon or config)")?;
     if matches!(jobs, Some(0)) {
         bail!("invalid jobs value (--jobs or config): must be a positive integer");
     }
@@ -1271,21 +1328,34 @@ fn validate_try_weight(try_weight: f64) -> Result<()> {
     Ok(())
 }
 
-/// Validate argument combinations that clap cannot express as declarative rules.
-fn validate_args(cli: &Cli) -> Result<()> {
-    if !path_is_ignored(cli) && !cli.path.exists() {
-        bail!("path does not exist: {}", cli.path.display());
+fn require_finite(
+    value: Option<f64>,
+    label: &str,
+) -> Result<()> {
+    if value.is_some_and(|v| !v.is_finite()) {
+        bail!("invalid {label}: must be a finite number");
     }
-    let has_baseline = cli.baseline.is_some();
-    require_baseline(cli.fail_regression, has_baseline, "--fail-regression")?;
-    require_baseline(cli.show_unchanged, has_baseline, "--show-unchanged")?;
+    Ok(())
+}
+
+fn validate_epsilon(
+    eps: f64,
+    label: &str,
+) -> Result<()> {
+    if !eps.is_finite() || eps < 0.0 {
+        bail!("invalid {label}: must be non-negative and finite");
+    }
+    Ok(())
+}
+
+fn validate_cli_numbers(cli: &Cli) -> Result<()> {
     if matches!(cli.jobs, Some(0)) {
         bail!("invalid --jobs value: must be a positive integer");
     }
-    if let Some(eps) = cli.epsilon
-        && eps < 0.0
-    {
-        bail!("invalid --epsilon value: must be non-negative");
+    require_finite(cli.threshold, "--threshold value")?;
+    require_finite(cli.min, "--min value")?;
+    if let Some(eps) = cli.epsilon {
+        validate_epsilon(eps, "--epsilon value")?;
     }
     if let Some(t) = cli.dup_threshold
         && !(0.0..=1.0).contains(&t)
@@ -1295,67 +1365,59 @@ fn validate_args(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
-/// Bundles the render-time options threaded into [`do_render`]. Bundling
-/// keeps the helper's signature under clippy's argument-count limit and makes
-/// call sites readable as "what to render" + "where to render it".
-struct RenderOpts<'a> {
-    /// Everything the report renderers consume, passed through verbatim.
-    render: RenderOptions<'a>,
-    epsilon: f64,
-    summary: bool,
-    /// Final entry ordering (spec 17). Applied to the `DeltaReport` so
-    /// `removed` ordering is deterministic too.
-    sort: SortOrder,
+fn validate_settings(settings: &Settings) -> Result<()> {
+    require_finite(
+        Some(settings.threshold),
+        "threshold value (--threshold or config)",
+    )?;
+    require_finite(settings.min, "min value (--min or config)")
 }
 
-/// Whether `--summary` replaces the selected report format's output.
-///
-/// JSON and GitHub workflow commands are machine-readable formats, so their
-/// full output remains available even when `--summary` is present (the
-/// documented contract on the `--summary` flag). The `&&` lives here rather
-/// than at the call site so `do_render` keeps its baseline CC.
-fn effective_summary(
-    summary: bool,
-    format: Format,
-) -> bool {
-    summary && !matches!(format, Format::Json | Format::GitHub)
+/// Validate argument combinations that clap cannot express as declarative rules.
+fn validate_args(cli: &Cli) -> Result<()> {
+    if !path_is_ignored(cli) && !cli.path.exists() {
+        bail!("path does not exist: {}", cli.path.display());
+    }
+    validate_comparisons(cli)?;
+    validate_cli_numbers(cli)
 }
 
-/// Load the `--baseline` file (if any) and filter it through the current
-/// run's identity-based filters (spec 18) before delta computation. The
-/// analyzed roots are the workspace member dirs, or the single `--path`
-/// root outside `--workspace` mode. A baseline scored under a different `?`
-/// weight than `try_weight` gets one stderr warning; the comparison still
-/// proceeds.
-fn load_filtered_baseline(
+fn load_report_baseline(
     baseline: Option<&PathBuf>,
-    excludes: &[String],
-    allow_patterns: &[String],
-    path: &Path,
-    members: &[WorkspaceMember],
-    member_scope: Option<&MemberScope>,
+    workspace_root: Option<&Path>,
     try_weight: f64,
+    signals_enabled: bool,
 ) -> Result<Option<Baseline>> {
     let Some(baseline_path) = baseline else {
         return Ok(None);
     };
-    let baseline = load_baseline_with_weight(baseline_path)?;
+    let baseline = load_baseline_with_weight(baseline_path, &cargo_crap::tool::CARGO_CRAP)?;
     warn_on_try_weight_mismatch(baseline.try_weight, try_weight);
+    warn_on_missing_signals(&baseline.entries, signals_enabled);
     let mut baseline = baseline;
-    let roots = if members.is_empty() {
-        vec![path.to_path_buf()]
-    } else {
-        members.iter().map(|m| m.dir.clone()).collect()
-    };
-    let filter = BaselineFilter::new(excludes, allow_patterns, roots)?;
-    filter.retain(&mut baseline.entries);
-    apply_member_scope(&mut baseline.entries, member_scope);
-    // At most one record: `for_each` filters it when the baseline has one.
-    baseline
-        .duplicate_groups
-        .iter_mut()
-        .for_each(|groups| filter_duplicate_record(groups, &filter, member_scope));
+    resolve_relative_paths(&mut baseline, workspace_root);
     Ok(Some(baseline))
+}
+
+/// In workspace mode, read every relative path in `baseline` as relative to
+/// the workspace root, as a workspace-mode report writes it (spec 41), so the
+/// filter, the member scope and the delta compare absolute with absolute.
+fn resolve_relative_paths(
+    baseline: &mut Baseline,
+    workspace_root: Option<&Path>,
+) {
+    let Some(root) = workspace_root else {
+        return;
+    };
+    // Normalize separators so paths recorded on Windows resolve. Joining an absolute
+    // path preserves it, so both path forms can use the same operation.
+    let resolve = |file: &mut PathBuf| *file = root.join(file.to_string_lossy().replace('\\', "/"));
+    for entry in &mut baseline.entries {
+        resolve(&mut entry.file);
+    }
+    for member in baseline.duplicate_groups.iter_mut().flatten().flatten() {
+        resolve(&mut member.file);
+    }
 }
 
 fn warn_on_try_weight_mismatch(
@@ -1385,39 +1447,28 @@ fn try_weight_mismatch_warning(
     })
 }
 
-/// Drop baseline entries owned by unselected members (spec 25): a `-p` run
-/// never walked them, so they must vanish rather than flood `removed`.
-/// No-op without a scope (single-root and `--workspace` runs).
-fn apply_member_scope(
-    data: &mut Vec<cargo_crap::merge::CrapEntry>,
-    member_scope: Option<&MemberScope>,
+fn warn_on_missing_signals(
+    entries: &[cargo_crap::merge::CrapEntry],
+    signals_enabled: bool,
 ) {
-    retain_in_scope(data, member_scope, |e| &e.file);
-}
-
-/// Keep the `items` whose file `member_scope` covers, or every item without
-/// a scope.
-fn retain_in_scope<T>(
-    items: &mut Vec<T>,
-    member_scope: Option<&MemberScope>,
-    file: impl Fn(&T) -> &Path,
-) {
-    if let Some(scope) = member_scope {
-        items.retain(|item| !scope.is_out_of_scope(file(item)));
+    if let Some(warning) = missing_signals_warning(entries, signals_enabled) {
+        eprintln!("{warning}");
     }
 }
 
-/// Narrow a baseline's duplicate record to the members the current run's
-/// duplicate scan would see: its exclude globs and member scope.
-fn filter_duplicate_record(
-    groups: &mut [Vec<Location>],
-    filter: &BaselineFilter,
-    member_scope: Option<&MemberScope>,
-) {
-    filter.retain_members(groups);
-    for members in groups {
-        retain_in_scope(members, member_scope, |m| &m.file);
-    }
+/// The warning for a run with signals enabled against a baseline recorded
+/// without them (spec 43): no signal can be compared, so none is, and the
+/// gate falls back to CRAP alone. `None` when there is nothing to say.
+fn missing_signals_warning(
+    entries: &[cargo_crap::merge::CrapEntry],
+    signals_enabled: bool,
+) -> Option<String> {
+    let none_recorded = !entries.is_empty() && entries.iter().all(|e| e.signals.is_none());
+    (signals_enabled && none_recorded).then(|| {
+        "warning: the baseline has no signals, so no signal was compared — regenerate it \
+         with [signals] enabled to compare them"
+            .to_owned()
+    })
 }
 
 /// Everything the duplicate pass needs, resolved before `cli` and `config`
@@ -1436,6 +1487,8 @@ struct DupSettings {
     /// range-checked with the threshold, so the triage pass reads the value
     /// that was validated rather than re-resolving its own.
     triage_floor: f64,
+    /// The most paid triage requests the run may send; `None` for no limit.
+    triage_max_requests: Option<u32>,
 }
 
 impl DupSettings {
@@ -1467,6 +1520,7 @@ impl DupSettings {
             triage_floor: triage
                 .confidence_floor
                 .unwrap_or(cargo_crap::config::DEFAULT_TRIAGE_CONFIDENCE_FLOOR),
+            triage_max_requests: triage.max_requests,
         }
     }
 }
@@ -1505,25 +1559,22 @@ fn duplicate_pairs(
     settings: &DupSettings,
     roots: &[ScanRoot],
     format: Format,
-) -> Result<Option<Vec<DuplicatePair>>> {
+) -> Option<Vec<DuplicatePair>> {
     if !settings.enabled {
-        return Ok(None);
+        return None;
     }
     // Only four formats can carry the pairs. Paying for a quadratic sweep and
     // then discarding it silently is worse than saying so and skipping it.
-    if !matches!(
-        format,
-        Format::Human | Format::Json | Format::Markdown | Format::PrComment
-    ) {
+    if !format.carries_duplicates() {
         eprintln!(
             "warning: --duplicates has no effect with this format; \
              use --format human, json, markdown or pr-comment"
         );
-        return Ok(None);
+        return None;
     }
     let mut functions = Vec::new();
     for root in roots {
-        functions.extend(duplicates::scan::scan(&root.dir, &root.excludes)?);
+        functions.extend(duplicates::scan::scan_matching(&root.dir, &root.matcher));
     }
     // Small functions are dropped before comparison rather than filtered out
     // of the results: every pair of trivial accessors is a genuine structural
@@ -1532,7 +1583,7 @@ fn duplicate_pairs(
     functions.sort_by(|a, b| a.location.cmp(&b.location));
     let mut pairs = duplicates::compare::find_pairs(&functions, settings.threshold);
     duplicates::compare::sort_pairs(&mut pairs);
-    Ok(Some(pairs))
+    Some(pairs)
 }
 
 /// The duplicate section's content: the pairs, their groups, and one triage
@@ -1547,6 +1598,8 @@ struct DuplicateSection<'a> {
     /// One verdict per group, in the groups' order, `None` for a group
     /// nobody asked about.
     triage: Option<Vec<Option<Assessment>>>,
+    /// How many groups the triage budget left unasked.
+    untriaged: usize,
     /// The display name of the provider asked, named when triage answered.
     provider: &'static str,
     /// The model asked.
@@ -1563,6 +1616,23 @@ impl DuplicateSection<'_> {
             model: self.model,
         })
     }
+
+    fn render_extras(
+        &self,
+        try_weight: f64,
+    ) -> RenderExtras<'_> {
+        RenderExtras {
+            duplicate_row_limit: None,
+            duplicate_context: None,
+            duplicates: self.pairs.as_deref(),
+            groups: self.groups.as_deref(),
+            triage: self.triage.as_deref(),
+            triaged_by: self.triaged_by(),
+            novelty: self.novelty.as_ref(),
+            untriaged: self.untriaged,
+            try_weight,
+        }
+    }
 }
 
 /// Find the duplicate pairs and group them, measure the groups against the
@@ -1577,8 +1647,8 @@ fn duplicate_section<'a>(
     format: Format,
     target: Option<&Path>,
     baseline: Option<&Baseline>,
-) -> Result<DuplicateSection<'a>> {
-    let pairs = duplicate_pairs(settings, roots, format)?;
+) -> DuplicateSection<'a> {
+    let pairs = duplicate_pairs(settings, roots, format);
     let groups = pairs
         .as_deref()
         .map(|pairs| duplicates::group::group_pairs(pairs, settings.threshold));
@@ -1592,16 +1662,41 @@ fn duplicate_section<'a>(
             .map(|&n| groups[n].representative.clone())
             .collect();
         triage_assessments(settings, &representatives, target)
-            .map(|verdicts| spread(&asked, verdicts, groups.len()))
+            .map(|(verdicts, skipped)| (spread(&asked, verdicts, groups.len()), skipped))
     });
-    Ok(DuplicateSection {
+    let (triage, untriaged) =
+        triage.map_or((None, 0), |(verdicts, skipped)| (Some(verdicts), skipped));
+    DuplicateSection {
         pairs,
         groups,
         novelty,
         triage,
+        untriaged,
         provider: settings.triage_provider.display_name(),
         model: &settings.triage_model,
-    })
+    }
+}
+
+/// Each answer held to the confidence floor, `None` where the budget asked
+/// nothing, and how many the budget left unasked, with its one warning when
+/// it left any.
+#[cfg(feature = "triage")]
+fn assessments(
+    triaged: cargo_crap::duplicates::triage::Triaged,
+    settings: &DupSettings,
+) -> (Vec<Option<Assessment>>, usize) {
+    let warning = settings.triage_max_requests.and_then(|budget| {
+        cargo_crap::duplicates::triage::budget::warning(budget, triaged.skipped)
+    });
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    let verdicts = triaged
+        .verdicts
+        .into_iter()
+        .map(|verdict| verdict.map(|v| v.assessment(settings.triage_floor)))
+        .collect();
+    (verdicts, triaged.skipped)
 }
 
 /// The groups triage asks about, by index: every group, or on a delta run
@@ -1617,13 +1712,13 @@ fn asked(
 /// index among `groups`, with `None` for the groups nobody asked about.
 fn spread(
     asked: &[usize],
-    verdicts: Vec<Assessment>,
+    verdicts: Vec<Option<Assessment>>,
     groups: usize,
 ) -> Vec<Option<Assessment>> {
-    debug_assert_eq!(asked.len(), verdicts.len(), "one verdict per question");
+    debug_assert_eq!(asked.len(), verdicts.len(), "one answer per question");
     let mut spread = vec![None; groups];
     for (&n, verdict) in asked.iter().zip(verdicts) {
-        spread[n] = Some(verdict);
+        spread[n] = verdict;
     }
     spread
 }
@@ -1674,15 +1769,17 @@ fn triage_assessments(
     settings: &DupSettings,
     pairs: &[DuplicatePair],
     target: Option<&Path>,
-) -> Option<Vec<Assessment>> {
+) -> Option<(Vec<Option<Assessment>>, usize)> {
     if !settings.triage_enabled {
         return None;
     }
     #[cfg(feature = "triage")]
     {
         use cargo_crap::duplicates::triage;
-        let api_settings =
-            triage::Settings::from_env(settings.triage_provider, &settings.triage_model, target);
+        let api_settings = triage::Settings {
+            max_requests: settings.triage_max_requests,
+            ..triage::Settings::from_env(settings.triage_provider, &settings.triage_model, target)
+        };
         triage::run(pairs, &api_settings)
             .inspect_err(|e| {
                 eprintln!(
@@ -1690,16 +1787,11 @@ fn triage_assessments(
                 );
             })
             .ok()
-            .map(|verdicts| {
-                verdicts
-                    .into_iter()
-                    .map(|verdict| verdict.assessment(settings.triage_floor))
-                    .collect()
-            })
+            .map(|triaged| assessments(triaged, settings))
     }
     #[cfg(not(feature = "triage"))]
     {
-        let _ = (pairs, target);
+        let _ = (pairs, target, settings.triage_max_requests);
         eprintln!(
             "warning: [duplicates.triage] is enabled, but this cargo-crap was built without \
              the `triage` feature; reinstall with `cargo install cargo-crap --features triage` \
@@ -1709,54 +1801,6 @@ fn triage_assessments(
     }
 }
 
-/// Render the final report and return `(has_crappy, has_regression)` for exit-code decisions.
-///
-/// `baseline` arrives pre-loaded and pre-filtered (see [`BaselineFilter`]) so
-/// this stays a pure render dispatcher. `entries` are the rows to show, and
-/// `compared` is the whole run the baseline is compared against, so a
-/// function `top` or `min` left out is never reported as removed.
-fn do_render(
-    entries: &[cargo_crap::merge::CrapEntry],
-    compared: &[cargo_crap::merge::CrapEntry],
-    baseline: Option<&[cargo_crap::merge::CrapEntry]>,
-    opts: &RenderOpts,
-    out: &mut dyn Write,
-) -> Result<(bool, bool)> {
-    let summary = effective_summary(opts.summary, opts.render.format);
-    let outcome = if let Some(baseline_data) = baseline {
-        let mut report = compute_delta(compared, baseline_data, opts.epsilon);
-        // Counted before the rows are narrowed to the slice, so the gate and
-        // the count lines describe the whole comparison.
-        let counts = report.counts();
-        report.restrict_to(entries);
-        report.sort(opts.sort);
-        let has_crappy = crappy_count(entries, opts.render.threshold) > 0;
-        let has_regression = counts.regressed > 0;
-        if summary {
-            render_delta_counts(&counts, out)?;
-        } else {
-            let render = RenderOptions {
-                delta_counts: Some(counts),
-                ..opts.render
-            };
-            render_delta(&report, &render, out)?;
-        }
-        (has_crappy, has_regression)
-    } else {
-        let has_crappy = crappy_count(entries, opts.render.threshold) > 0;
-        if summary {
-            render_summary(entries, opts.render.threshold, opts.render.width, out)?;
-        } else {
-            render(entries, &opts.render, out)?;
-        }
-        (has_crappy, false)
-    };
-    // After whichever table was printed, and only once: the section follows
-    // both branches and every row policy.
-    report::render_duplicates(&opts.render, out).context("writing duplicate report")?;
-    Ok(outcome)
-}
-
 /// Resolve `--repo-url` / `--commit-ref` against the GitHub Actions env vars,
 /// returning `Some(SourceLinks)` only when both pieces are present. Either
 /// missing — or both missing — results in `None` (plain rendering, no links).
@@ -1764,6 +1808,7 @@ fn resolve_source_links(
     cli_repo_url: Option<String>,
     cli_commit_ref: Option<String>,
     root: &Path,
+    workspace_root: Option<&Path>,
 ) -> Option<SourceLinks> {
     let repo_url = cli_repo_url.or_else(|| {
         let server = std::env::var("GITHUB_SERVER_URL").ok()?;
@@ -1775,15 +1820,30 @@ fn resolve_source_links(
         ))
     })?;
     let commit_ref = cli_commit_ref.or_else(|| std::env::var("GITHUB_SHA").ok())?;
-    Some(SourceLinks::new(repo_url, commit_ref).with_root(root.to_path_buf()))
+    let links = SourceLinks::new(repo_url, commit_ref).with_root(root.to_path_buf());
+    Some(workspace_root.map_or(links.clone(), |workspace_root| {
+        links.with_workspace_root(workspace_root.to_path_buf())
+    }))
 }
 
-/// Parse argv, validate flag combinations, and load the optional
+/// The guide `--agent-guide` prints, as of this build (spec 66).
+const AGENT_GUIDE: &str = include_str!("../docs/agent-guide.md");
+
+/// Makes every other flag conflict with `--agent-guide`, so clap refuses the
+/// pair and names both. Its `exclusive` setting names only one.
+fn refuse_beside_agent_guide(arg: clap::Arg) -> clap::Arg {
+    if arg.get_id() == "agent_guide" {
+        arg
+    } else {
+        arg.conflicts_with("agent_guide")
+    }
+}
+
+/// Validate flag combinations and load the optional
 /// `.cargo-crap.toml` (defaults when absent — the tool works without one).
 /// Also returns the project root: the directory the config file was found
 /// in, or the working directory when there was none.
-fn parse_and_load_config() -> Result<(Cli, cargo_crap::config::Config, ProjectDirs)> {
-    let cli = Cli::parse_from(strip_cargo_subcommand(std::env::args().collect()));
+fn load_config(cli: Cli) -> Result<(Cli, cargo_crap::config::Config, ProjectDirs)> {
     validate_args(&cli)?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| cli.path.clone());
     let config = cargo_crap::config::load(&cwd)?;
@@ -1814,7 +1874,7 @@ struct ProjectDirs {
 /// 2 = the run did not complete (usage, input, analysis, or output error —
 /// clap's own usage exit is also 2).
 fn main() -> ExitCode {
-    match run() {
+    match execute() {
         Ok(code) => code,
         Err(e) => {
             eprintln!("Error: {e:?}");
@@ -1829,11 +1889,14 @@ fn main() -> ExitCode {
 struct LoadedArgs {
     cli: Cli,
     config: cargo_crap::config::Config,
+    settings: Settings,
     /// Resolved and range-checked duplicate settings.
     dup: DupSettings,
     epsilon: f64,
     /// The knobs the analysis itself reads.
     knobs: AnalysisKnobs,
+    /// Resolved and validated `[signals]` table (spec 43).
+    signals: cargo_crap::signals::SignalSettings,
 }
 
 /// What [`analyze_sources`] needs besides the roots and excludes.
@@ -1854,10 +1917,11 @@ struct AnalysisKnobs {
 
 /// Parse argv, load config, resolve the triage provider and validate the
 /// merged epsilon, jobs, similarity threshold, triage confidence floor and
-/// try-weight, returning exactly what was validated so [`run`] cannot
+/// try-weight, returning exactly what was validated so [`execute`] cannot
 /// consume a different (unchecked) merge of the same knobs.
-fn parse_and_validate() -> Result<LoadedArgs> {
-    let (cli, config, dirs) = parse_and_load_config()?;
+fn validate_and_load(cli: Cli) -> Result<LoadedArgs> {
+    let (cli, config, dirs) = load_config(cli)?;
+    let settings = resolve_settings(&cli, &config);
     let epsilon = cli
         .epsilon
         .or(config.epsilon)
@@ -1871,13 +1935,19 @@ fn parse_and_validate() -> Result<LoadedArgs> {
     // config half of it is invisible to `validate_args`. Resolving the
     // provider is validating it, so it shares the one `?` with the other
     // merged values.
-    let dup = resolve_triage_provider(config.duplicates.triage.provider.as_deref())
+    let (dup, signals) = validate_settings(&settings)
+        .and_then(|()| validate_plan_gates(&cli, &settings))
+        .and_then(|()| resolve_triage_provider(config.duplicates.triage.provider.as_deref()))
         .map(|provider| DupSettings::resolve(&cli, &config, provider))
-        .and_then(|dup| validate_merged_values(epsilon, jobs, &dup, try_weight).map(|()| dup))?;
+        .and_then(|dup| validate_merged_values(epsilon, jobs, &dup, try_weight).map(|()| dup))
+        .and_then(|dup| {
+            cargo_crap::signals::SignalSettings::resolve(&config.signals).map(|s| (dup, s))
+        })?;
     let cache = cache_enabled(cli.no_cache, config.cache);
     Ok(LoadedArgs {
         cli,
         config,
+        settings,
         dup,
         epsilon,
         knobs: AnalysisKnobs {
@@ -1887,136 +1957,341 @@ fn parse_and_validate() -> Result<LoadedArgs> {
             cwd: dirs.cwd,
             cache,
         },
+        signals,
     })
 }
 
-fn run() -> Result<ExitCode> {
+/// The settings `run` reads with CLI values taking precedence and config
+/// filling in what is missing.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one resolved CLI/config switch; not a struct-design smell"
+)]
+struct Settings {
+    threshold: f64,
+    min: Option<f64>,
+    top: Option<usize>,
+    missing_policy: MissingCoveragePolicy,
+    fail_above: bool,
+    fail_regression: bool,
+    /// Dormant without `--base`, so a config can hold it for every run.
+    fail_changed: bool,
+    show_unchanged: bool,
+    uncovered_hints: bool,
+    sort_order: SortOrder,
+}
+
+/// `--fail-changed`, dormant without `--base` so a config can hold it.
+fn changed_gate(
+    cli: &Cli,
+    config: Option<bool>,
+) -> bool {
+    cli.base.is_some() && resolve_bool(cli.fail_changed, config)
+}
+
+fn resolve_settings(
+    cli: &Cli,
+    config: &cargo_crap::config::Config,
+) -> Settings {
+    let (min, top) = display_limits(cli.all_rows, (cli.min, cli.top), (config.min, config.top));
+    Settings {
+        threshold: cli
+            .threshold
+            .or(config.threshold)
+            .unwrap_or(DEFAULT_THRESHOLD),
+        min,
+        top,
+        missing_policy: resolve_missing(cli.missing, config.missing),
+        fail_above: resolve_bool(cli.fail_above, config.fail_above),
+        fail_regression: resolve_bool(cli.fail_regression, config.fail_regression),
+        fail_changed: changed_gate(cli, config.fail_changed),
+        show_unchanged: resolve_bool(cli.show_unchanged, config.show_unchanged),
+        // Config-only knob: deliberately no CLI flag, so there is no CLI side
+        // to resolve against.
+        uncovered_hints: config.uncovered_hints.unwrap_or(false),
+        sort_order: cli.sort.map(Into::into).or(config.sort).unwrap_or_default(),
+    }
+}
+
+/// The functions a `--base` run touches, before they have scores.
+struct Selection {
+    /// The directory whose repository was compared.
+    dir: PathBuf,
+    files: ChangedFiles,
+    touched: Vec<Touched>,
+}
+
+/// Compare the analyzed sources with `--base`, or `None` without it. Scoring
+/// consumes the functions, so this comes first.
+fn select_changed(
+    cli: &Cli,
+    sources: &AnalyzedSources,
+) -> Result<Option<Selection>> {
+    let Some(rev) = &cli.base else {
+        return Ok(None);
+    };
+    let dir = changed::repository_dir(workspace_root(&sources.roots), &cli.path)?;
+    let files = changed::compare(&dir, rev, &sources.files, &sources.failed)?;
+    let touched = files.touched(&sources.fns);
+    Ok(Some(Selection {
+        dir,
+        files,
+        touched,
+    }))
+}
+
+/// What a run reads before it scores anything.
+struct Inputs {
+    sources: AnalyzedSources,
+    selection: Option<Selection>,
+    coverage: HashMap<PathBuf, FileCoverage>,
+}
+
+/// Analyze the sources, compare them with `--base` and read the coverage.
+fn read_inputs(
+    cli: &Cli,
+    exclude: &Excludes,
+    knobs: &AnalysisKnobs,
+) -> Result<Inputs> {
+    let pb = spinner("Analyzing source files…");
+    let sources = analyze_sources(cli.workspace, &cli.package, &cli.path, exclude, knobs)?;
+    pb.set_message("Parsing coverage report…");
+    pb.suspend(|| warn_unmatched_excludes(exclude, &sources.user_globs_matched, &sources.roots));
+    let selection = select_changed(cli, &sources)?;
+    let coverage = load_coverage(cli.lcov.as_ref())?;
+    pb.finish_and_clear();
+    Ok(Inputs {
+        sources,
+        selection,
+        coverage,
+    })
+}
+
+/// Write the coverage plan in place of a report. Only a proven pass exits 0.
+fn write_plan(
+    args: &LoadedArgs,
+    sources: &AnalyzedSources,
+    selection: &Selection,
+) -> Result<ExitCode> {
     let LoadedArgs {
         cli,
         config,
+        settings,
+        knobs,
+        ..
+    } = args;
+    let rules = Rules {
+        threshold: settings.threshold,
+        missing: settings.missing_policy,
+        allow: &AllowSet::compile(&[&config.allow[..], &cli.allow].concat())?,
+    };
+    let json = matches!(cli.format, FormatArg::Json);
+    // Only the JSON plan shows the base side.
+    let bases = if json {
+        changed::base_complexities(
+            &selection.dir,
+            &selection.files,
+            &sources.fns,
+            &selection.touched,
+            knobs.try_weight,
+        )?
+    } else {
+        HashMap::new()
+    };
+    let plan = Plan::new(&selection.touched, rules, &bases, |file| {
+        crate_of(file, &sources.members)
+    });
+    let presentation = Presentation {
+        summary: false,
+        links: None,
+        cwd: &knobs.cwd,
+        workspace_root: workspace_root(&sources.roots),
+    };
+    let mut out = prepare_output(cli.output.as_ref())?;
+    if json {
+        plan.write_json(&selection.files, &presentation, out.as_mut())
+    } else {
+        plan.write_human(&selection.files, &presentation, out.as_mut())
+            .map_err(Into::into)
+    }
+    .and_then(|()| Ok(out.flush()?))
+    .context("writing the coverage plan")?;
+    Ok(ExitCode::from(u8::from(plan.decision() != Outcome::Pass)))
+}
+
+/// Read the inputs, then write the coverage plan or the report.
+fn execute() -> Result<ExitCode> {
+    let cli = Cli::parse_from(strip_cargo_subcommand(std::env::args().collect()));
+    if cli.agent_guide {
+        std::io::stdout().write_all(AGENT_GUIDE.as_bytes())?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let args = validate_and_load(cli)?;
+    let exclude = effective_excludes(
+        args.cli.no_default_excludes,
+        args.config.default_excludes.clone(),
+        args.config.exclude.clone(),
+        args.cli.exclude.clone(),
+    );
+    let inputs = read_inputs(&args.cli, &exclude, &args.knobs)?;
+    match &inputs.selection {
+        Some(selection) if args.cli.coverage_plan => write_plan(&args, &inputs.sources, selection),
+        _ => run(args, inputs),
+    }
+}
+
+/// Score the inputs, write the report and evaluate the gates.
+fn run(
+    args: LoadedArgs,
+    inputs: Inputs,
+) -> Result<ExitCode> {
+    let LoadedArgs {
+        cli,
+        config,
+        settings,
         dup,
         epsilon,
         knobs,
-    } = parse_and_validate()?;
-    let try_weight = knobs.try_weight;
-
-    // Merge: CLI values take precedence; config fills in what's missing.
-    let threshold = cli
-        .threshold
-        .or(config.threshold)
-        .unwrap_or(DEFAULT_THRESHOLD);
-
-    let missing_policy = resolve_missing(cli.missing, config.missing);
-
-    let fail_above = resolve_bool(cli.fail_above, config.fail_above);
-    let fail_regression = resolve_bool(cli.fail_regression, config.fail_regression);
-    let show_unchanged = resolve_bool(cli.show_unchanged, config.show_unchanged);
-    // Config-only knob: deliberately no CLI flag, so there is no CLI side
-    // to resolve against.
-    let uncovered_hints = config.uncovered_hints.unwrap_or(false);
-    let sort_order = cli.sort.map(Into::into).or(config.sort).unwrap_or_default();
-
-    let effective_exclude = effective_excludes(
-        cli.no_default_excludes,
-        config.default_excludes,
-        config.exclude,
-        cli.exclude,
-    );
-    let mut effective_allow = config.allow;
-    effective_allow.extend(cli.allow);
-
-    // --- Analysis ---
-    let pb = spinner("Analyzing source files…");
-    let AnalyzedSources {
-        fns,
-        roots,
-        members,
-        member_scope,
-        target,
-    } = analyze_sources(
-        cli.workspace,
-        &cli.package,
-        &cli.path,
-        &effective_exclude,
-        &knobs,
-    )?;
-
-    pb.set_message("Parsing coverage report…");
-    let coverage = load_coverage(cli.lcov.as_ref())?;
-    pb.finish_and_clear();
+        signals,
+    } = args;
+    let Inputs {
+        sources,
+        selection,
+        coverage,
+    } = inputs;
 
     // --- Merge + filters ---
-    let merge_result = merge(fns, coverage, missing_policy);
-    let diagnostics = merge_result.diagnostics;
-    warn_scope_mismatch(diagnostics.as_ref());
-    let mut entries = merge_result.entries;
-    assign_crate_names(&mut entries, &members);
-    let (min, top) = (cli.min.or(config.min), cli.top.or(config.top));
-    apply_filters(&mut entries, &effective_allow)?;
-    // `entries` stays whole for the baseline comparison. `sliced_rows` holds
-    // the rows `min` and `top` select, ordered after `top` has picked by CRAP.
-    let sliced_rows = shown_rows(&mut entries, min, top, sort_order);
-
-    // --- Baseline (loaded here, filtered per specs 18 + 25) ---
-    let baseline_data = load_filtered_baseline(
+    let mut scored = score_functions(sources.fns, coverage, settings.missing_policy);
+    warn_scope_mismatch(scored.diagnostics.as_ref());
+    assign_crate_names(scored.rows.iter_mut().flatten(), &sources.members);
+    let allow = AllowSet::compile(&[config.allow, cli.allow].concat())?;
+    let judged = selection.map(|Selection { files, touched, .. }| {
+        let judged = changed::judge(&touched, &scored.rows, &allow, settings.threshold);
+        (files, judged)
+    });
+    let merge_result = scored.into_result();
+    let workspace_root = workspace_root(&sources.roots);
+    let raw = load_report_baseline(
         cli.baseline.as_ref(),
-        &effective_exclude,
-        &effective_allow,
-        &cli.path,
-        &members,
-        member_scope.as_ref(),
-        try_weight,
+        workspace_root,
+        knobs.try_weight,
+        signals.enabled,
     )?;
-
-    // --- Render ---
-    let mut out_box = prepare_output(cli.output.as_ref())?;
-    let links = resolve_source_links(cli.repo_url, cli.commit_ref, &knobs.cwd);
-    let baseline = baseline_data.as_ref();
-    let dups = duplicate_section(&dup, &roots, cli.format.into(), target.as_deref(), baseline)?;
-    let opts = RenderOpts {
-        render: RenderOptions {
-            threshold,
-            format: cli.format.into(),
-            links: links.as_ref(),
-            diagnostics: diagnostics.as_ref(),
-            show_unchanged,
-            uncovered_hints,
-            try_weight,
-            sliced: is_sliced(min, top),
-            delta_counts: None,
-            width: output_width(cli.output.is_none()),
-            cwd: &knobs.cwd,
-            duplicates: dups.pairs.as_deref(),
-            groups: dups.groups.as_deref(),
-            triage: dups.triage.as_deref(),
-            triaged_by: dups.triaged_by(),
-            novelty: dups.novelty.as_ref(),
-        },
-        epsilon,
-        summary: cli.summary,
-        sort: sort_order,
+    let scope = CargoScope::new(&sources.roots, sources.member_scope);
+    let analysis = run::Analysis {
+        entries: merge_result.entries,
+        diagnostics: merge_result.diagnostics,
+        scope: &scope,
+        coverage_kind: None,
+        notices: &[],
     };
-    let (has_crappy, has_regression) = do_render(
-        sliced_rows.as_deref().unwrap_or(&entries),
-        &entries,
-        baseline.map(|b| b.entries.as_slice()),
-        &opts,
-        out_box.as_mut(),
-    )?;
-    // The flush must precede the gate decision: a write failure (e.g.
-    // ENOSPC) is a tool error (exit 2), never a gate verdict over a
-    // truncated report (#47, spec 23).
-    out_box.flush().context("flushing output")?;
+    let baseline = raw.map(|raw| BaselineFilter::new(analysis.scope, &allow).prepare(raw));
 
-    if (fail_above && has_crappy) || (fail_regression && has_regression) {
-        return Ok(ExitCode::from(1));
+    let links = resolve_source_links(cli.repo_url, cli.commit_ref, &knobs.cwd, workspace_root);
+    let presentation = Presentation {
+        summary: cli.summary,
+        links: links.as_ref(),
+        cwd: &knobs.cwd,
+        workspace_root,
+    };
+    let section = judged
+        .as_ref()
+        .map(|(files, judged)| ChangedSection::new(files, judged, presentation))
+        .transpose()?;
+    let sections: Vec<&dyn Section> = section.iter().map(|section| section as _).collect();
+    let mut out = prepare_output(cli.output.as_ref())?;
+    let duplicates = duplicate_section(
+        &dup,
+        &sources.roots,
+        cli.format.into(),
+        sources.target.as_deref(),
+        baseline.as_ref().map(PreparedBaseline::as_baseline),
+    );
+    let report = run::Settings {
+        allow: &allow,
+        min: settings.min,
+        top: settings.top,
+        sort: settings.sort_order,
+        threshold: settings.threshold,
+        epsilon,
+        signals: &signals,
+        fail_above: settings.fail_above,
+        fail_regression: settings.fail_regression,
+        format: cli.format.into(),
+        summary: cli.summary,
+        show_unchanged: settings.show_unchanged,
+        uncovered_hints: settings.uncovered_hints,
+        width: output_width(cli.output.is_none()),
+        links: links.as_ref(),
+        cwd: &knobs.cwd,
+        workspace_root,
+        pr_comment_marker: None,
+        repo_prefix: None,
+        fail_sections: settings.fail_changed,
+    };
+    let outcome = run::run(
+        &cargo_crap::tool::CARGO_CRAP,
+        &report,
+        analysis,
+        baseline.as_ref(),
+        &sections,
+        &duplicates.render_extras(knobs.try_weight),
+        out.as_mut(),
+    )?;
+    if cli.print_signal_regressions {
+        print_signal_regressions(outcome.signal_regressions, &mut io::stdout().lock())?;
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(outcome.exit_code())
+}
+
+/// The gated signal count for the GitHub Action, as one JSON line.
+fn print_signal_regressions(
+    count: Option<usize>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    serde_json::to_writer(&mut *out, &count)?;
+    writeln!(out)
+        .and_then(|()| out.flush())
+        .context("writing the signal regression count")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cargo_crap::duplicates::extract::Location;
+
+    /// An entry with or without signals, for the spec 43 baseline checks.
+    fn signal_entry(signals: Option<cargo_crap::signals::Signals>) -> cargo_crap::merge::CrapEntry {
+        cargo_crap::merge::CrapEntry {
+            file: PathBuf::from("src/lib.rs"),
+            function: "f".into(),
+            line: 1,
+            cyclomatic: 1.0,
+            coverage: None,
+            crap: 2.0,
+            crate_name: None,
+            signals,
+            fingerprint: None,
+            signal_spans: cargo_crap::signals::Spans::default(),
+            uncovered: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_baseline_without_signals_warns_only_when_signals_are_on() {
+        let without = [signal_entry(None), signal_entry(None)];
+        assert!(missing_signals_warning(&without, true).is_some());
+        assert!(missing_signals_warning(&without, false).is_none());
+        // Nothing to compare is not a baseline without signals.
+        assert!(missing_signals_warning(&[], true).is_none());
+        // One recorded entry means the baseline has signals.
+        let mixed = [
+            signal_entry(None),
+            signal_entry(Some(cargo_crap::signals::Signals::default())),
+        ];
+        assert!(missing_signals_warning(&mixed, true).is_none());
+    }
+
     use cargo_crap::merge::StrayFiles;
 
     fn diag(
@@ -2326,6 +2601,47 @@ mod tests {
     }
 
     #[test]
+    fn display_limits_take_the_flag_over_the_config_unless_all_rows() {
+        let none = (None, None);
+        assert_eq!(display_limits(false, none, none), none);
+        assert_eq!(
+            display_limits(false, (Some(1.0), None), (Some(2.0), Some(3))),
+            (Some(1.0), Some(3))
+        );
+        assert_eq!(
+            display_limits(false, (None, Some(4)), (Some(2.0), Some(3))),
+            (Some(2.0), Some(4))
+        );
+        assert_eq!(
+            display_limits(true, (Some(1.0), Some(4)), (Some(2.0), Some(3))),
+            none
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn all_rows_clears_every_limit_and_otherwise_the_flag_wins(
+            all_rows: bool,
+            cli_min in proptest::option::of(0u32..100),
+            cli_top in proptest::option::of(1usize..10),
+            cfg_min in proptest::option::of(0u32..100),
+            cfg_top in proptest::option::of(1usize..10),
+        ) {
+            let (min, top) = display_limits(
+                all_rows,
+                (cli_min.map(f64::from), cli_top),
+                (cfg_min.map(f64::from), cfg_top),
+            );
+            if all_rows {
+                proptest::prop_assert_eq!((min, top), (None, None));
+            } else {
+                proptest::prop_assert_eq!(min, cli_min.or(cfg_min).map(f64::from));
+                proptest::prop_assert_eq!(top, cli_top.or(cfg_top));
+            }
+        }
+    }
+
+    #[test]
     fn validate_merged_values_truth_table() {
         // (epsilon, jobs) → ok? Negative epsilon and zero jobs are the two
         // values the config file could previously smuggle past the
@@ -2339,6 +2655,12 @@ mod tests {
             validate_merged_values(-0.001, None, &dup_settings(0.82, 0.5), 1.0).is_err(),
             "negative epsilon"
         );
+        for bad_eps in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                validate_merged_values(bad_eps, None, &dup_settings(0.82, 0.5), 1.0).is_err(),
+                "non-finite epsilon {bad_eps} must be rejected"
+            );
+        }
         assert!(
             validate_merged_values(0.01, Some(0), &dup_settings(0.82, 0.5), 1.0).is_err(),
             "zero jobs"
@@ -2347,6 +2669,35 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("epsilon"), "epsilon is checked first: {err}");
+    }
+
+    #[test]
+    fn require_finite_accepts_none_and_finite_and_rejects_nan_and_inf() {
+        for finite in [None, Some(-5.0), Some(0.0), Some(30.0)] {
+            assert!(require_finite(finite, "--threshold value").is_ok());
+        }
+        for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(require_finite(Some(non_finite), "--threshold value").is_err());
+        }
+    }
+
+    #[test]
+    fn validate_cli_numbers_rejects_invalid_flags_directly() {
+        for bad_args in [
+            &["cargo-crap", "--threshold=NaN"][..],
+            &["cargo-crap", "--min=NaN", "--all-rows"],
+            &["cargo-crap", "--epsilon=inf"],
+            &["cargo-crap", "--jobs=0"],
+            &["cargo-crap", "--dup-threshold=1.5"],
+        ] {
+            let cli = Cli::parse_from(bad_args);
+            assert!(
+                validate_cli_numbers(&cli).is_err(),
+                "{bad_args:?} must be rejected by validate_cli_numbers"
+            );
+        }
+        let ok = Cli::parse_from(["cargo-crap", "--threshold=30", "--min=0", "--epsilon=0"]);
+        assert!(validate_cli_numbers(&ok).is_ok());
     }
 
     #[test]
@@ -2388,6 +2739,7 @@ mod tests {
             triage_provider: default_provider(),
             triage_model: default_provider().default_model().to_owned(),
             triage_floor,
+            triage_max_requests: None,
         }
     }
 
@@ -2552,80 +2904,6 @@ mod tests {
     }
 
     #[test]
-    fn without_a_slice_the_run_keeps_one_list_in_the_requested_order() {
-        // Merge order: highest CRAP first.
-        let merged = || -> Vec<cargo_crap::merge::CrapEntry> {
-            [("b", 9.0), ("a", 7.0)]
-                .iter()
-                .map(|&(name, crap)| cargo_crap::merge::CrapEntry {
-                    file: PathBuf::from(format!("src/{name}.rs")),
-                    function: name.into(),
-                    line: 1,
-                    cyclomatic: 1.0,
-                    coverage: Some(0.0),
-                    crap,
-                    crate_name: None,
-                    uncovered: Vec::new(),
-                })
-                .collect()
-        };
-        let mut entries = merged();
-        assert!(shown_rows(&mut entries, None, None, SortOrder::File).is_none());
-        let order: Vec<&str> = entries.iter().map(|e| e.function.as_str()).collect();
-        assert_eq!(order, ["a", "b"]);
-
-        let mut entries = merged();
-        let shown = shown_rows(&mut entries, None, Some(1), SortOrder::File).expect("a slice");
-        let shown: Vec<&str> = shown.iter().map(|e| e.function.as_str()).collect();
-        assert_eq!(shown, ["b"]);
-        let order: Vec<&str> = entries.iter().map(|e| e.function.as_str()).collect();
-        assert_eq!(
-            order,
-            ["b", "a"],
-            "a sliced run leaves the compared list alone"
-        );
-    }
-
-    #[test]
-    fn the_slice_keeps_scores_at_the_cutoff_then_the_top_n() {
-        let entries: Vec<cargo_crap::merge::CrapEntry> = [9.0, 7.0, 5.0, 3.0]
-            .iter()
-            .enumerate()
-            .map(|(i, &crap)| cargo_crap::merge::CrapEntry {
-                file: PathBuf::from("src/lib.rs"),
-                function: format!("f{i}"),
-                line: i + 1,
-                cyclomatic: 1.0,
-                coverage: Some(0.0),
-                crap,
-                crate_name: None,
-                uncovered: Vec::new(),
-            })
-            .collect();
-        let names = |v: Vec<cargo_crap::merge::CrapEntry>| -> Vec<String> {
-            v.into_iter().map(|e| e.function).collect()
-        };
-        assert_eq!(
-            names(slice_of(&entries, None, None)),
-            ["f0", "f1", "f2", "f3"]
-        );
-        assert_eq!(
-            names(slice_of(&entries, Some(5.0), None)),
-            ["f0", "f1", "f2"]
-        );
-        assert_eq!(names(slice_of(&entries, None, Some(2))), ["f0", "f1"]);
-        assert_eq!(names(slice_of(&entries, Some(8.0), Some(2))), ["f0"]);
-    }
-
-    #[test]
-    fn a_top_or_min_value_is_a_requested_slice() {
-        assert!(!is_sliced(None, None));
-        assert!(is_sliced(Some(5.0), None));
-        assert!(is_sliced(None, Some(50)));
-        assert!(is_sliced(Some(5.0), Some(50)));
-    }
-
-    #[test]
     fn resolve_missing_cli_wins_then_config_then_pessimistic() {
         assert_eq!(
             resolve_missing(
@@ -2656,54 +2934,6 @@ mod tests {
         assert!(!resolve_bool(false, None));
     }
 
-    #[test]
-    fn name_glob_classifier_keeps_function_patterns() {
-        assert!(!is_path_allow_pattern("trivial"));
-        assert!(!is_path_allow_pattern("Foo::*"));
-        assert!(!is_path_allow_pattern("generated_*"));
-        assert!(!is_path_allow_pattern("*"));
-    }
-
-    #[test]
-    fn path_glob_classifier_recognizes_path_patterns() {
-        assert!(is_path_allow_pattern("src/generated/**"));
-        assert!(is_path_allow_pattern("tests/**"));
-        assert!(is_path_allow_pattern("**/build.rs"));
-        assert!(is_path_allow_pattern("a/b"));
-    }
-
-    #[test]
-    fn path_set_matches_relative_pattern_against_absolute_file() {
-        let set = build_path_set(&["src/generated/**"], "allow").unwrap();
-        let abs = Path::new("/home/u/project/src/generated/foo.rs");
-        assert!(path_set_matches_suffix(&set, abs));
-    }
-
-    #[test]
-    fn path_set_does_not_match_unrelated_file() {
-        let set = build_path_set(&["src/generated/**"], "allow").unwrap();
-        let other = Path::new("/home/u/project/src/main.rs");
-        assert!(!path_set_matches_suffix(&set, other));
-    }
-
-    #[test]
-    fn empty_path_set_is_no_op() {
-        let set = build_path_set(&[], "allow").unwrap();
-        assert!(!path_set_matches_suffix(&set, Path::new("any/path.rs")));
-    }
-
-    #[test]
-    fn path_set_respects_literal_separator() {
-        // `src/*` matches direct children of `src/`, but `*` must not cross a
-        // separator — so `src/generated/foo.rs` (a grandchild) does not match.
-        // Crossing directories requires `**`.
-        let set = build_path_set(&["src/*"], "allow").unwrap();
-        assert!(!path_set_matches_suffix(
-            &set,
-            Path::new("/abs/proj/src/generated/foo.rs"),
-        ));
-    }
-
     // --- effective_excludes (spec 14 precedence) ---------------------------
 
     fn strs(v: &[&str]) -> Vec<String> {
@@ -2711,9 +2941,65 @@ mod tests {
     }
 
     #[test]
+    fn effective_excludes_keep_user_globs_apart_from_the_defaults() {
+        let out = effective_excludes(
+            false,
+            Some(strs(&["benches/**"])),
+            strs(&["src/legacy/**"]),
+            strs(&["src/generated/**"]),
+        );
+        assert_eq!(out.defaults, strs(&["benches/**"]));
+        assert_eq!(out.user, strs(&["src/legacy/**", "src/generated/**"]));
+        assert_eq!(out.cli_start, 1, "the CLI globs follow the config ones");
+    }
+
+    #[test]
+    fn only_command_line_globs_that_matched_nothing_are_unmatched() {
+        let excludes = Excludes {
+            defaults: strs(&["tests/**"]),
+            user: strs(&["config/**", "hit/**", "miss/**"]),
+            cli_start: 1,
+        };
+        assert_eq!(
+            unmatched_cli_excludes(&excludes, &[false, true, false]),
+            ["miss/**"]
+        );
+        assert_eq!(
+            unmatched_cli_excludes(&excludes, &[false, false, true]),
+            ["hit/**"]
+        );
+    }
+
+    #[test]
+    fn a_command_line_glob_given_twice_is_unmatched_once() {
+        let excludes = Excludes {
+            defaults: Vec::new(),
+            user: strs(&["miss/**", "miss/**"]),
+            cli_start: 0,
+        };
+        assert_eq!(
+            unmatched_cli_excludes(&excludes, &[false, false]),
+            ["miss/**"]
+        );
+    }
+
+    #[test]
+    fn the_no_match_warning_names_the_base_of_the_mode() {
+        assert_eq!(
+            no_match_warning("x/**", false),
+            "warning: --exclude 'x/**' excluded no file; globs are relative to `--path`"
+        );
+        assert_eq!(
+            no_match_warning("x/**", true),
+            "warning: --exclude 'x/**' excluded no file; globs are relative to \
+             each member's directory or the workspace root"
+        );
+    }
+
+    #[test]
     fn effective_excludes_defaults_to_builtin_list() {
         let out = effective_excludes(false, None, vec![], vec![]);
-        assert_eq!(out, strs(&["tests/**", "benches/**", "examples/**"]));
+        assert_eq!(flat(&out), strs(&["tests/**", "benches/**", "examples/**"]));
     }
 
     #[test]
@@ -2724,19 +3010,19 @@ mod tests {
             vec![],
             vec![],
         );
-        assert_eq!(out, strs(&["benches/**", "examples/**"]));
+        assert_eq!(flat(&out), strs(&["benches/**", "examples/**"]));
     }
 
     #[test]
     fn effective_excludes_empty_config_list_disables_defaults() {
         let out = effective_excludes(false, Some(vec![]), vec![], vec![]);
-        assert_eq!(out, Vec::<String>::new());
+        assert_eq!(flat(&out), Vec::<String>::new());
     }
 
     #[test]
     fn effective_excludes_flag_overrides_config_replacement() {
         let out = effective_excludes(true, Some(strs(&["tests/**"])), vec![], vec![]);
-        assert_eq!(out, Vec::<String>::new());
+        assert_eq!(flat(&out), Vec::<String>::new());
     }
 
     #[test]
@@ -2748,7 +3034,7 @@ mod tests {
             strs(&["src/generated/**"]),
         );
         assert_eq!(
-            out,
+            flat(&out),
             strs(&[
                 "tests/**",
                 "benches/**",
@@ -2773,6 +3059,9 @@ mod tests {
             coverage: Some(100.0),
             crap: 1.0,
             crate_name: None,
+            signals: None,
+            fingerprint: None,
+            signal_spans: cargo_crap::signals::Spans::default(),
             uncovered: Vec::new(),
         }
     }
@@ -2781,43 +3070,217 @@ mod tests {
         entries.iter().map(|e| e.function.as_str()).collect()
     }
 
+    fn flat(excludes: &Excludes) -> Vec<String> {
+        excludes
+            .defaults
+            .iter()
+            .chain(&excludes.user)
+            .cloned()
+            .collect()
+    }
+
+    fn defaults_only(globs: &[&str]) -> Excludes {
+        Excludes {
+            defaults: strs(globs),
+            user: Vec::new(),
+            cli_start: 0,
+        }
+    }
+
+    struct Selection {
+        scope: CargoScope,
+        allow: AllowSet,
+    }
+
+    impl Selection {
+        fn prepare(
+            &self,
+            entries: Vec<cargo_crap::merge::CrapEntry>,
+            duplicate_groups: Option<Vec<Vec<Location>>>,
+        ) -> PreparedBaseline {
+            BaselineFilter::new(&self.scope, &self.allow).prepare(Baseline {
+                entries,
+                duplicate_groups,
+                try_weight: cargo_crap::config::DEFAULT_TRY_WEIGHT,
+            })
+        }
+    }
+
+    /// A filter over `dirs`, each walked under `excludes`, as
+    /// the CLI does for the current run.
+    fn filter_for(
+        excludes: &Excludes,
+        allow: &[String],
+        dirs: Vec<PathBuf>,
+        workspace_root: Option<&Path>,
+    ) -> Result<Selection> {
+        let roots: Vec<ScanRoot> = dirs
+            .into_iter()
+            .map(|dir| {
+                ScanRoot::new(
+                    dir,
+                    excludes,
+                    Vec::new(),
+                    workspace_root.map(Path::to_path_buf),
+                )
+            })
+            .collect::<Result<_>>()?;
+        Ok(Selection {
+            scope: CargoScope::new(&roots, None),
+            allow: AllowSet::compile(allow)?,
+        })
+    }
+
     #[test]
-    fn baseline_filter_drops_root_level_target_dirs() {
-        let filter = BaselineFilter::new(
-            &strs(&["tests/**", "benches/**", "examples/**"]),
+    fn relative_baseline_paths_resolve_below_the_workspace_root() {
+        let at = |file: &str| Location {
+            file: PathBuf::from(file),
+            start_line: 1,
+            end_line: 9,
+            name: "f".into(),
+        };
+        let baseline = || Baseline {
+            entries: vec![
+                baseline_entry("crates/a/src/lib.rs", "rel"),
+                baseline_entry("/abs/x.rs", "abs"),
+                baseline_entry("crates\\b\\src\\lib.rs", "windows"),
+            ],
+            try_weight: 1.0,
+            duplicate_groups: Some(vec![vec![at("crates/a/src/lib.rs"), at("/abs/x.rs")]]),
+        };
+        let files = |b: &Baseline| -> (Vec<PathBuf>, Vec<PathBuf>) {
+            (
+                b.entries.iter().map(|e| e.file.clone()).collect(),
+                b.duplicate_groups.as_ref().unwrap()[0]
+                    .iter()
+                    .map(|m| m.file.clone())
+                    .collect(),
+            )
+        };
+        let mut resolved = baseline();
+        resolve_relative_paths(&mut resolved, Some(Path::new("/ws")));
+        let expected = vec![
+            PathBuf::from("/ws/crates/a/src/lib.rs"),
+            PathBuf::from("/abs/x.rs"),
+        ];
+        let (entries, members) = files(&resolved);
+        assert_eq!(entries[..2], expected[..]);
+        assert_eq!(entries[2], PathBuf::from("/ws/crates/b/src/lib.rs"));
+        assert_eq!(members, expected);
+        let mut untouched = baseline();
+        resolve_relative_paths(&mut untouched, None);
+        assert_eq!(files(&untouched), files(&baseline()));
+    }
+
+    #[test]
+    fn baseline_filter_matches_a_user_glob_below_a_single_root() {
+        let filter = filter_for(
+            &Excludes {
+                defaults: Vec::new(),
+                user: strs(&["src/generated/**"]),
+                cli_start: 0,
+            },
             &[],
             vec![PathBuf::from(".")],
+            None,
         )
         .unwrap();
-        let mut entries = vec![
+        let entries = vec![
+            baseline_entry("./src/generated/api.rs", "dropped"),
+            baseline_entry("./src/lib.rs", "kept"),
+        ];
+        let prepared = filter.prepare(entries, None);
+        let entries = &prepared.as_baseline().entries;
+        assert_eq!(names(entries), ["kept"]);
+    }
+
+    fn workspace_filter(excludes: &Excludes) -> Selection {
+        filter_for(
+            excludes,
+            &[],
+            vec![
+                PathBuf::from("/ws/agent"),
+                PathBuf::from("/ws/tests/harness"),
+            ],
+            Some(Path::new("/ws")),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn baseline_filter_matches_a_user_glob_below_the_workspace_root() {
+        let filter = workspace_filter(&Excludes {
+            defaults: Vec::new(),
+            user: strs(&["agent/**"]),
+            cli_start: 0,
+        });
+        let entries = vec![
+            baseline_entry("/ws/agent/src/lib.rs", "dropped"),
+            baseline_entry("/ws/tests/harness/src/lib.rs", "kept"),
+        ];
+        let prepared = filter.prepare(entries, None);
+        let entries = &prepared.as_baseline().entries;
+        assert_eq!(names(entries), ["kept"]);
+    }
+
+    #[test]
+    fn baseline_filter_never_matches_a_default_below_the_workspace_root() {
+        let filter = workspace_filter(&defaults_only(&["tests/**"]));
+        let entries = vec![
+            baseline_entry("/ws/tests/harness/src/lib.rs", "kept"),
+            baseline_entry("/ws/agent/tests/it.rs", "dropped"),
+        ];
+        let prepared = filter.prepare(entries, None);
+        let entries = &prepared.as_baseline().entries;
+        assert_eq!(names(entries), ["kept"]);
+    }
+
+    #[test]
+    fn baseline_filter_drops_root_level_target_dirs() {
+        let filter = filter_for(
+            &defaults_only(&["tests/**", "benches/**", "examples/**"]),
+            &[],
+            vec![PathBuf::from(".")],
+            None,
+        )
+        .unwrap();
+        let entries = vec![
             baseline_entry("./src/lib.rs", "kept"),
             baseline_entry("./tests/integration.rs", "test_helper"),
             baseline_entry("benches/bench.rs", "bench_helper"),
             baseline_entry("examples/demo.rs", "example_helper"),
         ];
-        filter.retain(&mut entries);
-        assert_eq!(names(&entries), ["kept"]);
+        let prepared = filter.prepare(entries, None);
+        let entries = &prepared.as_baseline().entries;
+        assert_eq!(names(entries), ["kept"]);
     }
 
     #[test]
     fn baseline_filter_keeps_nested_tests_dir_inside_src() {
         // Excludes are root-relative: `tests/**` must not match a module
         // directory that happens to be named tests/ deeper in the tree.
-        let filter =
-            BaselineFilter::new(&strs(&["tests/**"]), &[], vec![PathBuf::from(".")]).unwrap();
-        let mut entries = vec![baseline_entry("./src/tests/helpers.rs", "nested_helper")];
-        filter.retain(&mut entries);
-        assert_eq!(names(&entries), ["nested_helper"]);
+        let filter = filter_for(
+            &defaults_only(&["tests/**"]),
+            &[],
+            vec![PathBuf::from(".")],
+            None,
+        )
+        .unwrap();
+        let entries = vec![baseline_entry("./src/tests/helpers.rs", "nested_helper")];
+        let prepared = filter.prepare(entries, None);
+        let entries = &prepared.as_baseline().entries;
+        assert_eq!(names(entries), ["nested_helper"]);
     }
 
     #[test]
     fn baseline_filter_drops_duplicate_members_only_by_the_exclude_globs() {
         // `--allow` hides CRAP rows, and the duplicate scan never reads it:
         // a member it names is still in the current run's groups.
-        let filter = BaselineFilter::new(
-            &strs(&["tests/**"]),
+        let filter = filter_for(
+            &defaults_only(&["tests/**"]),
             &strs(&["skip_me", "gen/**"]),
             vec![PathBuf::from(".")],
+            None,
         )
         .unwrap();
         let at = |file: &str, name: &str| Location {
@@ -2831,12 +3294,28 @@ mod tests {
             at("src/b.rs", "skip_me"),
             at("gen/c.rs", "h"),
         ];
-        let mut groups = vec![
+        let groups = vec![
             vec![at("tests/it.rs", "helper"), at("src/a.rs", "g")],
             kept.clone(),
         ];
-        filter.retain_members(&mut groups);
-        assert_eq!(groups, vec![vec![at("src/a.rs", "g")], kept]);
+        let prepared = filter.prepare(Vec::new(), Some(groups));
+        let groups = prepared.as_baseline().duplicate_groups.as_ref().unwrap();
+        assert_eq!(groups, &[vec![at("src/a.rs", "g")], kept]);
+    }
+
+    #[test]
+    fn baseline_scores_keep_only_selected_member_files_that_the_walk_included() {
+        let excludes = defaults_only(&["tests/**"]);
+        let root = PathBuf::from("/ws/crates/alpha");
+        let mut selection = filter_for(&excludes, &[], vec![root], Some(Path::new("/ws"))).unwrap();
+        selection.scope.members = Some(root_layout_scope());
+        let rows = vec![
+            baseline_entry("/ws/crates/alpha/src/lib.rs", "selected"),
+            baseline_entry("/ws/crates/alpha/tests/helper.rs", "excluded"),
+            baseline_entry("/ws/crates/beta/src/lib.rs", "unselected"),
+        ];
+        let prepared = selection.prepare(rows, None);
+        assert_eq!(names(&prepared.as_baseline().entries), ["selected"]);
     }
 
     #[test]
@@ -2847,8 +3326,10 @@ mod tests {
             end_line: 9,
             name: name.to_string(),
         };
-        let filter = BaselineFilter::new(&[], &[], vec![PathBuf::from("/ws")]).unwrap();
-        let mut groups = vec![
+        let mut filter =
+            filter_for(&Excludes::default(), &[], vec![PathBuf::from("/ws")], None).unwrap();
+        filter.scope.members = Some(root_layout_scope());
+        let groups = vec![
             vec![
                 at("/ws/crates/alpha/src/lib.rs", "f"),
                 at("/ws/crates/beta/src/lib.rs", "g"),
@@ -2858,10 +3339,11 @@ mod tests {
                 at("/ws/crates/alpha/src/b.rs", "k"),
             ],
         ];
-        filter_duplicate_record(&mut groups, &filter, Some(&root_layout_scope()));
+        let prepared = filter.prepare(Vec::new(), Some(groups));
+        let groups = prepared.as_baseline().duplicate_groups.as_ref().unwrap();
         assert_eq!(
             groups,
-            vec![
+            &[
                 vec![at("/ws/crates/alpha/src/lib.rs", "f")],
                 vec![
                     at("/ws/crates/alpha/src/a.rs", "h"),
@@ -2878,6 +3360,7 @@ mod tests {
             groups: None,
             novelty: None,
             triage,
+            untriaged: 0,
             provider: "OpenAI API",
             model: "gpt-x",
         };
@@ -2947,8 +3430,13 @@ mod tests {
     fn verdicts_go_back_to_the_groups_that_were_asked_about() {
         let verdict = |confidence| Assessment::Uncertain { confidence };
         assert_eq!(
-            spread(&[1, 2], vec![verdict(0.1), verdict(0.2)], 4),
+            spread(&[1, 2], vec![Some(verdict(0.1)), Some(verdict(0.2))], 4),
             [None, Some(verdict(0.1)), Some(verdict(0.2)), None]
+        );
+        // A group the budget left unasked keeps its place, without a verdict.
+        assert_eq!(
+            spread(&[0, 3], vec![None, Some(verdict(0.3))], 4),
+            [None, None, None, Some(verdict(0.3))]
         );
     }
 
@@ -2956,10 +3444,16 @@ mod tests {
     fn baseline_filter_normalizes_backslash_paths() {
         // Baseline written on Windows: separators must be normalized before
         // glob matching, as in merge's path_key.
-        let filter =
-            BaselineFilter::new(&strs(&["tests/**"]), &[], vec![PathBuf::from(".")]).unwrap();
-        let mut entries = vec![baseline_entry("tests\\integration.rs", "test_helper")];
-        filter.retain(&mut entries);
+        let filter = filter_for(
+            &defaults_only(&["tests/**"]),
+            &[],
+            vec![PathBuf::from(".")],
+            None,
+        )
+        .unwrap();
+        let entries = vec![baseline_entry("tests\\integration.rs", "test_helper")];
+        let prepared = filter.prepare(entries, None);
+        let entries = &prepared.as_baseline().entries;
         assert!(entries.is_empty(), "backslash path must match tests/**");
     }
 
@@ -2968,56 +3462,70 @@ mod tests {
         // Workspace mode: globs apply relative to each member root, so
         // crates/foo/tests/it.rs is tested as tests/it.rs. A nested member
         // (crates/foo/sub) must claim its files before the shallower root.
-        let filter = BaselineFilter::new(
-            &strs(&["tests/**"]),
+        let filter = filter_for(
+            &defaults_only(&["tests/**"]),
             &[],
             vec![PathBuf::from("crates/foo"), PathBuf::from("crates/foo/sub")],
+            None,
         )
         .unwrap();
-        let mut entries = vec![
+        let entries = vec![
             baseline_entry("crates/foo/tests/it.rs", "member_test"),
             baseline_entry("crates/foo/sub/tests/it.rs", "nested_member_test"),
             baseline_entry("crates/foo/src/lib.rs", "kept"),
         ];
-        filter.retain(&mut entries);
-        assert_eq!(names(&entries), ["kept"]);
+        let prepared = filter.prepare(entries, None);
+        let entries = &prepared.as_baseline().entries;
+        assert_eq!(names(entries), ["kept"]);
     }
 
     #[test]
     fn baseline_filter_applies_name_allow_patterns() {
-        let filter =
-            BaselineFilter::new(&[], &strs(&["generated_*"]), vec![PathBuf::from(".")]).unwrap();
-        let mut entries = vec![
+        let filter = filter_for(
+            &Excludes::default(),
+            &strs(&["generated_*"]),
+            vec![PathBuf::from(".")],
+            None,
+        )
+        .unwrap();
+        let entries = vec![
             baseline_entry("src/codegen.rs", "generated_parse_v1"),
             baseline_entry("src/lib.rs", "kept"),
         ];
-        filter.retain(&mut entries);
-        assert_eq!(names(&entries), ["kept"]);
+        let prepared = filter.prepare(entries, None);
+        let entries = &prepared.as_baseline().entries;
+        assert_eq!(names(entries), ["kept"]);
     }
 
     #[test]
     fn baseline_filter_applies_path_allow_patterns() {
         // Path-shaped allow patterns use the same suffix matching as
-        // apply_filters, so they work against absolute baseline paths too.
-        let filter =
-            BaselineFilter::new(&[], &strs(&["src/generated/**"]), vec![PathBuf::from(".")])
-                .unwrap();
-        let mut entries = vec![
+        // filter::allow, so they work against absolute baseline paths too.
+        let filter = filter_for(
+            &Excludes::default(),
+            &strs(&["src/generated/**"]),
+            vec![PathBuf::from(".")],
+            None,
+        )
+        .unwrap();
+        let entries = vec![
             baseline_entry("/abs/proj/src/generated/api.rs", "dropped"),
             baseline_entry("/abs/proj/src/lib.rs", "kept"),
         ];
-        filter.retain(&mut entries);
-        assert_eq!(names(&entries), ["kept"]);
+        let prepared = filter.prepare(entries, None);
+        let entries = &prepared.as_baseline().entries;
+        assert_eq!(names(entries), ["kept"]);
     }
 
     #[test]
     fn baseline_filter_with_no_patterns_is_a_no_op() {
-        let filter = BaselineFilter::new(&[], &[], vec![PathBuf::from(".")]).unwrap();
-        let mut entries = vec![
+        let filter = filter_for(&Excludes::default(), &[], vec![PathBuf::from(".")], None).unwrap();
+        let entries = vec![
             baseline_entry("tests/integration.rs", "test_helper"),
             baseline_entry("src/lib.rs", "lib_fn"),
         ];
-        filter.retain(&mut entries);
-        assert_eq!(names(&entries), ["test_helper", "lib_fn"]);
+        let prepared = filter.prepare(entries, None);
+        let entries = &prepared.as_baseline().entries;
+        assert_eq!(names(entries), ["test_helper", "lib_fn"]);
     }
 }

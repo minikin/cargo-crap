@@ -4,7 +4,8 @@ Most flags can be set persistently in `.cargo-crap.toml` at the project root
 or any parent directory. The tool walks up until it finds one. CLI flags
 always take precedence. The per-run selectors are flags only: `--path`,
 `--lcov`, `--format`, `--output`, `--summary`, `--workspace`, `-p`/`--package`,
-`--baseline`, `--no-default-excludes`, `--repo-url` and `--commit-ref`.
+`--baseline`, `--base`, `--coverage-plan`, `--no-default-excludes`,
+`--repo-url`, `--commit-ref` and `--agent-guide`.
 `uncovered-hints` and `try-weight` go the other way, config only, no flag.
 
 ```toml
@@ -12,7 +13,8 @@ always take precedence. The per-run selectors are flags only: `--path`,
 threshold = 30.0
 fail-above = true
 missing = "pessimistic"   # pessimistic | optimistic | skip
-# `exclude` appends to the default exclusions.
+# `exclude` appends to the default exclusions. In workspace mode a glob
+# also matches below the workspace root: "agent/**" drops that member.
 exclude = ["src/generated/**"]
 # `default-excludes` replaces the built-in default list
 # (tests/**, benches/**, examples/**). Set to [] to disable it;
@@ -26,7 +28,8 @@ jobs    = 4               # cap parallel analysis at 4 threads
 sort    = "file"          # entry ordering: crap (default) | file
 min     = 5.0             # hide entries scoring below this
 top     = 20              # keep only the N worst offenders
-fail-regression = true    # exit 1 when a score rises against --baseline
+fail-regression = true    # exit 1 when a score or gated signal rises against --baseline
+fail-changed    = true    # exit 1 when a function edited since --base exceeds the threshold
 show_unchanged = false    # list Unchanged rows in --baseline mode
 # Append an Uncovered column (per-function uncovered line ranges, e.g.
 # `142–158, 171, 180–184 +2 more`) to the human, markdown, and pr-comment
@@ -49,20 +52,39 @@ cache = true
 enabled   = false   # same as passing --duplicates
 threshold = 0.82    # similarity at or above which a pair is reported
 min-nodes = 20      # skip functions smaller than this; 0 compares everything
-# Since 0.6.0. Triage each reported pair with a model (needs the `triage`
-# build feature and the provider's key: see docs/guides/triage.md).
+# Since 0.6.0. Triage each reported candidate with a model (needs the
+# `triage` build feature and the provider's key: see docs/guides/triage.md).
 [duplicates.triage]
 enabled          = false
 provider         = "typesafe"   # or "openai" (TYPESAFE_API_KEY or OPENAI_API_KEY)
 model            = "jev-latest" # default: the provider's own
 confidence-floor = 0.5   # below this a verdict says "uncertain"; 0.0..=1.0
+# Since 0.8.0. Candidates asked per run; cached ones are free; default: no limit.
+max-requests     = 100
+# Since 0.10.0. Structural maintainability signals per function: nesting,
+# lines, bumps, bool-ops, stubs, panics. Off by default; see
+# docs/explanation/signals.md.
+[signals]
+enabled = false
+# Signals whose regression against --baseline trips --fail-regression.
+# This is the default set; `lines` and `panics` are reported only.
+gate = ["nesting", "bumps", "bool-ops", "stubs"]
+# Optional ceilings for functions new since the baseline. A new function
+# above one always fails --fail-regression, gate set or not. Unset: new
+# functions are checked only for stubs and panics.
+[signals.limits]
+nesting  = 4
+lines    = 80
+bumps    = 1
+bool-ops = 3
 ```
 
 All keys are optional. Unknown keys are rejected to catch typos.
 
 Every multi-word key above accepts both the kebab-case house spelling and
 its snake_case alias (`show-unchanged` / `show_unchanged`), except
-`fail-above`, `fail-regression` and `try-weight`, which are kebab-case only.
+`fail-above`, `fail-regression`, `fail-changed` and `try-weight`, which are
+kebab-case only. `fail-changed` has no effect on a run without `--base`.
 
 | Flag                  | Config key             |
 | --------------------- | ---------------------- |
@@ -77,6 +99,7 @@ its snake_case alias (`show-unchanged` / `show_unchanged`), except
 | `--epsilon`           | `epsilon`              |
 | `--jobs`              | `jobs`                 |
 | `--fail-regression`   | `fail-regression`      |
+| `--fail-changed`      | `fail-changed`         |
 | `--show-unchanged`    | `show-unchanged`       |
 | `--no-cache`          | `cache` (as `false`)   |
 | `--duplicates`        | `duplicates.enabled`   |
@@ -85,7 +108,8 @@ its snake_case alias (`show-unchanged` / `show_unchanged`), except
 | *(no flag)*           | `duplicates.triage.*`  |
 | *(no flag)*           | `uncovered-hints`      |
 | *(no flag)*           | `try-weight`           |
-| *(no key)*            | `--path`, `--lcov`, `--format`, `--output`, `--summary`, `--workspace`, `-p`/`--package`, `--baseline`, `--no-default-excludes`, `--repo-url`, `--commit-ref` |
+| *(no flag)*           | `signals.*`            |
+| *(no key)*            | `--path`, `--lcov`, `--format`, `--output`, `--summary`, `--workspace`, `-p`/`--package`, `--baseline`, `--base`, `--coverage-plan`, `--no-default-excludes`, `--repo-url`, `--commit-ref`, `--agent-guide` |
 
 `default-excludes` has no flag that does the same job, since it *replaces*
 the built-in default list where `--no-default-excludes` empties it.

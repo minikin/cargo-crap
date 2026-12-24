@@ -6,6 +6,7 @@
 
 use assert_cmd::Command;
 use predicates::prelude::*;
+use std::fmt::Write as _;
 
 fn fixture_src() -> &'static str {
     "tests/fixtures/sample_project/src"
@@ -54,6 +55,59 @@ fn help_flag_exits_successfully() {
         .assert()
         .success()
         .stdout(predicate::str::contains("CRAP"));
+}
+
+#[test]
+fn signal_count_uses_the_filtered_baseline_before_display_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let baseline = dir.path().join("base.json");
+    std::fs::write(
+        dir.path().join(".cargo-crap.toml"),
+        "[signals]\nenabled = true",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("lib.rs"), "pub fn f() {}").unwrap();
+    cmd()
+        .current_dir(&dir)
+        .args(["--format", "json", "--output"])
+        .arg(&baseline)
+        .assert()
+        .success();
+    for (extra, expected) in [("--min=999", "0"), ("--allow=f", "null")] {
+        cmd()
+            .current_dir(&dir)
+            .args(["--print-signal-regressions", "--baseline"])
+            .arg(&baseline)
+            .args(["--output", "out.json", "--format", "json", extra])
+            .assert()
+            .success()
+            .stdout(format!("{expected}\n"));
+    }
+    std::fs::write(dir.path().join("lib.rs"), "").unwrap();
+    cmd()
+        .current_dir(&dir)
+        .args(["--print-signal-regressions", "--baseline"])
+        .arg(&baseline)
+        .args(["--output", "out.json"])
+        .assert()
+        .success()
+        .stdout("0\n");
+    let closed = run_with_closed_stdout(
+        dir.path(),
+        &[
+            "--print-signal-regressions",
+            "--baseline",
+            "base.json",
+            "--output",
+            "out.json",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&closed.stderr);
+    assert_eq!(closed.status.code(), Some(2), "closed stdout: {stderr}");
+    assert!(
+        stderr.contains("writing the signal regression count"),
+        "closed stdout: {stderr}"
+    );
 }
 
 #[test]
@@ -364,6 +418,38 @@ fn duplicates_json_output_validates_against_published_schema() {
 }
 
 #[test]
+fn both_schemas_carry_the_untriaged_group_count() {
+    // The count is written only when the budget skipped a group, so 0 is
+    // never on the wire and both envelopes refuse it. It counts groups, so a
+    // document without them cannot carry it.
+    let report = serde_json::json!({"version": "0.8.0", "entries": [], "duplicate_groups": []});
+    let mut delta = report.clone();
+    delta["removed"] = serde_json::json!([]);
+    for (path, doc) in [
+        ("schemas/report-v1.json", report),
+        ("schemas/delta-v2.json", delta),
+    ] {
+        let validator = compile_schema(path);
+        let with = |n: i64| {
+            let mut doc = doc.clone();
+            doc["untriaged_groups"] = n.into();
+            doc
+        };
+        assert_valid(&validator, &with(3));
+        assert!(!validator.is_valid(&with(0)), "{path} accepts 0");
+        let mut alone = with(3);
+        alone
+            .as_object_mut()
+            .expect("an object")
+            .remove("duplicate_groups");
+        assert!(
+            !validator.is_valid(&alone),
+            "{path} accepts a count of nothing"
+        );
+    }
+}
+
+#[test]
 fn both_schemas_enforce_the_shared_duplicate_definitions() {
     // A member without its function name breaks `DuplicateMember`, which
     // lives in duplicates-v1.json: both envelopes must reject it, so the
@@ -558,6 +644,117 @@ fn top_limits_output_rows() {
         entries.as_array().map(Vec::len),
         Some(1),
         "--top 1 must return exactly 1 entry"
+    );
+}
+
+// --- --all-rows ---
+
+fn entry_count(stdout: &[u8]) -> Option<usize> {
+    let stdout = String::from_utf8(stdout.to_vec()).expect("utf8");
+    parse_entries(&stdout).as_array().map(Vec::len)
+}
+
+#[test]
+fn all_rows_clears_top_and_min_from_flags() {
+    let output = cmd()
+        .args(["--path", fixture_src(), "--lcov", fixture_lcov()])
+        .args([
+            "--format",
+            "json",
+            "--top",
+            "1",
+            "--min",
+            "100",
+            "--all-rows",
+        ])
+        .output()
+        .expect("run");
+    assert!(output.status.success());
+    assert_eq!(entry_count(&output.stdout), Some(3));
+}
+
+#[test]
+fn all_rows_clears_top_and_min_from_config() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join(".cargo-crap.toml"), "top = 1\nmin = 100\n")
+        .expect("write config");
+    let src = std::fs::canonicalize(fixture_src()).expect("canonicalize fixture");
+    let lcov = std::fs::canonicalize(fixture_lcov()).expect("canonicalize lcov");
+    let run = |all_rows: bool| {
+        let mut command = cmd();
+        command
+            .current_dir(dir.path())
+            .arg("--path")
+            .arg(&src)
+            .arg("--lcov")
+            .arg(&lcov)
+            .args(["--format", "json"]);
+        if all_rows {
+            command.arg("--all-rows");
+        }
+        entry_count(&command.output().expect("run").stdout)
+    };
+    assert_eq!(
+        run(false),
+        Some(1),
+        "the config's top and min apply without the flag"
+    );
+    assert_eq!(run(true), Some(3));
+}
+
+#[test]
+fn a_baseline_written_with_all_rows_catches_a_rise_across_min() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let lib = dir.path().join("lib.rs");
+    std::fs::write(
+        &lib,
+        "pub fn shipping(g: u32) -> u32 {\n    if g > 1 { 2 } else { 1 }\n}\n",
+    )
+    .expect("write base");
+    let baseline = |extra: &[&str]| {
+        let out = dir.path().join(format!("base{}.json", extra.len()));
+        cmd()
+            .arg("--path")
+            .arg(dir.path())
+            .args(["--min", "10", "--format", "json", "--output"])
+            .arg(&out)
+            .args(extra)
+            .assert()
+            .success();
+        out
+    };
+    let complete = baseline(&["--all-rows"]);
+    let filtered = baseline(&[]);
+    std::fs::write(
+        &lib,
+        "pub fn shipping(g: u32) -> u32 {\n    if g > 4 { 5 } else if g > 3 { 4 } else if g > 2 { 3 } else if g > 1 { 2 } else { 1 }\n}\n",
+    )
+    .expect("write head");
+    let compare = |base: &std::path::Path| {
+        cmd()
+            .arg("--path")
+            .arg(dir.path())
+            .args([
+                "--min",
+                "10",
+                "--fail-regression",
+                "--format",
+                "json",
+                "--baseline",
+            ])
+            .arg(base)
+            .output()
+            .expect("run")
+    };
+    let caught = compare(&complete);
+    assert_eq!(caught.status.code(), Some(1));
+    let stdout = String::from_utf8(caught.stdout).expect("utf8");
+    assert_eq!(parse_entries(&stdout)[0]["status"], "regressed", "{stdout}");
+    let masked = compare(&filtered);
+    assert_eq!(
+        masked.status.code(),
+        Some(0),
+        "a filtered baseline reads the rise as new"
     );
 }
 
@@ -1225,6 +1422,170 @@ fn output_writes_to_file() {
         !entries.is_empty(),
         "output file must contain at least one entry"
     );
+}
+
+const SIMPLE_HOT: &str = "pub fn hot(x: i32) -> i32 { x }";
+const COMPLEX_HOT: &str = "pub fn hot(x: i32) -> i32 { match x { 0 => 1, 1 => 2, 2 => 3, 3 => 4, 4 => 5, 5 => 6, 6 => 7, _ => 0 } }";
+
+/// Source whose JSON report is far larger than one 8 KiB write buffer.
+fn large_report_source(hot: &str) -> String {
+    let mut source = String::new();
+    for i in 0..300 {
+        writeln!(
+            source,
+            "pub fn f{i}(x: i32) -> i32 {{ if x > {i} {{ x }} else {{ -x }} }}"
+        )
+        .unwrap();
+    }
+    writeln!(source, "{hot}").unwrap();
+    source
+}
+
+fn large_report_tree() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("lib.rs"), large_report_source(SIMPLE_HOT)).unwrap();
+    dir
+}
+
+/// `baseline.json` records `hot` as trivial, and the source then makes it
+/// complex enough to regress and to cross the default threshold.
+fn regressed_report_tree() -> tempfile::TempDir {
+    let dir = large_report_tree();
+    cmd()
+        .current_dir(&dir)
+        .args(["--format", "json", "--output", "baseline.json"])
+        .assert()
+        .success();
+    std::fs::write(dir.path().join("lib.rs"), large_report_source(COMPLEX_HOT)).unwrap();
+    dir
+}
+
+fn report_run(
+    dir: &std::path::Path,
+    args: &[&str],
+    output: Option<&std::path::Path>,
+) -> std::process::Output {
+    let mut command = cmd();
+    command.current_dir(dir).args(args);
+    if let Some(path) = output {
+        command.arg("--output").arg(path);
+    }
+    command.output().unwrap()
+}
+
+#[test]
+fn stdout_carries_the_same_bytes_as_the_output_file() {
+    let dir = regressed_report_tree();
+    let file = dir.path().join("report.out");
+    let modes: [&[&str]; 3] = [&[], &["--summary"], &["--baseline", "baseline.json"]];
+    for format in [
+        "human",
+        "json",
+        "github",
+        "markdown",
+        "pr-comment",
+        "sarif",
+        "shields",
+    ] {
+        for mode in modes {
+            if format == "sarif" && mode.contains(&"--baseline") {
+                continue;
+            }
+            let args = [&["--format", format], mode].concat();
+            let context = format!("{args:?}");
+            let _ = std::fs::remove_file(&file);
+            let to_stdout = report_run(dir.path(), &args, None);
+            assert!(
+                to_stdout.status.success(),
+                "{context}: stdout run failed: {}",
+                String::from_utf8_lossy(&to_stdout.stderr)
+            );
+            let to_file = report_run(dir.path(), &args, Some(&file));
+            assert!(
+                to_file.status.success(),
+                "{context}: --output run failed: {}",
+                String::from_utf8_lossy(&to_file.stderr)
+            );
+            assert!(
+                to_file.stdout.is_empty(),
+                "{context}: --output left bytes on stdout"
+            );
+            assert!(!to_stdout.stdout.is_empty(), "{context}: empty report");
+            assert_eq!(
+                to_stdout.stdout,
+                std::fs::read(&file).unwrap(),
+                "{context}: stdout and --output bytes differ"
+            );
+            let text = String::from_utf8_lossy(&to_stdout.stdout);
+            match (format, mode) {
+                ("json", []) => assert!(
+                    to_stdout.stdout.len() > 32 * 1024,
+                    "{context}: report must span several write buffers"
+                ),
+                ("json", [_, _]) => assert!(
+                    text.contains("\"status\": \"regressed\""),
+                    "{context}: no regression in {text}"
+                ),
+                ("github", _) => assert!(
+                    text.contains("::warning file="),
+                    "{context}: no annotation in {text}"
+                ),
+                _ => {},
+            }
+        }
+    }
+}
+
+#[test]
+fn sarif_with_a_baseline_is_rejected_on_both_destinations() {
+    let dir = regressed_report_tree();
+    let file = dir.path().join("report.sarif");
+    let args = ["--format", "sarif", "--baseline", "baseline.json"];
+    for output in [None, Some(file.as_path())] {
+        let run = report_run(dir.path(), &args, output);
+        let context = format!("{args:?} --output {output:?}");
+        assert_eq!(run.status.code(), Some(2), "{context}: exit code");
+        assert!(run.stdout.is_empty(), "{context}: stdout");
+        assert!(
+            String::from_utf8_lossy(&run.stderr).contains("incompatible with --baseline"),
+            "{context}: stderr"
+        );
+    }
+}
+
+/// Runs the binary with stdout on a pipe whose read end is already closed.
+fn run_with_closed_stdout(
+    dir: &std::path::Path,
+    args: &[&str],
+) -> std::process::Output {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    std::process::Command::new(env!("CARGO_BIN_EXE_cargo-crap"))
+        .current_dir(dir)
+        .env("CARGO_TARGET_DIR", own_cache_dir())
+        .args(args)
+        .stdout(writer)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_closed_stdout_fails_with_exit_code_two() {
+    let small = tempfile::tempdir().expect("tempdir");
+    std::fs::write(small.path().join("lib.rs"), "pub fn f() {}").unwrap();
+    let output = run_with_closed_stdout(small.path(), &["--format", "json"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "small report: {stderr}");
+    assert!(
+        stderr.starts_with("Error: flushing output"),
+        "small report fails at the final flush: {stderr}"
+    );
+
+    let large = large_report_tree();
+    let output = run_with_closed_stdout(large.path(), &["--format", "json"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "large report: {stderr}");
+    assert!(stderr.starts_with("Error: "), "large report: {stderr}");
 }
 
 // --- --baseline / delta mode ---
@@ -2891,6 +3252,64 @@ fn epsilon_negative_is_rejected() {
 }
 
 #[test]
+fn non_finite_threshold_min_and_epsilon_are_rejected_from_flags_and_config() {
+    for flag in ["--threshold", "--min", "--epsilon"] {
+        for bad in ["NaN", "inf", "-inf"] {
+            cmd()
+                .arg("--path")
+                .arg(fixture_src())
+                .arg(format!("{flag}={bad}"))
+                .assert()
+                .code(2)
+                .stderr(predicate::str::contains(flag).and(predicate::str::contains("finite")));
+        }
+    }
+    let abs_src = std::fs::canonicalize(fixture_src()).expect("canonicalize fixture");
+    let abs_lcov = std::fs::canonicalize(fixture_lcov()).expect("canonicalize lcov");
+    for (key, bad) in [
+        ("threshold", "nan"),
+        ("threshold", "inf"),
+        ("min", "nan"),
+        ("min", "-inf"),
+        ("epsilon", "nan"),
+        ("epsilon", "inf"),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join(".cargo-crap.toml"),
+            format!("{key} = {bad}\n"),
+        )
+        .expect("write config");
+        cmd()
+            .current_dir(dir.path())
+            .arg("--path")
+            .arg(&abs_src)
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains(key).and(predicate::str::contains("finite")));
+    }
+
+    // CLI flags and `--all-rows` still override non-finite config values.
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join(".cargo-crap.toml"),
+        "threshold = inf\nmin = nan\n",
+    )
+    .expect("write config");
+    cmd()
+        .current_dir(dir.path())
+        .arg("--path")
+        .arg(&abs_src)
+        .arg("--lcov")
+        .arg(&abs_lcov)
+        .arg("--threshold")
+        .arg("1000")
+        .arg("--all-rows")
+        .assert()
+        .success();
+}
+
+#[test]
 fn epsilon_zero_is_accepted() {
     // Pins the strict-`<` boundary in validate_args. With `<=` the validator
     // would reject `--epsilon 0.0` (a documented setting) before the run
@@ -4472,5 +4891,502 @@ fn uncovered_hints_default_off_keeps_human_output_unchanged() {
     assert!(
         !stdout.contains("Uncovered"),
         "without the config key the column must not appear:\n{stdout}"
+    );
+}
+
+fn report_input_error(args: &[&str]) -> String {
+    let dir = tempfile::tempdir().expect("isolated input tree");
+    let root = dir.path();
+    write_file(
+        &root.join("src/lib.rs"),
+        include_str!("fixtures/sample_project/src/lib.rs"),
+    );
+    write_file(&root.join(".cargo-crap.toml"), "");
+    write_file(
+        &root.join("p_other.info"),
+        include_str!("fixtures/golden/lcov/p_other.info"),
+    );
+    write_file(&root.join("bad.json"), "oops");
+    let destination = root.join("report.json");
+    write_file(&destination, "original");
+
+    let output = cmd()
+        .current_dir(root)
+        .args(["--output", "report.json"])
+        .args(args)
+        .output()
+        .expect("run cargo-crap");
+    let stderr = String::from_utf8(output.stderr).expect("UTF-8 diagnostics");
+    assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+    assert!(output.stdout.is_empty(), "{args:?}: unexpected report");
+    assert_eq!(
+        std::fs::read(destination).expect("read report"),
+        b"original",
+        "{args:?}"
+    );
+    stderr
+}
+
+#[test]
+fn invalid_report_inputs_preserve_an_existing_output_file_for_an_invalid_allow() {
+    let stderr = report_input_error(&["--allow", "["]);
+    assert!(stderr.contains("invalid allow pattern"), "{stderr}");
+}
+
+#[test]
+fn invalid_report_inputs_preserve_an_existing_output_file_for_a_bad_baseline() {
+    let stderr = report_input_error(&["--baseline", "bad.json"]);
+    assert!(stderr.contains("parsing baseline bad.json"), "{stderr}");
+}
+
+#[test]
+fn invalid_report_inputs_preserve_an_existing_output_file_and_allow_errors_win_over_baseline_errors()
+ {
+    let stderr = report_input_error(&["--allow", "[", "--baseline", "bad.json"]);
+    assert_eq!(
+        stderr.lines().find(|line| line.starts_with("Error:")),
+        Some("Error: invalid allow pattern: \"[\""),
+        "{stderr}"
+    );
+}
+
+fn diagnostics_after_exclude(coverage: &str) -> Vec<String> {
+    let stderr =
+        report_input_error(&["--exclude", "unused/**", "--allow", "[", "--lcov", coverage]);
+    let mut lines = stderr.lines();
+    assert!(
+        lines.next().is_some_and(|line| line.starts_with("warning: --exclude 'unused/**' excluded no file")),
+        "{stderr}"
+    );
+    lines.map(str::to_owned).collect()
+}
+
+#[test]
+fn analysis_and_coverage_diagnostics_precede_allow_validation_for_missing_coverage() {
+    let diagnostics = diagnostics_after_exclude("missing.info");
+    assert_eq!(
+        diagnostics.first().map(String::as_str),
+        Some("Error: parsing LCOV file missing.info"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn analysis_and_coverage_diagnostics_precede_allow_validation_for_disjoint_coverage() {
+    let diagnostics = diagnostics_after_exclude("p_other.info");
+    assert!(
+        diagnostics
+            .first()
+            .is_some_and(|line| line.starts_with("warning: no overlap")),
+        "{diagnostics:?}"
+    );
+    assert_eq!(
+        diagnostics
+            .iter()
+            .find(|line| line.starts_with("Error:"))
+            .map(String::as_str),
+        Some("Error: invalid allow pattern: \"[\""),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn cargo_crap_selects_the_summary_before_dispatching_a_sarif_delta() {
+    for summary in [false, true] {
+        let mut command = color_cmd();
+        command.args([
+            "--path",
+            fixture_src(),
+            "--lcov",
+            fixture_lcov(),
+            "--baseline",
+            "tests/fixtures/golden/baselines/p_mixed.json",
+            "--format",
+            "sarif",
+        ]);
+        if summary {
+            command
+                .arg("--summary")
+                .assert()
+                .success()
+                .stdout(predicate::str::contains(
+                    "↑ 1 regressed  ↓ 0 improved  ★ 1 new  ↔ 1 moved  · 0 unchanged  — 1 removed",
+                ));
+        } else {
+            command
+                .assert()
+                .code(2)
+                .stdout("")
+                .stderr(predicate::str::contains(
+                    "--format sarif is incompatible with --baseline",
+                ));
+        }
+    }
+}
+
+mod pipeline_guard {
+    use syn::{Expr, Item, Stmt, visit::Visit};
+
+    fn path_is(
+        path: &syn::Path,
+        names: &[&str],
+    ) -> bool {
+        path.segments
+            .iter()
+            .map(|part| &part.ident)
+            .eq(names.iter().copied())
+    }
+
+    fn imports_run(
+        tree: &syn::UseTree,
+        prefix: &[&str],
+    ) -> bool {
+        match tree {
+            syn::UseTree::Path(p) if prefix.first().is_some_and(|name| p.ident == name) => {
+                imports_run(&p.tree, &prefix[1..])
+            },
+            syn::UseTree::Group(g) => g.items.iter().any(|item| imports_run(item, prefix)),
+            syn::UseTree::Name(n) => match prefix {
+                [last] => n.ident == last,
+                [] => n.ident == "self",
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn run_call(
+        expr: &Expr,
+        imported: bool,
+    ) -> bool {
+        let Expr::Try(value) = expr else { return false };
+        let Expr::Call(call) = value.expr.as_ref() else {
+            return false;
+        };
+        let Expr::Path(p) = call.func.as_ref() else {
+            return false;
+        };
+        value.attrs.is_empty()
+            && call.attrs.is_empty()
+            && p.attrs.is_empty()
+            && (path_is(&p.path, &["cargo_crap", "run", "run"])
+                || (imported && path_is(&p.path, &["run", "run"])))
+    }
+
+    #[derive(Default)]
+    struct Guard {
+        forbidden: bool,
+        check_exit: bool,
+    }
+
+    impl<'ast> Visit<'ast> for Guard {
+        fn visit_signature(
+            &mut self,
+            sig: &'ast syn::Signature,
+        ) {
+            self.forbidden |= [
+                "apply_filters",
+                "shown_rows",
+                "slice_of",
+                "do_render",
+                "effective_summary",
+            ]
+            .iter()
+            .any(|name| sig.ident == name);
+            syn::visit::visit_signature(self, sig);
+        }
+        fn visit_item(
+            &mut self,
+            item: &'ast Item,
+        ) {
+            let name = match item {
+                Item::Struct(i) => Some(&i.ident),
+                Item::Enum(i) => Some(&i.ident),
+                Item::Type(i) => Some(&i.ident),
+                Item::Union(i) => Some(&i.ident),
+                _ => None,
+            };
+            self.forbidden |= name.is_some_and(|name| name == "BaselineFilter");
+            syn::visit::visit_item(self, item);
+        }
+        fn visit_expr_call(
+            &mut self,
+            call: &'ast syn::ExprCall,
+        ) {
+            let exits_with_one = match call.args.first() {
+                Some(Expr::Lit(literal)) => {
+                    matches!(&literal.lit, syn::Lit::Int(n) if n.base10_digits() == "1")
+                },
+                _ => false,
+            };
+            if self.check_exit
+                && let Expr::Path(path) = call.func.as_ref()
+                && path
+                    .path
+                    .segments
+                    .iter()
+                    .rev()
+                    .take(2)
+                    .map(|s| &s.ident)
+                    .eq(["from", "ExitCode"])
+                && exits_with_one
+            {
+                self.forbidden = true;
+            }
+            syn::visit::visit_expr_call(self, call);
+        }
+    }
+
+    pub(super) fn delegates_report(source: &str) -> bool {
+        let file = syn::parse_file(source).expect("CLI source parses");
+        let mut guard = Guard::default();
+        guard.visit_file(&file);
+        if guard.forbidden {
+            return false;
+        }
+        let Some(run) = file.items.iter().find_map(|item| match item {
+            Item::Fn(f)
+                if f.sig.ident == "run" && f.attrs.iter().all(|a| !a.path().is_ident("cfg")) =>
+            {
+                Some(f)
+            },
+            _ => None,
+        }) else {
+            return false;
+        };
+        guard.check_exit = true;
+        guard.visit_block(&run.block);
+        if guard.forbidden {
+            return false;
+        }
+        let local_items = run.block.stmts.iter().filter_map(|stmt| match stmt {
+            Stmt::Item(item) => Some(item),
+            _ => None,
+        });
+        let imported = file.items.iter().chain(local_items).any(|item| {
+            let Item::Use(import) = item else {
+                return false;
+            };
+            import.attrs.is_empty() && imports_run(&import.tree, &["cargo_crap", "run"])
+        });
+        let Some(Stmt::Expr(Expr::Call(ok), None)) = run.block.stmts.last() else {
+            return false;
+        };
+        if !ok.attrs.is_empty()
+            || !matches!(ok.func.as_ref(), Expr::Path(p) if path_is(&p.path,&["Ok"]))
+        {
+            return false;
+        }
+        let Some(Expr::MethodCall(exit)) = ok.args.first() else {
+            return false;
+        };
+        if !exit.attrs.is_empty() || exit.method != "exit_code" || !exit.args.is_empty() {
+            return false;
+        }
+        if run_call(&exit.receiver, imported) {
+            return true;
+        }
+        let Expr::Path(receiver) = exit.receiver.as_ref() else {
+            return false;
+        };
+        run.block
+            .stmts
+            .iter()
+            .rev()
+            .find_map(|stmt| {
+                let Stmt::Local(local) = stmt else {
+                    return None;
+                };
+                let syn::Pat::Ident(binding) = &local.pat else {
+                    return None;
+                };
+                receiver.path.is_ident(&binding.ident).then(|| {
+                    binding.mutability.is_none()
+                        && local.attrs.is_empty()
+                        && local
+                            .init
+                            .as_ref()
+                            .is_some_and(|v| run_call(&v.expr, imported))
+                })
+            })
+            .unwrap_or(false)
+    }
+}
+
+use pipeline_guard::delegates_report;
+
+#[test]
+fn cli_delegates_the_report_and_gate_to_the_library() {
+    assert!(delegates_report(include_str!("../src/main.rs")));
+}
+
+#[test]
+fn cli_delegation_requires_a_production_call_and_its_verdict() {
+    let valid = "fn run() { Ok(cargo_crap::run::run()?.exit_code()) }";
+    assert!(delegates_report(valid));
+    assert!(delegates_report(
+        "use cargo_crap::run; fn run() { let verdict = run::run()?; Ok(verdict.exit_code()) }"
+    ));
+    for wrong in [
+        "fn run() { /* run::run()?.exit_code() */ Ok(0) }",
+        "use cargo_crap::run; fn run() { let mut verdict = run::run()?; verdict.tripped = false; Ok(verdict.exit_code()) }",
+        "use impostor::run; fn run() { Ok(run::run()?.exit_code()) }",
+        "fn run() { if stale {return Ok(ExitCode::from(1))} Ok(cargo_crap::run::run()?.exit_code()) }",
+        "fn run() { let s = \"run::run()?.exit_code()\"; Ok(0) }",
+        "fn run() { use cargo_crap::run; Ok(0) }",
+        "#[cfg(test)] fn run() { Ok(run::run()?.exit_code()) }",
+        "fn run() { #[cfg(test)] let verdict = run::run()?; Ok(verdict.exit_code()) }",
+        "fn run() { let ignored = run::run()?; Ok(another.exit_code()) }",
+    ] {
+        assert!(!delegates_report(wrong), "{wrong}");
+    }
+    for old in [
+        "fn do_render() {}",
+        "fn apply_filters() {}",
+        "fn shown_rows() {}",
+        "fn slice_of() {}",
+        "fn effective_summary() {}",
+        "type BaselineFilter = ();",
+    ] {
+        assert!(!delegates_report(&format!("{old} {valid}")), "{old}");
+    }
+}
+
+#[test]
+fn cargo_crap_recognizes_the_foreign_discriminator_by_key_presence() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src = manifest.join(fixture_src());
+    let lcov = manifest.join(fixture_lcov());
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let base_out = cmd()
+        .arg("--path")
+        .arg(&src)
+        .arg("--lcov")
+        .arg(&lcov)
+        .arg("--format")
+        .arg("json")
+        .output()
+        .expect("run");
+    assert!(base_out.status.success());
+    let original: serde_json::Value =
+        serde_json::from_slice(&base_out.stdout).expect("valid baseline JSON");
+
+    let expected_stderr = "Error: cargo-crap cannot read base.json with a top-level name_scheme. Use the tool that wrote the baseline.\n";
+    let mut foreign_raws: Vec<String> = [
+        serde_json::json!(1),
+        serde_json::json!(2),
+        serde_json::json!(null),
+    ]
+    .into_iter()
+    .map(|value| {
+        let mut foreign = original.clone();
+        foreign["name_scheme"] = value;
+        serde_json::to_string_pretty(&foreign).expect("serialize")
+    })
+    .collect();
+    foreign_raws.push(r#"{"version":"0.9.0","entries":[],"name_scheme":1e400}"#.to_owned());
+
+    for raw in foreign_raws {
+        std::fs::write(dir.path().join("base.json"), raw).expect("write");
+
+        let out = cmd()
+            .current_dir(dir.path())
+            .arg("--path")
+            .arg(&src)
+            .arg("--lcov")
+            .arg(&lcov)
+            .arg("--baseline")
+            .arg("base.json")
+            .output()
+            .expect("run");
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(out.stdout, [] as [u8; 0]);
+        assert_eq!(
+            String::from_utf8(out.stderr).expect("utf8"),
+            expected_stderr
+        );
+    }
+
+    let mut nested = original;
+    nested["metadata"] = serde_json::json!({"name_scheme": 2});
+    std::fs::write(
+        dir.path().join("base.json"),
+        serde_json::to_string_pretty(&nested).expect("serialize"),
+    )
+    .expect("write");
+    cmd()
+        .current_dir(dir.path())
+        .arg("--path")
+        .arg(&src)
+        .arg("--lcov")
+        .arg(&lcov)
+        .arg("--baseline")
+        .arg("base.json")
+        .assert()
+        .success();
+}
+
+#[test]
+fn the_foreign_key_probe_preserves_cargo_craps_original_parse_errors() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src = manifest.join(fixture_src());
+    let lcov = manifest.join(fixture_lcov());
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let p_bare =
+        std::fs::read_to_string(manifest.join("tests/fixtures/golden/baselines/p_bare.json"))
+            .expect("read p_bare.json");
+    std::fs::write(dir.path().join("p_bare.json"), &p_bare).expect("write p_bare.json");
+
+    let snap =
+        std::fs::read_to_string(manifest.join("tests/snapshots/golden__p_baseline_bare.snap"))
+            .expect("read snap")
+            .replace("\r\n", "\n");
+    let (_, after_stderr) = snap.split_once("stderr:\n").expect("stderr header");
+    let (expected_p_bare_stderr, _) = after_stderr.split_once("<<end>>").expect("stderr end");
+
+    let p_bare_out = cmd()
+        .current_dir(dir.path())
+        .arg("--path")
+        .arg(&src)
+        .arg("--lcov")
+        .arg(&lcov)
+        .arg("--baseline")
+        .arg("p_bare.json")
+        .output()
+        .expect("run");
+    assert_eq!(p_bare_out.status.code(), Some(2));
+    assert_eq!(p_bare_out.stdout, [] as [u8; 0]);
+    assert_eq!(
+        String::from_utf8(p_bare_out.stderr).expect("utf8"),
+        expected_p_bare_stderr
+    );
+
+    let bad_raw = r#"{"name_scheme":1,"#;
+    std::fs::write(dir.path().join("bad.json"), bad_raw).expect("write bad.json");
+    let expected_cause = serde_json::from_str::<cargo_crap::report::Envelope>(bad_raw)
+        .err()
+        .expect("truncated JSON must fail")
+        .to_string();
+    let expected_bad_stderr = format!(
+        "Error: parsing baseline bad.json \u{2014} must be JSON from `cargo crap --format json`\n\nCaused by:\n    {expected_cause}\n"
+    );
+
+    let bad_out = cmd()
+        .current_dir(dir.path())
+        .arg("--path")
+        .arg(&src)
+        .arg("--lcov")
+        .arg(&lcov)
+        .arg("--baseline")
+        .arg("bad.json")
+        .output()
+        .expect("run");
+    assert_eq!(bad_out.status.code(), Some(2));
+    assert_eq!(bad_out.stdout, [] as [u8; 0]);
+    assert_eq!(
+        String::from_utf8(bad_out.stderr).expect("utf8"),
+        expected_bad_stderr
     );
 }

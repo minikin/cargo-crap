@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
@@ -12,20 +15,29 @@ env:
 jobs:
   # Detect whether any Rust-relevant files changed. Every Rust job is gated
   # on `rust`, and mutation testing on `src`, so a pull request that touches
-  # only docs, scripts or other workflows skips them. The workflow still
-  # runs, and GitHub sees the jobs as "skipped", which satisfies required
-  # checks. This file is in both filters: a change to a job runs that job,
-  # on the pull request and again on main. The tests read the schemas and
-  # the proptest seeds, so those count as Rust too. `docs` gates the one
-  # test that checks the README and docs/ against real runs.
+  # only docs or unrelated scripts skips them. The build and release workflows
+  # select the target features used in the Linux cross-builds.
+  # The workflow still runs, and GitHub sees the jobs as "skipped", which
+  # satisfies required checks. This file is in both filters: a change to
+  # a job runs that job, on the pull request and again on main. The tests
+  # read the schemas and the proptest seeds, so those count as Rust too,
+  # and the gate scripts under scripts/gates/ count as both: the gates job
+  # tests them, and the mutants job runs the diff script. `docs` gates the
+  # docs test targets of cargo-crap and crapts, which check the README and
+  # docs/ against real runs.
   changes:
     name: Detect changes
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       src: ${{ steps.filter.outputs.src }}
       docs: ${{ steps.filter.outputs.docs }}
       workflow: ${{ steps.filter.outputs.workflow }}
+      release: ${{ steps.filter.outputs.release }}
+      npm: ${{ steps.filter.outputs.npm }}
     steps:
       - uses: actions/checkout@v6
       - uses: dorny/paths-filter@v4
@@ -33,32 +45,187 @@ jobs:
         with:
           filters: |
             rust:
+              - 'actions/crapts/action.yml'
+              - 'npm/crapts/package.json'
               - '**/*.rs'
+              # The workspace seed check lists these: adding or deleting one runs it.
+              - '**/*.proptest-regressions'
+              - '**/proptest-regressions/**'
+              - 'crates/crapts/**'
+              - 'crates/cargo-crap-core/**'
+              # Both: the root manifest does not depend on how picomatch reads
+              # a leading `**/`.
               - 'Cargo.toml'
+              - '**/Cargo.toml'
+              - 'scripts/gates/**'
               - 'Cargo.lock'
               - '.cargo/**'
+              - '.config/**'
               - 'tests/fixtures/**'
+              - 'tests/snapshots/**'
+              # The golden tests read these: a change to any of them runs them.
+              - 'Justfile'
+              - '.gitignore'
+              - '.cargo-crap.toml'
+              - '.github/dependabot.yml'
+              - 'tests/golden/encode.proptest-regressions'
+              - 'tests/golden/*.proptest-regressions'
+              - 'specs/44-golden-outputs.md'
               - 'rust-toolchain.toml'
               - 'clippy.toml'
               - 'rustfmt.toml'
               - 'deny.toml'
               - 'schemas/**'
               - 'proptest-regressions/**'
+              - 'crates/*/proptest-regressions/**'
+              - 'crates/*/tests/fixtures/**'
+              - 'crates/cargo-crap-core/src/report/*.inc'
+              - 'crates/cargo-crap-core/src/coverage/*.info'
               - '.github/workflows/ci.yml'
+              - '.github/workflows/_build.yml'
+              - '.github/workflows/release-crapts.yml'
+              # tests/golden/gates.rs reads the Action and full-mutants workflows.
+              - '.github/workflows/action.yml'
+              - '.github/workflows/corpus.yml'
+              - '.github/workflows/mutants-full.yml'
             src:
               - 'src/**/*.rs'
+              - 'crates/*/src/**/*.rs'
+              # The mutants gate's script and config decide what it measures.
+              - 'scripts/gates/**'
+              - '.cargo/mutants.toml'
               - '.github/workflows/ci.yml'
             docs:
               - 'README.md'
               - 'docs/**'
+              - 'AGENTS.md'
+              - 'llms.txt'
             workflow:
               - '.github/workflows/ci.yml'
+            npm:
+              - 'npm/crapts/**'
+              - 'scripts/release/*.mjs'
+              - 'scripts/release/package*.json'
+              - 'crates/crapts/**'
+              - 'crates/cargo-crap-core/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/workflows/ci.yml'
+            release:
+              - '.github/workflows/_build.yml'
+              - '.github/workflows/release.yml'
+              - '.github/workflows/release-crapts.yml'
+              - '.github/workflows/action.yml'
+              - '.github/workflows/demo.yml'
+              - '.github/workflows/mutants-full.yml'
+              - 'crates/crapts/Cargo.toml'
+              - 'crates/crapts/CHANGELOG.md'
+              - 'crates/cargo-crap-core/CHANGELOG.md'
+              - 'npm/crapts/package.json'
+              - 'Cargo.lock'
+              - 'scripts/release/**'
+              - 'Cargo.toml'
+              # scripts/release/test.sh copies the core's manifest.
+              - 'crates/cargo-crap-core/Cargo.toml'
+              - 'CHANGELOG.md'
+              - 'action.yml'
+              - '.github/ISSUE_TEMPLATE/**'
+              - 'docs/reference/json.md'
+              - '.github/workflows/ci.yml'
+
+  # The release-prep script edits these files by their layout, so a change
+  # to any of them runs its tests against the new layout.
+  release-scripts:
+    name: Release scripts
+    needs: [changes]
+    if: needs.changes.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fetch --locked
+      - name: Shell tests
+        run: bash scripts/release/test.sh
+      - name: Shellcheck
+        run: shellcheck -x scripts/release/*.sh
+      - name: Actionlint
+        run: |
+          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.7/scripts/download-actionlint.bash) 1.7.7
+          ./actionlint -ignore SC2016 .github/workflows/_build.yml .github/workflows/release.yml .github/workflows/release-crapts.yml .github/workflows/ci.yml .github/workflows/action.yml .github/workflows/demo.yml .github/workflows/mutants-full.yml
+
+  crapts-cross:
+    name: Link Linux release binaries
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.rust == 'true'
+    uses: ./.github/workflows/_build.yml
+    with:
+      package: crapts
+      binary: crapts
+      features: 'triage'
+      targets: >-
+        [{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-latest","use_cross":true},
+         {"target":"x86_64-unknown-linux-musl","os":"ubuntu-latest","use_cross":true}]
+
+  npm-wrapper:
+    needs: [changes]
+    if: needs.changes.outputs.npm == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: npm ci --prefix scripts/release --ignore-scripts
+      - run: cargo build --locked -p crapts --features triage
+      - name: Test packed npm packages
+        shell: bash
+        run: |
+          CRAPTS_BINARY="$PWD/target/debug/crapts"
+          if [[ "$RUNNER_OS" == Windows ]]; then CRAPTS_BINARY="$(cygpath -w "$CRAPTS_BINARY.exe")"; fi
+          export CRAPTS_BINARY
+          node --test npm/crapts/test/*.test.*
+
+  gates:
+    name: Gate scripts
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants,cargo-nextest,just
+      # The feature-gated guard case resolves offline against the cache.
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+      - name: Shell tests
+        run: bash scripts/gates/test.sh
+      - name: Shellcheck
+        run: shellcheck -x scripts/gates/*.sh
+      - name: Parser guard
+        run: bash scripts/gates/parser-guard.sh
 
   test:
     name: Test (${{ matrix.os }})
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
+    env:
+      # Report every failing test, not the first (.config/nextest.toml). Not
+      # set for mutation testing, which wants each mutant to stop early.
+      NEXTEST_PROFILE: ci
+      INSTA_UPDATE: "no"
     strategy:
       fail-fast: false
       matrix:
@@ -68,17 +235,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@cargo-nextest
+      # The goldens hold the bytes of the committed Cargo.lock: refuse a lock
+      # that is not tracked, then build against it with --locked.
+      - name: Cargo.lock is tracked
+        run: git ls-files --error-unmatch -- Cargo.lock
+      - name: Cache dependencies for offline packaging
+        run: cargo fetch --locked
       - name: Test (default features)
-        run: cargo nextest run --all-targets
+        run: cargo nextest run --workspace --all-targets --locked
       # The `triage` feature compiles the TypeSafe client (spec 30); its tests
       # only exist with it on.
       - name: Test (all features)
-        run: cargo nextest run --all-targets --all-features
+        run: cargo nextest run --workspace --all-targets --all-features --locked
       - name: Doc tests
-        run: cargo test --doc --all-features
+        run: cargo test --doc --workspace --all-features --locked
 
-  # A docs-only change runs the docs test alone. When Rust changed too, the
-  # test job above already runs it, unless the change is to this file.
+  # A docs-only change runs the docs tests alone. When Rust changed too, the
+  # test job above already runs them, unless the change is to this file.
   docs:
     name: Docs
     needs: [changes]
@@ -92,7 +265,26 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@cargo-nextest
       - name: Docs match real runs
-        run: cargo nextest run --test docs
+        run: cargo nextest run --workspace --test docs --test agent_guide
+
+  # The worked example of the guide for coding agents, run as written.
+  agent_guide:
+    name: Agent guide
+    needs: [changes]
+    if: needs.changes.outputs.docs == 'true' || needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - name: The example gives the output the guide shows
+        run: bash scripts/gates/agent-guide.sh target/release/cargo-crap
 
   lints:
     name: Lints
@@ -108,26 +300,49 @@ jobs:
       - name: rustfmt
         run: cargo fmt --all -- --check
       - name: clippy (default features)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: clippy (all features)
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   msrv:
     name: MSRV (Rust 1.88)
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    env:
+      NEXTEST_PROFILE: ci
+      RUSTUP_TOOLCHAIN: '1.88'
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.88
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@cargo-nextest
+      # By name, not --workspace: a member with a higher MSRV can join the
+      # workspace without breaking this job.
       - name: Test (MSRV, default features)
-        run: cargo nextest run --all-targets
+        run: cargo nextest run -p cargo-crap -p cargo-crap-core --all-targets --locked
       - name: Test (MSRV, all features)
-        run: cargo nextest run --all-targets --all-features
+        run: cargo nextest run -p cargo-crap -p cargo-crap-core --all-targets --all-features --locked
+      - name: Standalone core (MSRV)
+        run: cargo nextest run -p cargo-crap-core --all-targets --locked
+      - name: Standalone core with triage (MSRV)
+        run: cargo nextest run -p cargo-crap-core --all-targets --locked --features triage
       - name: Doc tests (MSRV)
-        run: cargo test --doc --all-features
+        run: cargo test --doc -p cargo-crap -p cargo-crap-core --all-features --locked
+
+  crapts-msrv:
+    name: crapts MSRV (Rust 1.98)
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: '1.98'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.98
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p crapts --all-targets
+      - run: cargo test --locked -p crapts --all-targets --features triage
 
   audit:
     name: Security audit
@@ -142,11 +357,19 @@ jobs:
       - name: Run security audit
         run: cargo audit
 
+  # Pull requests and main pushes mutate only changed lines (`just
+  # mutants-diff`), dealt round-robin to eight runners: on one runner a pull
+  # request with 178 mutants took three hours. Full workspace sweeps run in
+  # mutants-full.yml.
   mutants:
-    name: Mutation tests
+    name: Mutation shard ${{ matrix.shard }}/8
     needs: [changes]
     if: needs.changes.outputs.src == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -156,26 +379,82 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants,cargo-nextest
-      # A pull request mutates only the lines it changed, as `just
-      # mutants-diff` does locally. The full run on main measures the rest.
       - name: Run mutation tests (changed lines only, PRs)
         if: github.event_name == 'pull_request'
-        run: |
-          git diff origin/${{ github.base_ref }}...HEAD -- 'src/*.rs' > "$RUNNER_TEMP/pr.diff" || true
-          if [ ! -s "$RUNNER_TEMP/pr.diff" ]; then
-            echo "No changed src/*.rs lines, skipping mutants."
-            exit 0
-          fi
-          cargo mutants --in-diff "$RUNNER_TEMP/pr.diff"
-      - name: Run mutation tests (full, main)
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          SHARD: ${{ matrix.shard }}
+        run: bash scripts/gates/mutants-diff.sh --base "origin/$BASE_REF" --shard "$SHARD/8"
+      - name: Run mutation tests (changed lines only, main)
         if: github.event_name == 'push'
-        run: cargo mutants
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git rev-parse -q --verify "$BEFORE_SHA^{commit}" > /dev/null; then
+            bash scripts/gates/mutants-diff.sh --base "$BEFORE_SHA" --shard "$SHARD/8"
+          else
+            bash scripts/gates/mutants-diff.sh --base HEAD~1 --shard "$SHARD/8"
+          fi
+      # A re-run of a failed shard uploads under the same name.
       - name: Upload mutants output
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: mutants-out
+          name: mutants-out-shard-${{ matrix.shard }}
           path: mutants.out/
+          overwrite: true
+      - name: Record the finished shard
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          mkdir -p shard-done
+          echo "$SHARD" > "shard-done/shard-$SHARD"
+      - name: Upload the finished shard
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-shard-done-${{ matrix.shard }}
+          path: shard-done/
+          overwrite: true
+
+  # The required "Mutation tests" check: green when every shard passed or the
+  # change touched no source, red otherwise. A matrix can report success for
+  # a job no runner picked up, so each shard also leaves a marker.
+  mutants-gate:
+    name: Mutation tests
+    needs: [changes, mutants]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the finished shards
+        if: needs.mutants.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: mutants-shard-done-*
+          path: shard-done
+          merge-multiple: true
+      - name: Every shard passed
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          SHARDS: ${{ needs.mutants.result }}
+        run: |
+          if [ "$CHANGES" != success ]; then
+            echo "change detection: $CHANGES"
+            exit 1
+          fi
+          echo "mutation shards: $SHARDS"
+          case "$SHARDS" in
+            skipped) ;;
+            success)
+              for k in 0 1 2 3 4 5 6 7; do
+                if [ ! -f "shard-done/shard-$k" ]; then
+                  echo "shard $k/8 left no marker"
+                  exit 1
+                fi
+              done
+              ;;
+            *) exit 1 ;;
+          esac
 
   # Dogfood: run cargo-crap against its own source, gate on threshold 15.
   # On main: also save a JSON baseline as a CI artifact for PR regression gating.
@@ -186,6 +465,7 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       # Needed to list previous main runs and download their artifacts via
       # `gh run list` and `actions/download-artifact@v4 run-id:`.
       actions: read

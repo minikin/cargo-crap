@@ -6,6 +6,7 @@
   "type": "object",
   "required": ["version", "entries"],
   "additionalProperties": false,
+  "dependencies": { "untriaged_groups": ["duplicate_groups"] },
   "properties": {
     "$schema": {
       "type": "string",
@@ -36,11 +37,20 @@
       "description": "The duplicate pairs grouped into functions that each resemble every other member, ordered by descending score, then by members. A pair whose functions share no larger group is a group of two, so every pair in `duplicates` lies inside one group. Present only on `--duplicates` runs, like `duplicates`.",
       "items": { "$ref": "duplicates-v1.json#/definitions/DuplicateGroup" }
     },
+    "untriaged_groups": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "How many duplicate groups the triage budget (`max-requests`) left unasked, so they carry no `triage`. Present only when it left any: absent means every group was asked, or triage did not run."
+    },
     "try_weight": {
       "type": "number",
       "minimum": 0,
       "maximum": 100,
       "description": "The weight each `?` operator added to cyclomatic complexity when the entries were scored (`try-weight` in `.cargo-crap.toml`). Present only when it is not the default 1.0; absent means 1.0."
+    },
+    "changed": {
+      "$ref": "changed-v1.json",
+      "description": "The functions touched since the merge base with `--base`. Present only on `--base` runs."
     }
   },
   "definitions": {
@@ -71,7 +81,7 @@
           "type": ["number", "null"],
           "minimum": 0,
           "maximum": 100,
-          "description": "Coverage percentage in [0, 100], or null when no coverage data was found for this file."
+          "description": "Coverage percentage in [0, 100], or null when no coverage data was found for this function (its file matched no LCOV record, or its span held no DA records)."
         },
         "crap": {
           "type": "number",
@@ -85,8 +95,26 @@
         "uncovered": {
           "type": "array",
           "items": { "$ref": "#/definitions/LineRange" },
-          "description": "Maximal runs of instrumented-but-never-hit lines inside the function's span. Omitted when empty or when the file had no coverage data at all."
+          "description": "Maximal runs of instrumented-but-never-hit lines inside the function's span. Omitted when empty or when no coverage data was found for the function."
+        },
+        "signals": {
+          "$ref": "#/definitions/Signals",
+          "description": "Structural maintainability signals (spec 43). Omitted unless signals are enabled."
         }
+      }
+    },
+    "Signals": {
+      "type": "object",
+      "description": "Structural maintainability signals (spec 43). Present only when `[signals] enabled = true`.",
+      "required": ["nesting", "lines", "bumps", "bool_ops", "stubs", "panics"],
+      "additionalProperties": false,
+      "properties": {
+        "nesting": { "type": "integer", "minimum": 0, "description": "Deepest number of nested bodies (`if`, `match`, loops, `let ... else`, closures, `async` blocks)." },
+        "lines": { "type": "integer", "minimum": 1, "description": "The function's span in lines, signature to closing brace." },
+        "bumps": { "type": "integer", "minimum": 0, "description": "Top-level statements whose own nesting reaches 2." },
+        "bool_ops": { "type": "integer", "minimum": 0, "description": "Most `&&` / `||` operators in one `if` / `while` condition or match guard." },
+        "stubs": { "type": "integer", "minimum": 0, "description": "`todo!`, `unimplemented!` and `dbg!` invocations." },
+        "panics": { "type": "integer", "minimum": 0, "description": "`.unwrap()`, `.expect(...)` calls and `panic!` invocations." }
       }
     },
     "LineRange": {

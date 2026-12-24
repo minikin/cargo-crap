@@ -1,0 +1,1405 @@
+{
+ "repo": "rayon-rs/rayon",
+ "pulls": [
+  {
+   "number": 1330,
+   "head": "d2fa40311081df9b5cbe51b02cea8b8a14512d44",
+   "base": "d627c1debdc001d5db33de35018488282fc2d50a",
+   "seconds": [
+    9.017,
+    0.045
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 5
+  },
+  {
+   "number": 1329,
+   "head": "b1cf55392aa57d7765222227cac169895f238204",
+   "base": "f94e30dcf13b3dd0f50e21c262088fb00741c94c",
+   "seconds": [
+    0.068,
+    0.05
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 1327,
+   "head": "688e3f82bcf70c665f7bec5a85cee4a209288bcd",
+   "base": "ee0a00bdb1ab039e178a215ad5712fb7fa58e58f",
+   "seconds": [
+    0.075,
+    0.056
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 12
+  },
+  {
+   "number": 1317,
+   "head": "850b08023cbd4592ef288b17dbbfbea90051ba1c",
+   "base": "1f9bb2538e50f1e6d1bc2e3d06a361ba2af0b632",
+   "seconds": [
+    0.069,
+    0.063
+   ],
+   "decision": {
+    "30": "needs-coverage",
+    "15": "needs-coverage"
+   },
+   "touched": 6
+  },
+  {
+   "number": 1309,
+   "head": "da16650d3073185ca7e8f0b67970146d1994087e",
+   "base": "6d9e94bf6cf72fe73012524e1461a93dc58ff265",
+   "seconds": [
+    0.061,
+    0.048
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 1306,
+   "head": "436ff3c5742c31d01d349203e2c8315e909c8463",
+   "base": "9254f190aa7ee7521d528e839be3cd0921a04fd8",
+   "seconds": [
+    0.134,
+    0.13
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 1303,
+   "head": "a15dff94a08c603da9c913d09521043930df05f1",
+   "base": "c4dac9f82ee03f61e855075b668229a9e4d759ad",
+   "seconds": [
+    0.078,
+    0.054
+   ],
+   "decision": {
+    "30": "needs-coverage",
+    "15": "needs-coverage"
+   },
+   "touched": 5
+  },
+  {
+   "number": 1300,
+   "head": "dc16a3d93be1a932b74d2821b8c87d48c1044434",
+   "base": "ef2093754d2ce657e1942db9820cb742c47e6bbd",
+   "seconds": [
+    0.072,
+    0.054
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 5
+  },
+  {
+   "number": 1299,
+   "head": "8582ad0887fae48f59111ca6e10509941e3f19bd",
+   "base": "101822b97c80a8b2b3664e1a0dd0af913d4bedf9",
+   "seconds": [
+    0.064,
+    0.049
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 2
+  },
+  {
+   "number": 1297,
+   "head": "6b1367fe968756ba4e48aa9ce5a460dd74df63cc",
+   "base": "e3e017d87eb5f58f056f04c516b43e077fa77c7d",
+   "seconds": [
+    0.051,
+    0.047
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 1
+  },
+  {
+   "number": 1295,
+   "head": "9d567a13054789624344782bdc58d62225859c16",
+   "base": "c9ced185ae3508246a9eb70c8407a1199bb1b77f",
+   "seconds": [
+    0.167,
+    0.162
+   ],
+   "decision": {
+    "30": "needs-coverage",
+    "15": "needs-coverage"
+   },
+   "touched": 72
+  },
+  {
+   "number": 1293,
+   "head": "334edbf679d5ca68e0e00ee2f34d0fbc02d201c5",
+   "base": "56bbf0623b9ad3cd6e91e169c5a8a1c10b319b4b",
+   "seconds": [
+    0.093,
+    0.053
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 18
+  },
+  {
+   "number": 1292,
+   "head": "27c60cddecf566e746645ce9e93139091627e064",
+   "base": "a6b82fca094b0c0975e6323131a50f53703bb367",
+   "seconds": [
+    0.059,
+    0.054
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 1278,
+   "head": "f417a336cc97f0848cf2b2c0bad509cf3f7a6716",
+   "base": "5b4eb339c06943cbb71d8368e78343c049e6d71c",
+   "seconds": [
+    0.055,
+    0.054
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 1273,
+   "head": "18638b78ed02bdb17342dd462a78bf89924844a8",
+   "base": "dfe0ef0ab51c71cf06c6233053cfb75b7308762b",
+   "seconds": [
+    0.066,
+    0.051
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 1
+  },
+  {
+   "number": 1264,
+   "head": "8fdeaf34aa5f3544a2c7211187781c9386f214dd",
+   "base": "b4c58afc5a757b093ab22cf8e96e2dfa26696c6d",
+   "seconds": [
+    0.07,
+    0.06
+   ],
+   "decision": {
+    "30": "needs-coverage",
+    "15": "fail"
+   },
+   "touched": 5
+  },
+  {
+   "number": 1263,
+   "head": "2a85fbf8f8d0af9b8c0ee1453f432ee6ed4b3c04",
+   "base": "dcea6644cf408b616f3b165f9bde7ba82eca9b7f",
+   "seconds": [
+    0.068,
+    0.052
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 3
+  },
+  {
+   "number": 1262,
+   "head": "3d63a8715a05dc1ae197ed5330999fd84c1817a0",
+   "base": "0baaff507258eaed2330b69a9d41210bfc018e42",
+   "seconds": [
+    0.151,
+    0.146
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 1
+  },
+  {
+   "number": 1261,
+   "head": "1dfc35c5d94c9dee98bcb122c089e2d0ec50b192",
+   "base": "1708e40f5a1f54545ef0a5cda761082e9f0c5852",
+   "seconds": [
+    0.087,
+    0.068
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 1
+  },
+  {
+   "number": 1260,
+   "head": "f1c56c9b67f7766e994497bf059101f0eb2e062a",
+   "base": "96e0a7c3fb634f07faada4dbcdf0005c3259f12f",
+   "seconds": [
+    0.083,
+    0.054
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 1259,
+   "head": "4208de2a31add856b8599ec2a2e69278e358b764",
+   "base": "1fd20485bd0bb55541d8080a31e104c7b758cb48",
+   "seconds": [
+    0.083,
+    0.056
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 3
+  },
+  {
+   "number": 1257,
+   "head": "e4834223ee65b49d7d1b0932b56dffe4cc209ee5",
+   "base": "b19b8815139f8e70c33bdc04eedbe55b2be5d6f4",
+   "seconds": [
+    0.139,
+    0.112
+   ],
+   "decision": {
+    "30": "needs-coverage",
+    "15": "needs-coverage"
+   },
+   "touched": 38
+  },
+  {
+   "number": 1256,
+   "head": "dfb6175a59a163ef9b1e87c1aa61235f4f90d95b",
+   "base": "ae07384e3e0b238cea89f0c14891f351c65a5cee",
+   "seconds": [
+    0.189,
+    0.165
+   ],
+   "decision": {
+    "30": "needs-coverage",
+    "15": "needs-coverage"
+   },
+   "touched": 16
+  },
+  {
+   "number": 1245,
+   "head": "81d38b83e3f0c9471af7e6d115637b14926eec96",
+   "base": "ca92786ffc470b677c277e758f8faf56e7d77e66",
+   "seconds": [
+    0.09,
+    0.055
+   ],
+   "decision": {
+    "30": "needs-coverage",
+    "15": "needs-coverage"
+   },
+   "touched": 14
+  },
+  {
+   "number": 1244,
+   "head": "d5d503b51d50b052ceaa5ed66933400367633c71",
+   "base": "931949693978fc3ac957e0dbd532ff4d12b54148",
+   "seconds": [
+    0.097,
+    0.082
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 11
+  },
+  {
+   "number": 1243,
+   "head": "fade88f5e4f7829d0f37469e571ca653ce1369df",
+   "base": "ce0047020ab22286452e032ec89af4fa4c2f1ec8",
+   "seconds": [
+    0.077,
+    0.049
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 2
+  },
+  {
+   "number": 1239,
+   "head": "452d5af74acd48cdbca91695eb644d22973035f5",
+   "base": "7690616efd030b7fed725d1876695d71738188a7",
+   "seconds": [
+    0.076,
+    0.057
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 2
+  },
+  {
+   "number": 1223,
+   "head": "2b124a2ada76a7ba694f4b3c93d96386f366ce41",
+   "base": "272ce97c1c6f4726fdd761f2b3447989824a4840",
+   "seconds": [
+    0.234,
+    0.182
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 1206,
+   "head": "9f3a6f63be90dfb9bb2dddaba345a866b3fe516a",
+   "base": "97c1133c2366a301a2d4ab35cf686bca7f74830f",
+   "seconds": [
+    0.102,
+    0.053
+   ],
+   "decision": {
+    "30": "needs-coverage",
+    "15": "needs-coverage"
+   },
+   "touched": 4
+  },
+  {
+   "number": 1190,
+   "head": "01354afad7e7d09b569265a3b0f1f3c2186b2162",
+   "base": "7b3ef64f3527f30446c9f91ac2e33df2f639cf3a",
+   "seconds": [
+    0.058,
+    0.055
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 5
+  },
+  {
+   "number": 1183,
+   "head": "383cc4253dd097fb7c5ef66602e4f9152ca778e1",
+   "base": "3e3962cb8f7b50773bcc360b48a7a674a53a2c77",
+   "seconds": [
+    0.066,
+    0.049
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 1162,
+   "head": "b2f739340c4b04388d1492ec498236738e7c0e4e",
+   "base": "0e8d45dd3e5b62a9ef86fdc754a9b9e3b4f048a8",
+   "seconds": [
+    0.079,
+    0.072
+   ],
+   "decision": {
+    "30": "needs-coverage",
+    "15": "needs-coverage"
+   },
+   "touched": 5
+  },
+  {
+   "number": 1161,
+   "head": "1f399d006680dba1911425d55f8a74b128429b7e",
+   "base": "8ccfda38d55e96c5bf50d004f2df95d07468dd4a",
+   "seconds": [
+    0.06,
+    0.047
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 1156,
+   "head": "59db6584b0cb971af69ce4b6b8a2646fc872f300",
+   "base": "9f1e96a0975fa1c0ee5b75dbc718fcd3cbcfa6cc",
+   "seconds": [
+    0.053,
+    0.05
+   ],
+   "decision": {
+    "30": "needs-coverage",
+    "15": "fail"
+   },
+   "touched": 23
+  },
+  {
+   "number": 1147,
+   "head": "9d33569c83bf4796b0b8d7216ca9b5676feeec51",
+   "base": "ac2fa4d71c699c634f815173018a0e55f8ae6675",
+   "seconds": [
+    0.13,
+    0.119
+   ],
+   "decision": {
+    "30": "needs-coverage",
+    "15": "fail"
+   },
+   "touched": 33
+  },
+  {
+   "number": 1143,
+   "head": "6f4bb8e451d7a208a68a2b5c3ca061e7a0900c56",
+   "base": "bb2489540ef0620e1ba0bb7ccf429860bf07ea0f",
+   "seconds": [
+    0.08,
+    0.05
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 1140,
+   "head": "11bc58a8302887e758e1f8af06ff31f0a76ee989",
+   "base": "990841b313d1a566d2b7f4f33c61e0f0ac9dc7b6",
+   "seconds": [
+    0.057,
+    0.053
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 2
+  },
+  {
+   "number": 1137,
+   "head": "b2d29d44b758bb99d8d002b0b0be690c0a72321a",
+   "base": "bacd468521512a33898126489ba3ca63aea4a2f1",
+   "seconds": [
+    0.053,
+    0.048
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 2
+  },
+  {
+   "number": 1133,
+   "head": "46aef579330512b3d3ca350adcc18613eb6d2ec9",
+   "base": "7efab6eed6edf784a4a04fd749ae2c22cca7a6f6",
+   "seconds": [
+    0.062,
+    0.047
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 1131,
+   "head": "03317c8a231470ae72c76dc5a4ffb07e1faf1660",
+   "base": "804a3ef9f89e2332bc531523d1fc378ac0e19a78",
+   "seconds": [
+    0.064,
+    0.049
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 2
+  },
+  {
+   "number": 1129,
+   "head": "5eac9aa5dcf24991066d604060036b3b93dfbf06",
+   "base": "a9f676b0e2c6b915f780ab0cfd684784b5fdcda5",
+   "seconds": [
+    0.076,
+    0.058
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "needs-coverage"
+   },
+   "touched": 29
+  },
+  {
+   "number": 1128,
+   "head": "38057628db45a48182d566162e76ce77debec202",
+   "base": "6a4383aff8ebca80e11b0f4985de25e08042b498",
+   "seconds": [
+    0.07,
+    0.053
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "needs-coverage"
+   },
+   "touched": 2
+  },
+  {
+   "number": 1120,
+   "head": "06b546c5fa8d835a515d1681aa791a69ec2610d5",
+   "base": "ba8e1a1d56f99f15453f6d397e89bf198afe1924",
+   "seconds": [
+    0.072,
+    0.057
+   ],
+   "decision": {
+    "30": "needs-coverage",
+    "15": "needs-coverage"
+   },
+   "touched": 19
+  },
+  {
+   "number": 1119,
+   "head": "a4da6414950b84f66ff137dac6bf74c0dd7e0ac6",
+   "base": "6cb8246c374cb8f8e6792c765f337b9af93419e7",
+   "seconds": [
+    0.064,
+    0.051
+   ],
+   "decision": {
+    "30": "needs-coverage",
+    "15": "needs-coverage"
+   },
+   "touched": 2
+  },
+  {
+   "number": 1117,
+   "head": "719b4ce5cf0e9f4faaf0b4d09c4b22e6723f41dd",
+   "base": "9ca21de718c299ba8aecfc3fc559d8821e0c1fc5",
+   "seconds": [
+    0.054,
+    0.05
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 1116,
+   "head": "108f4e80a1b4f1aed629b1ecc97ec56d8d185673",
+   "base": "f5eb95fcdb8b366901ea0dc423cf78476abebe9b",
+   "seconds": [
+    0.053,
+    0.05
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 3
+  },
+  {
+   "number": 1112,
+   "head": "2e071c23dccd15574b9df937fd9bf6ba6987937b",
+   "base": "7ec70e9044dcf93382d6a8ce81b4b6458eb361fc",
+   "seconds": [
+    0.059,
+    0.047
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 1111,
+   "head": "a342d6e7acf9fd2721f1d17701d9f75b8e2ff2a6",
+   "base": "40e2099c357fd077db155692f3b1a0280cc17e79",
+   "seconds": [
+    0.048,
+    0.047
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 1
+  },
+  {
+   "number": 1110,
+   "head": "97e7d776d3904103827ac0f7bf07926c62cfe1a5",
+   "base": "b80b40610a86ebf564b7a7ad9f4606a64b68d16c",
+   "seconds": [
+    0.063,
+    0.057
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 1107,
+   "head": "9dc500fbdfaa43229da79ea6bec4e7a4ecf53240",
+   "base": "10c3a0423b31027365318c77a5965eedb4fcff35",
+   "seconds": [
+    0.054,
+    0.047
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 1099,
+   "head": "cfcf006e3c72833baa1729452d1e864ab67b5059",
+   "base": "f47f4ff9e1e06d3088204a44e686a6ea5317a8a0",
+   "seconds": [
+    0.05,
+    0.047
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 1093,
+   "head": "b3d9e3f47364716f23e1bfd925b3ec710ef9710a",
+   "base": "082f2152d26de7e6adfcdd60a052967daa523d4a",
+   "seconds": [
+    0.058,
+    0.047
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 1
+  },
+  {
+   "number": 1092,
+   "head": "c8bb6ca97dc7c5d6ecacee2bbef8131d64ad65c2",
+   "base": "43868a3b3ac059cc16c371cc609e3f6a729b6968",
+   "seconds": [
+    0.056,
+    0.049
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 3
+  },
+  {
+   "number": 1091,
+   "head": "191ade2c1f2ec27a6b8d7dc9d7e3881335ba4e91",
+   "base": "741d2b4037b937e9bd4a1c2bab939e973e62734c",
+   "seconds": [
+    0.066,
+    0.06
+   ],
+   "decision": {
+    "30": "needs-coverage",
+    "15": "needs-coverage"
+   },
+   "touched": 21
+  },
+  {
+   "number": 1087,
+   "head": "ea0c06df26029bee6adf9650660f71748c569c0e",
+   "base": "75524e295767ad6543411b8d577a302c407d5fa8",
+   "seconds": [
+    0.054,
+    0.048
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 2
+  },
+  {
+   "number": 1084,
+   "head": "03aba955ecb3d83961aa73005bf6f9a0b2c70dd3",
+   "base": "01fdee1bd24fd70bdfef544a3ba79ee6d0f9ac8f",
+   "seconds": [
+    0.057,
+    0.048
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 2
+  },
+  {
+   "number": 1075,
+   "head": "7c4fd520846dccf99cd255dffc469f4ddaa292da",
+   "base": "6a9deff7a99e7c7b03bab694bbe8154d6fe2de10",
+   "seconds": [
+    0.053,
+    0.046
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 1063,
+   "head": "01d28003764758b6589e29cff40f8ca8d0d51797",
+   "base": "dc7090a35d3b5c444b0025a45bdf4bf03768362c",
+   "seconds": [
+    0.057,
+    0.05
+   ],
+   "decision": {
+    "30": "needs-coverage",
+    "15": "needs-coverage"
+   },
+   "touched": 9
+  },
+  {
+   "number": 1061,
+   "head": "09be018261a05838311716d8408e17d156cd5a11",
+   "base": "4f8e06139c332b5604257c398a5864a9de8ed653",
+   "seconds": [
+    0.059,
+    0.048
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 5
+  },
+  {
+   "number": 1059,
+   "head": "32d3774a8e25eb336c6da1c4a018f86bd6bc17af",
+   "base": "d5e8f8d87b539ea84baf877fcd0f3456f9f3e0be",
+   "seconds": [
+    0.056,
+    0.054
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "needs-coverage"
+   },
+   "touched": 14
+  },
+  {
+   "number": 1058,
+   "head": "99e6fc1232237b39f933107e4bd4ccba8839e39a",
+   "base": "38e54eb8b696e0431664badca774e8a0389c9cac",
+   "seconds": [
+    0.055,
+    0.047
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "needs-coverage"
+   },
+   "touched": 1
+  },
+  {
+   "number": 1057,
+   "head": "f98eb5754aef15617bca78eb9d025ddccb00a70f",
+   "base": "85dd75d2ed63b57a83aa69f2d9e1a6fc371c2368",
+   "seconds": [
+    0.057,
+    0.049
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 1
+  },
+  {
+   "number": 1051,
+   "head": "1004cec265033766ff8adc4f40d13f07d8808187",
+   "base": "3883630e0bcdcfd152fad36352893662a5bb380e",
+   "seconds": [
+    0.055,
+    0.049
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 1043,
+   "head": "f4ac4d237802a8c1921d1310069f7f4cf97b696b",
+   "base": "3ffed8e7e2d57ed9b69bcb3b50e32fdc2265bf9b",
+   "seconds": [
+    0.064,
+    0.049
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 1032,
+   "head": "85e2e3738a17b1223c1ba8c6d04a7feb6bf189d6",
+   "base": "6236214d717694917e77aa1c16d91176b9bc2fff",
+   "seconds": [
+    0.059,
+    0.046
+   ],
+   "decision": {
+    "30": "needs-coverage",
+    "15": "needs-coverage"
+   },
+   "touched": 5
+  },
+  {
+   "number": 1031,
+   "head": "652f11176a44205adfa6d27fb1260c8ed20aafce",
+   "base": "7df001da1b0b3fa0fd02a5891496224f4a4f77a5",
+   "seconds": [
+    0.055,
+    0.05
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 1030,
+   "head": "a17bcb90aa076e1c107937f8379f96cd18425b6b",
+   "base": "706969515c80868eec1d821bd2258d156aecb0e7",
+   "seconds": [
+    0.068,
+    0.049
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 3
+  },
+  {
+   "number": 1028,
+   "head": "58f7b7ec9d0fb68036fbd2fd15c454b362a36d2c",
+   "base": "e1c2aad603b9da27066aeda415bab719e0baba32",
+   "seconds": [
+    0.051,
+    0.048
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 2
+  },
+  {
+   "number": 1027,
+   "head": "34acd66e72f7209f4cc95307c0cf1732f4e672d6",
+   "base": "1341ce38c74139a7d06e14a3b18d04cf9aeba98e",
+   "seconds": [
+    0.052,
+    0.05
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 1026,
+   "head": "874ff731251adb42fbe7d7921def11998017fd93",
+   "base": "099241d410abdcb08046341488ada0bd1a3e0648",
+   "seconds": [
+    0.065,
+    0.058
+   ],
+   "decision": {
+    "30": "needs-coverage",
+    "15": "needs-coverage"
+   },
+   "touched": 10
+  },
+  {
+   "number": 1025,
+   "head": "b6cc37885a29d9819343ed6069760338d0cac7b3",
+   "base": "4a2de5922ec9b2c4e33824e95cd0006232c750cf",
+   "seconds": [
+    0.063,
+    0.059
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 8
+  },
+  {
+   "number": 1024,
+   "head": "4690a0fd87e9fde1d156fbf30a96efc68eac23ae",
+   "base": "a0d0a5075aad446d0652793638342d441fd7baf4",
+   "seconds": [
+    0.06,
+    0.057
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 28
+  },
+  {
+   "number": 1023,
+   "head": "cf129488ad5f48efb3e88a2a86f162de3aa74186",
+   "base": "0ceb177f2f9f5aae2dc0605be9139dc1ed86ae5a",
+   "seconds": [
+    0.063,
+    0.047
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 4
+  },
+  {
+   "number": 1022,
+   "head": "8309133cbddc17e18f7937493a398d5ea651ebde",
+   "base": "76a303097e314cbcb7e1122c21321aff83679d82",
+   "seconds": [
+    0.078,
+    0.056
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 26
+  },
+  {
+   "number": 1021,
+   "head": "1e69790d7ae425eebb49fbec6c0ac1e867d38c94",
+   "base": "b6cdc9da7adc7fe42b28758b2033f0bf8f8dc4b8",
+   "seconds": [
+    0.074,
+    0.053
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 1019,
+   "head": "26c249fbb0368a66ab9ca457e025e55e556fab0e",
+   "base": "94c16e08dad51ddd18f761117171992ad69cfac2",
+   "seconds": [
+    0.094,
+    0.075
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "needs-coverage"
+   },
+   "touched": 7
+  },
+  {
+   "number": 1012,
+   "head": "fd1e2a4664f41c9d6874c29c703c5adde97db079",
+   "base": "b6cdc9da7adc7fe42b28758b2033f0bf8f8dc4b8",
+   "seconds": [
+    0.085,
+    0.055
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 26
+  },
+  {
+   "number": 1011,
+   "head": "f880d02decba8e5e39cd302b35c013b9d69a7166",
+   "base": "ed988539eb3bcea18215eff309b9eed8552747a4",
+   "seconds": [
+    0.076,
+    0.059
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 22
+  },
+  {
+   "number": 1010,
+   "head": "063b4065b16a47db500796b96fb4396ce3826d41",
+   "base": "0cc5912c1897aace36ec57dd80197466fd6f03cf",
+   "seconds": [
+    0.055,
+    0.049
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 1
+  },
+  {
+   "number": 1009,
+   "head": "e4ba8d16f32ac5dbca59cd786601af6da34ca43e",
+   "base": "1cacc82972263955eb9a0545bd109e2209807fce",
+   "seconds": [
+    0.049,
+    0.044
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 997,
+   "head": "2d177d99b0b050f00b3bdd067cb5dd7ee75419c3",
+   "base": "78feb98a659ad27cc3f245b6c5ce408ea8da3c2c",
+   "seconds": [
+    0.047,
+    0.047
+   ],
+   "decision": {
+    "30": "needs-coverage",
+    "15": "needs-coverage"
+   },
+   "touched": 3
+  },
+  {
+   "number": 996,
+   "head": "d31d3e3b8ee85db761f283cca25de43a7b7931be",
+   "base": "8e48eae53e969f328ef41f8d6977bb8cb7084bec",
+   "seconds": [
+    0.047,
+    0.046
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "needs-coverage"
+   },
+   "touched": 4
+  },
+  {
+   "number": 992,
+   "head": "ab02e680861efe77b592538f16a5b2b9f852d7e6",
+   "base": "4a6e9bf6f348c213d780c5a0eff000c011ce055e",
+   "seconds": [
+    0.05,
+    0.049
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 2
+  },
+  {
+   "number": 990,
+   "head": "17f5b08bb3d6df7393b4e7eb8fc3b7829e501fb9",
+   "base": "ca9b279d8316285aebef9f736edc35933de3f023",
+   "seconds": [
+    0.054,
+    0.049
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 989,
+   "head": "a119f2323aca7fbf9e74b4b632e63161026b5b52",
+   "base": "911d6d098c385ed07a66be7402ba3319d119a9c1",
+   "seconds": [
+    0.064,
+    0.051
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "needs-coverage"
+   },
+   "touched": 8
+  },
+  {
+   "number": 986,
+   "head": "3e05980c0649603a31520295d67a041dd7a4d276",
+   "base": "2de810e97d5ce832ff98023a4a9cf215a86244ea",
+   "seconds": [
+    0.067,
+    0.046
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "needs-coverage"
+   },
+   "touched": 1
+  },
+  {
+   "number": 983,
+   "head": "b1be842971220d918bba0174589f27244d4d43eb",
+   "base": "d3d46c31a49bd1ccea4582043bc69631d1fe176b",
+   "seconds": [
+    0.057,
+    0.055
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 2
+  },
+  {
+   "number": 978,
+   "head": "09e8af58ced00875898f630228b5bf2470992f44",
+   "base": "19a4a90175e2696426984b6d712ef528c170704d",
+   "seconds": [
+    0.083,
+    0.055
+   ],
+   "decision": {
+    "30": "needs-coverage",
+    "15": "needs-coverage"
+   },
+   "touched": 2
+  },
+  {
+   "number": 977,
+   "head": "517a2c03992495456fc141a2493d70bda58f2998",
+   "base": "4030e8f5e51622af27205fede19a4865bf75ad12",
+   "seconds": [
+    0.06,
+    0.051
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 1
+  },
+  {
+   "number": 970,
+   "head": "66eb8ed97fc57fe669669f1b7cb37c35a01592ce",
+   "base": "690d0e07449d9bac75a0bc8125b48314db3b1e01",
+   "seconds": [
+    0.076,
+    0.059
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "needs-coverage"
+   },
+   "touched": 34
+  },
+  {
+   "number": 966,
+   "head": "f79c44bd8e1ac5ec628928e3a3eb3ca8e53364d0",
+   "base": "fea814147d6eec27e19cbe8eb3ec09dd950998af",
+   "seconds": [
+    0.062,
+    0.046
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 964,
+   "head": "a2ee466600df45ce09ec476f34165f43bb876c5f",
+   "base": "4d36131d047db5906c04b986120af56224321a62",
+   "seconds": [
+    0.123,
+    0.098
+   ],
+   "decision": {
+    "30": "needs-coverage",
+    "15": "needs-coverage"
+   },
+   "touched": 20
+  },
+  {
+   "number": 960,
+   "head": "a793d60fd15425d73e79086c37a2cad8b2313c21",
+   "base": "ec04682b145bfdef2d7681383724e6c28b3c2385",
+   "seconds": [
+    0.154,
+    0.126
+   ],
+   "decision": {
+    "30": "needs-coverage",
+    "15": "fail"
+   },
+   "touched": 35
+  },
+  {
+   "number": 951,
+   "head": "c338e3a2f37da353005c486e2cbae1d08fe0c70f",
+   "base": "b5eef2654df38081e477370249ea9a10626c64ca",
+   "seconds": [
+    0.079,
+    0.049
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 950,
+   "head": "859ce3cc405d7c200dc9ff9e7de1665f881a5528",
+   "base": "99b1ff56f6e66b89febf7cd2db5b231a4e8a2217",
+   "seconds": [
+    0.048,
+    0.046
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 1
+  },
+  {
+   "number": 948,
+   "head": "69c8dbfb8c0edfe0398406261e6da0e53141aa01",
+   "base": "63b959cef554d46c7bb6b4ab3d643edf7b99f1ea",
+   "seconds": [
+    0.099,
+    0.054
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 1
+  },
+  {
+   "number": 945,
+   "head": "a7017a847bc69f4f860c6725a33a2e5d5dcb6d3a",
+   "base": "76e3a74ab2fccafffacef051779cb0c07555f03d",
+   "seconds": [
+    0.097,
+    0.057
+   ],
+   "decision": {
+    "30": "needs-coverage",
+    "15": "needs-coverage"
+   },
+   "touched": 9
+  },
+  {
+   "number": 944,
+   "head": "f95c876590b739016fe1c3b4ae5f74d2e667f14f",
+   "base": "5f22c74af3bdd5ea470106edc11dc34359b10967",
+   "seconds": [
+    0.051,
+    0.048
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "pass"
+   },
+   "touched": 0
+  },
+  {
+   "number": 943,
+   "head": "1dfd5d90e562b2aac0673b1cb611eafdd783701d",
+   "base": "6afb2d04964b5e67c2d0dd78ae1e6ba1d65998a8",
+   "seconds": [
+    0.063,
+    0.057
+   ],
+   "decision": {
+    "30": "needs-coverage",
+    "15": "needs-coverage"
+   },
+   "touched": 9
+  },
+  {
+   "number": 942,
+   "head": "ae75d26c5f39a1417e0532797b0915a2bd01b5b0",
+   "base": "6afb2d04964b5e67c2d0dd78ae1e6ba1d65998a8",
+   "seconds": [
+    0.066,
+    0.056
+   ],
+   "decision": {
+    "30": "pass",
+    "15": "needs-coverage"
+   },
+   "touched": 11
+  }
+ ]
+}

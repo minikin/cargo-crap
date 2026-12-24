@@ -26,6 +26,8 @@
 //! top = 20
 //! # Exit 1 when any score rises against --baseline.
 //! fail-regression = true
+//! # Exit 1 when a function changed since --base scores above the threshold.
+//! fail-changed = true
 //! # Regression-detector tolerance, and a cap on analysis threads.
 //! epsilon = 0.01
 //! jobs = 4
@@ -46,9 +48,19 @@
 //! enabled = false
 //! model = "jev-latest"
 //! confidence-floor = 0.5
+//! # Structural maintainability signals (spec 43).
+//! [signals]
+//! enabled = true
+//! # Signals whose regression trips --fail-regression (this is the default).
+//! gate = ["nesting", "bumps", "bool-ops", "stubs"]
+//! # Optional ceilings for functions new since the baseline.
+//! [signals.limits]
+//! nesting = 4
 //! ```
 
 use crate::merge::{MissingCoveragePolicy, SortOrder};
+pub use crate::score::DEFAULT_TRY_WEIGHT;
+pub use crate::signals::config::{SignalLimitsConfig, SignalsConfig};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::fs;
@@ -98,6 +110,10 @@ pub struct Config {
     /// Exit non-zero if any function regressed since `--baseline`.
     pub fail_regression: Option<bool>,
 
+    /// Exit non-zero if a function changed since `--base` scores above
+    /// `threshold`. Has no effect without `--base`.
+    pub fail_changed: Option<bool>,
+
     /// Maximum number of threads used by `analyze_tree` for parallel file
     /// analysis. `None` lets rayon size the pool to the host. Must be
     /// non-zero when set.
@@ -142,6 +158,11 @@ pub struct Config {
     /// similarity threshold cannot be confused with the CRAP `threshold`.
     #[serde(default)]
     pub duplicates: DuplicatesConfig,
+
+    /// Structural maintainability signals (spec 43). Its own table, off
+    /// unless `enabled = true`.
+    #[serde(default)]
+    pub signals: SignalsConfig,
 }
 
 /// The `[duplicates]` table.
@@ -192,6 +213,14 @@ pub struct TriageConfig {
     /// `confidence_floor`.
     #[serde(alias = "confidence_floor")]
     pub confidence_floor: Option<f64>,
+
+    /// The most duplicate groups one run asks about, one request each.
+    /// Cached verdicts are free and never count, the groups past the budget
+    /// stay untriaged, and a request that fails transiently is retried as
+    /// usual. Unlimited when absent. Accepted as `max-requests` (house
+    /// style) or `max_requests`.
+    #[serde(alias = "max_requests")]
+    pub max_requests: Option<u32>,
 }
 
 /// The triage confidence floor, absent any configuration.
@@ -203,10 +232,6 @@ pub const DEFAULT_DUP_THRESHOLD: f64 = 0.82;
 /// Smallest normalized function that is worth comparing, absent any
 /// configuration.
 pub const DEFAULT_DUP_MIN_NODES: usize = 20;
-
-/// What a `?` operator costs, absent any configuration: one decision point,
-/// the same as an `if`.
-pub const DEFAULT_TRY_WEIGHT: f64 = 1.0;
 
 /// The heaviest `?` weight accepted. Far above any sensible audit weight,
 /// and low enough that CC and CRAP stay finite for any real function. An
@@ -249,7 +274,95 @@ pub fn find(start: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signals::{Limits, Signal, SignalSettings};
     use std::io::Write;
+
+    fn settings(toml_text: &str) -> anyhow::Result<SignalSettings> {
+        let config: Config = toml::from_str(toml_text).expect("valid TOML");
+        SignalSettings::resolve(&config.signals)
+    }
+
+    #[test]
+    fn signals_are_off_with_the_default_gate_unless_configured() {
+        let s = settings("").expect("valid");
+        assert!(!s.enabled);
+        assert_eq!(s.gate, Signal::DEFAULT_GATE);
+        assert_eq!(s.limits, Limits::default());
+        assert!(
+            settings("[signals]\nenabled = true\n")
+                .expect("valid")
+                .enabled
+        );
+    }
+
+    #[test]
+    fn the_gate_accepts_either_spelling_and_drops_duplicates() {
+        let s =
+            settings("[signals]\ngate = [\"bool-ops\", \"lines\", \"bool_ops\"]\n").expect("valid");
+        assert_eq!(s.gate, [Signal::Lines, Signal::BoolOps]);
+        let none = settings("[signals]\ngate = []\n").expect("valid");
+        assert_eq!(none.gate, Vec::<Signal>::new());
+    }
+
+    #[test]
+    fn an_unknown_signal_in_the_gate_list_is_a_tool_error() {
+        let err = settings("[signals]\ngate = [\"nestng\"]\n").expect_err("rejected");
+        let message = err.to_string();
+        assert!(message.contains("\"nestng\""), "{message}");
+        for name in ["nesting", "lines", "bumps", "bool-ops", "stubs", "panics"] {
+            assert!(message.contains(name), "{name}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_negative_limit_is_a_tool_error() {
+        let err = settings("[signals.limits]\nnesting = -1\n").expect_err("rejected");
+        assert!(err.to_string().contains("signals.limits.nesting"), "{err}");
+        let err = settings("[signals.limits]\nbool-ops = 5000000000\n").expect_err("rejected");
+        assert!(err.to_string().contains("signals.limits.bool-ops"), "{err}");
+    }
+
+    #[test]
+    fn limits_resolve_per_signal() {
+        let s = settings("[signals.limits]\nnesting = 4\nlines = 80\nbumps = 0\nbool_ops = 3\n")
+            .expect("valid");
+        assert_eq!(s.limits.get(Signal::Nesting), Some(4));
+        assert_eq!(s.limits.get(Signal::Lines), Some(80));
+        assert_eq!(s.limits.get(Signal::Bumps), Some(0));
+        assert_eq!(s.limits.get(Signal::BoolOps), Some(3));
+        assert_eq!(s.limits.get(Signal::Stubs), None);
+    }
+
+    #[test]
+    fn the_signals_table_is_absent_by_default() {
+        let config: Config = toml::from_str("").expect("valid");
+        assert_eq!(config.signals, SignalsConfig::default());
+    }
+
+    #[test]
+    fn the_signals_table_reads_enabled_gate_and_limits() {
+        let config: Config = toml::from_str(
+            "[signals]\nenabled = true\ngate = [\"lines\", \"bool_ops\"]\n\
+             [signals.limits]\nnesting = 4\nbool-ops = 3\n",
+        )
+        .expect("valid");
+        assert_eq!(config.signals.enabled, Some(true));
+        assert_eq!(
+            config.signals.gate,
+            Some(vec!["lines".to_owned(), "bool_ops".to_owned()])
+        );
+        assert_eq!(config.signals.limits.nesting, Some(4));
+        assert_eq!(config.signals.limits.bool_ops, Some(3));
+        let snake: Config =
+            toml::from_str("[signals.limits]\nbool_ops = 2\n").expect("alias accepted");
+        assert_eq!(snake.signals.limits.bool_ops, Some(2));
+    }
+
+    #[test]
+    fn an_unknown_signals_key_is_rejected() {
+        assert!(toml::from_str::<Config>("[signals]\nenable = true\n").is_err());
+        assert!(toml::from_str::<Config>("[signals.limits]\nstubs = 1\n").is_err());
+    }
 
     fn write_config(
         dir: &Path,
@@ -462,6 +575,7 @@ allow = ["Foo::*"]
         assert!(cfg.duplicates.triage.enabled.is_none());
         assert!(cfg.duplicates.triage.model.is_none());
         assert!(cfg.duplicates.triage.confidence_floor.is_none());
+        assert!(cfg.duplicates.triage.max_requests.is_none());
         // What an unset key resolves to.
         assert!((DEFAULT_TRIAGE_CONFIDENCE_FLOOR - 0.5).abs() < f64::EPSILON);
     }
@@ -489,6 +603,31 @@ allow = ["Foo::*"]
             load(dir.path()).unwrap().duplicates.triage.confidence_floor,
             Some(0.25)
         );
+    }
+
+    #[test]
+    fn a_triage_budget_is_parsed_under_either_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        write_config(dir.path(), "[duplicates.triage]\nmax-requests = 25\n");
+        assert_eq!(
+            load(dir.path()).unwrap().duplicates.triage.max_requests,
+            Some(25)
+        );
+        write_config(dir.path(), "[duplicates.triage]\nmax_requests = 0\n");
+        assert_eq!(
+            load(dir.path()).unwrap().duplicates.triage.max_requests,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn a_negative_triage_budget_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        write_config(dir.path(), "[duplicates.triage]\nmax-requests = -1\n");
+        // Rejected as a value, not as an unknown key: both quote the line.
+        let err = format!("{:#}", load(dir.path()).unwrap_err());
+        assert!(err.contains("expected u32"), "{err}");
+        assert!(!err.contains("unknown field"), "{err}");
     }
 
     #[test]

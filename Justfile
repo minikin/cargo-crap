@@ -10,11 +10,20 @@ default:
 set export
 
 # Run all tests — the default build, then with every feature (the `triage`
-# feature compiles the TypeSafe client, so its tests only exist there)
+# feature compiles the TypeSafe client, so its tests only exist there).
 test:
-    cargo nextest run --all-targets
-    cargo nextest run --all-targets --all-features
-    cargo test --doc --all-features
+    env -u GOLDEN_RECORD -u INSTA_FORCE_UPDATE -u INSTA_FORCE_UPDATE_SNAPSHOTS -u INSTA_PENDING_DIR INSTA_UPDATE=no cargo nextest run --workspace --all-targets
+    env -u GOLDEN_RECORD -u INSTA_FORCE_UPDATE -u INSTA_FORCE_UPDATE_SNAPSHOTS -u INSTA_PENDING_DIR INSTA_UPDATE=no cargo nextest run --workspace --all-targets --all-features
+    cargo test --doc --workspace --all-features
+
+# `dev` runs these two of `test`'s three runs and leaves the all-features
+# suite to `crap`, which runs it once, instrumented, and scores its LCOV.
+# Keep them in step with `test`.
+_test-default:
+    env -u GOLDEN_RECORD -u INSTA_FORCE_UPDATE -u INSTA_FORCE_UPDATE_SNAPSHOTS -u INSTA_PENDING_DIR INSTA_UPDATE=no cargo nextest run --workspace --all-targets
+
+_test-doc:
+    cargo test --doc --workspace --all-features
 
 # Apply formatting
 fmt:
@@ -23,13 +32,13 @@ fmt:
 # Check formatting and lints (mirrors CI)
 lint:
     cargo fmt --all -- --check
-    cargo clippy --all-targets -- -D warnings
-    cargo clippy --all-targets --all-features -- -D warnings
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 # Fast compile check without building test binaries
 check:
-    cargo check --all-targets
-    cargo check --all-targets --all-features
+    cargo check --workspace --all-targets
+    cargo check --workspace --all-targets --all-features
 
 # Run all CI checks locally (requires cargo-nextest: cargo binstall cargo-nextest)
 ci: lint test
@@ -47,11 +56,15 @@ crap_scope := "--workspace --exclude 'tests/fixtures/**'"
 
 # Line coverage summary; fails mechanically below 90% lines
 cov:
-    cargo llvm-cov nextest --all-targets --all-features --summary-only --fail-under-lines 90
+    cargo llvm-cov nextest --workspace --all-targets --all-features --summary-only --fail-under-lines 90
 
+# The suite runs under nextest with `test`'s target selection and verify-only
+# environment, so this one run is also `dev`'s all-features test run. The
+# other crap recipes keep the `cargo test` runner of CI's Self-score job, so
+# their deltas measure the way CI's baseline was measured.
 # Dogfood: coverage + CRAP gate, fails if any function scores above threshold 15
 crap:
-    cargo llvm-cov --lcov --output-path lcov.info --workspace --all-features
+    env -u GOLDEN_RECORD -u INSTA_FORCE_UPDATE -u INSTA_FORCE_UPDATE_SNAPSHOTS -u INSTA_PENDING_DIR INSTA_UPDATE=no cargo llvm-cov nextest --lcov --output-path lcov.info --workspace --all-targets --all-features
     {{crap_bin}} --lcov lcov.info {{crap_scope}} --threshold 15 --fail-above
 
 # Record a CRAP baseline (run before starting a feature)
@@ -72,62 +85,106 @@ crap-delta:
     {{crap_bin}} --lcov lcov.info {{crap_scope}} --threshold 15 --fail-above \
         --baseline crap-baseline.json --fail-regression
 
-# Full local gate: format, lint, tests, CRAP. Note `cov` is NOT part of it —
-# the `crap` recipe runs llvm-cov to produce lcov.info but never applies the
-# 90% line bar; run `just cov` for that.
-dev: fmt lint test crap
+# The baseline is the crap-baseline artifact of the first main commit at or
+# below this branch's merge base whose CI run succeeded and still has one, as
+# CI's Self-score job picks it. No committed baseline needed; `gh` must be
+# logged in.
+# CRAP regressions vs main, exactly as CI's Self-score job finds them
+crap-delta-main:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    repo="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
+    git fetch -q origin main
+    base="$(git merge-base HEAD origin/main)"
+    run=""
+    for sha in $(git rev-list --first-parent -n 30 "$base"); do
+        id="$(gh api "repos/$repo/actions/workflows/ci.yml/runs?branch=main&head_sha=$sha&status=success" \
+            --jq '.workflow_runs[0].id // empty')"
+        [ -n "$id" ] || continue
+        found="$(gh api "repos/$repo/actions/runs/$id/artifacts" \
+            --jq '[.artifacts[] | select(.name == "crap-baseline" and .expired == false)] | length')"
+        if [ "$found" -gt 0 ]; then run="$id"; break; fi
+    done
+    if [ -z "$run" ]; then
+        echo "No main CI run with a crap-baseline artifact within 30 commits of $base." >&2
+        exit 1
+    fi
+    dir="$(mktemp -d)"
+    trap 'rm -rf "$dir"' EXIT
+    gh run download "$run" --repo "$repo" --name crap-baseline --dir "$dir"
+    echo "Baseline: CI run $run, main at or below $(git rev-parse --short "$base")"
+    cargo llvm-cov --lcov --output-path lcov.info --workspace --all-features
+    {{crap_bin}} --lcov lcov.info {{crap_scope}} --baseline "$dir/crap-current.json" --fail-regression
 
-# Mutation tests for a specific file: just mutants src/delta.rs
+# Full local gate: format, lint, tests, CRAP. It runs `test`'s default and
+# doc runs, and `crap` runs the all-features suite once, under coverage,
+# instead of a plain nextest run followed by an instrumented one. Note `cov`
+# is NOT part of it: the `crap` recipe runs llvm-cov to produce lcov.info
+# but never applies the 90% line bar; run `just cov` for that.
+dev: fmt lint _test-default _test-doc crap action-test release-test gates-test bench-test agent-guide-test parser-guard
+
+# The GitHub Action's shell pieces: their tests, and shellcheck when it is
+# installed.
+action-test:
+    bash scripts/action/test.sh
+    if command -v shellcheck > /dev/null; then shellcheck -x scripts/action/*.sh; fi
+
+# Measure how much time the coverage plan saves on another project's merged
+# pull requests (docs/benchmarks.md): just bench fd. Needs `gh`, and minutes
+# to hours. Results land in $BENCH_DIR, or cargo-crap-bench in the temporary
+# directory.
+bench PROJECT RUNS="10":
+    cargo build --release
+    python3 scripts/bench/bench.py pulls "$PROJECT"
+    python3 scripts/bench/bench.py replay "$PROJECT"
+    python3 scripts/bench/bench.py time "$PROJECT" --runs "$RUNS"
+
+# Write the benchmark tables of README.md and docs/benchmarks.md from
+# scripts/bench/results
+bench-report:
+    python3 -B scripts/bench/bench.py report
+
+# The benchmark script's tests, and that the published tables match the results
+bench-test:
+    python3 -B scripts/bench/test.py
+    python3 -B scripts/bench/bench.py report --check
+
+# Write a release's version everywhere and date the CHANGELOG:
+# just release-prep 0.10.0 (date defaults to today). Prints what is left.
+release-prep VERSION DATE="":
+    bash scripts/release/prep.sh "$VERSION" ${DATE:+"$DATE"}
+
+# The release-prep script's tests, and shellcheck when it is installed.
+release-test:
+    bash scripts/release/test.sh
+    if command -v shellcheck > /dev/null; then shellcheck -x scripts/release/*.sh; fi
+
+# The workspace gates' shell tests, and shellcheck when it is installed.
+# They need just, cargo-mutants and jq on PATH.
+gates-test:
+    bash scripts/gates/test.sh
+    if command -v shellcheck > /dev/null; then shellcheck -x scripts/gates/*.sh; fi
+
+# The worked example of docs/agent-guide.md, run as written
+agent-guide-test:
+    cargo build --release
+    bash scripts/gates/agent-guide.sh target/release/cargo-crap
+
+# No package links another front end's parser, and the core links none
+parser-guard:
+    bash scripts/gates/parser-guard.sh
+
+# Mutation tests for a specific file: just mutants crates/cargo-crap-core/src/delta.rs
 mutants FILE:
-    cargo mutants --file {{FILE}}
+    cargo mutants --workspace --file {{FILE}}
 
 # Mutation tests on every file (slow)
 mutants-all:
-    cargo mutants
+    cargo mutants --workspace
 
-# Mutation tests on changed lines only
+# Mutation tests on changed lines only, in every workspace member
 mutants-diff:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    # Which lines: uncommitted changes vs HEAD, else the branch base, else
-    # the last commit.
-    # Both pathspecs: 'src/**/*.rs' catches files inside subdirectories
-    # (src/report/sarif.rs, etc.) while 'src/*.rs' catches the top level.
-    paths=('src/*.rs' 'src/**/*.rs')
-    # New files aren't in `git diff HEAD` — intent-to-add makes their full
-    # content show up in the diff; reset afterwards to leave the index as-is.
-    # NUL-delimited into an array: paths with spaces stay whole.
-    untracked=()
-    while IFS= read -r -d '' f; do untracked+=("$f"); done \
-        < <(git ls-files -z --others --exclude-standard -- "${paths[@]}" 2>/dev/null || true)
-    if [ "${#untracked[@]}" -gt 0 ]; then git add -N -- "${untracked[@]}"; fi
-    diff_file=$(mktemp)
-    trap 'rm -f "$diff_file"' EXIT
-    git diff HEAD -- "${paths[@]}" > "$diff_file" || true
-    if [ "${#untracked[@]}" -gt 0 ]; then git reset -q -- "${untracked[@]}"; fi
-    if [ ! -s "$diff_file" ]; then
-        # A clean tree is not a measured tree: src changes committed earlier
-        # on this branch still need mutating, so diff against the branch base.
-        base=""
-        for ref in origin/main origin/master main master; do
-            if candidate=$(git merge-base HEAD "$ref" 2>/dev/null); then base="$candidate"; break; fi
-        done
-        if [ -n "$base" ] && [ "$base" != "$(git rev-parse HEAD)" ]; then
-            git diff "$base" HEAD -- "${paths[@]}" > "$diff_file" || true
-        fi
-    fi
-    if [ ! -s "$diff_file" ]; then
-        git diff HEAD~1 HEAD -- "${paths[@]}" > "$diff_file" 2>/dev/null || true
-    fi
-    if [ ! -s "$diff_file" ]; then
-        # An honest gate says what it did not measure — it never reports the
-        # absence of survivors as evidence about a change it cannot see.
-        # For everything mutants can measure, use `just mutants-all`.
-        echo "No src/ changes — outside the mutation gate's reach; nothing was measured"
-        exit 0
-    fi
-    echo "Running mutants on changed lines (--in-diff)"
-    cargo mutants --in-diff "$diff_file"
+    bash scripts/gates/mutants-diff.sh
 
 # The pre-commit gate: the full fast gate, then mutants on what changed
 dev-mutants-diff: dev mutants-diff
@@ -144,7 +201,7 @@ dev-full: dev mutants-all
 # Live triage check against a provider's real API: `typesafe` (needs
 # TYPESAFE_API_KEY), `openai` (needs OPENAI_API_KEY) or `all`. The names and
 # key variables follow the provider registry in
-# src/duplicates/triage/provider/mod.rs. Keep the two in step.
+# crates/cargo-crap-core/src/duplicates/triage/provider/mod.rs. Keep the two in step.
 triage-live provider="typesafe":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -223,7 +280,11 @@ keeler-branch:
     else
         echo "no crap-baseline.json committed — threshold only, no delta gate"
     fi
-    just mutants-diff
+    if [ "$(uname -s)" = "Linux" ]; then
+        just mutants-diff
+    else
+        echo "non-Linux host: skipping mutants-diff (runs in Linux CI)"
+    fi
 
 # The fork after approval, as a recipe. /keeler:spec asks which road once
 # it has set `Status: Approved`, and the "graph" answer runs this — so the

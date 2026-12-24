@@ -5,11 +5,429 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-
 ## [Unreleased]
+
+## [0.12.0] - 2026-12-22
+
+A pull request can now be gated on the functions it edits, with `--base` and
+`--fail-changed`, and no stored baseline. `--coverage-plan` tells beforehand
+whether a coverage run can change that verdict. In the GitHub Action,
+`fail-changed: true` does both, and skips the tests under coverage when they
+cannot matter. The release uses `cargo-crap-core` 0.4.0.
 
 ### Added
 
+- `--base <REV>` compares the working tree with the merge base of `REV` and
+  `HEAD` and reports the functions whose own lines changed. `--fail-changed`,
+  or `fail-changed = true` in the config, exits 1 when one of them scores
+  above `--threshold`. No stored baseline is needed. The JSON envelopes gain
+  an optional `changed` object, described by `schemas/changed-v1.json`. See
+  the [changed-function gate](docs/guides/changed-gate.md)
+  ([#205](https://github.com/minikin/cargo-crap/issues/205)).
+- `--coverage-plan` with `--base` reports whether a coverage run can change
+  the verdict of `--fail-changed`, from complexity alone. It exits 0 only when
+  every touched function passes whatever its coverage, so a script can skip
+  the instrumented test run. `--format json` follows
+  `schemas/coverage-plan-v1.json`. Its entries also say whether a function is
+  `new` or `edited` and give its complexity at the merge base.
+- The GitHub Action takes `fail-changed: true`, which gates the functions a
+  pull request edits. It runs the tests at most once, and not at all when
+  coverage cannot change a passing verdict. It takes the place of the
+  regression gate unless `fail-regression: true` is set too. New outputs:
+  `changed` and `coverage`. See
+  [the guide](docs/guides/github-action.md#gating-only-the-changed-functions).
+- `--agent-guide` prints the
+  [guide for coding agents](docs/agent-guide.md) that matches the installed
+  version. The README has a prompt that points an agent at it.
+- `complexity::walk_tree` returns the walked and unparsable files with the
+  functions, and `merge::score_functions` returns one scored slot per input
+  function, in input order.
+
+### Fixed
+
+- The GitHub Action installs on Windows runner images without `unzip`. It
+  fell back to Git Bash's GNU `tar`, which cannot read a zip, and now uses
+  the `tar` Windows ships.
+
+### Security
+
+- `serde_json` is 1.0.157, which fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650
+  and RUSTSEC-2026-0659.
+
+## [0.11.0] - 2026-12-05
+
+Functions whose spans contain no LCOV `DA` records, such as `#[cfg]`-disabled
+code or `#[coverage(off)]` functions, now follow `--missing` instead of
+reporting `100.0%` coverage. `FileCoverage::coverage_in_span` returns
+`Option<f64>` in `cargo-crap-core` 0.3.0, and LCOV parsing saturates repeated
+hit counts at `u64::MAX`. CLI and effective config validation now reject
+non-finite numeric settings, the Markdown and PR-comment renderers escape pipes,
+backticks, and newlines, and `SourceLinks` percent-encodes reserved commit-ref
+characters.
+
+### Added
+
+- `duplicates::triage::run_with` takes a prebuilt `SharedLines` index, and
+  `duplicates::extract::function_spans` returns each function's lines and
+  columns. `triage::run` keeps its two-argument form and builds the index
+  from the files the pairs reference.
+
+### Changed
+
+- **Breaking library API.** `FileCoverage::coverage_in_span` now returns
+  `Option<f64>` (`None` when no `DA` records fall inside the span, or when
+  `start > end` or `start > u32::MAX`). Both `coverage_in_span` and
+  `uncovered_ranges_in_span` clamp oversized `end` bounds to `u32::MAX`. Bumped
+  `cargo-crap-core` to `0.3.0`.
+- Reports written to stdout are buffered, as `--output` already was, so a
+  pretty JSON report no longer costs one write per line. A 533 KB report
+  redirected to a file went from 77.5 ms to 11.4 ms.
+  `--print-signal-regressions` now ends its count with a newline and flushes
+  it, so a closed stdout exits 2 instead of losing the count.
+- `--duplicates` skips a pair whose size ratio is below `--dup-threshold`
+  before intersecting the two fingerprint sets, since the similarity cannot
+  exceed that ratio. The pairs reported are unchanged.
+
+### Fixed
+
+- Functions with no LCOV `DA` records in their span (`#[cfg]`-disabled targets
+  or features, `#[coverage(off)]`, or spans skipped by the coverage tool) now
+  have missing coverage and follow `--missing`, even when their file matches an
+  LCOV `SF` record. Previously they reported `100.0%` coverage (spec 62,
+  [#173](https://github.com/minikin/cargo-crap/issues/173)). Under the default
+  `--missing pessimistic` policy, complex uninstrumented functions now score
+  `CC² + CC` and can trip `--fail-above` unless omitted with `--missing skip`
+  or covered by a merged multi-target LCOV report. Against a baseline recorded
+  before this fix, such functions report `Regressed` when the rise exceeds
+  `--epsilon`, or appear in `removed` under `--missing skip`, until the
+  baseline is refreshed.
+- `parse_lcov` and `parse_lcov_with` now saturate repeated `DA` hit counts at
+  `u64::MAX` instead of panicking in debug builds or wrapping a covered line to
+  zero in release builds, matching `FileCoverage::merge_from`.
+- Reject non-finite (`NaN`, `inf`, `-inf`) CLI flags (`--threshold`, `--min`,
+  `--epsilon`, `--dup-threshold`) and effective config values (`threshold`,
+  `min`, `epsilon`) instead of letting `NaN` or `inf` disable `--fail-above`
+  and `--fail-regression` gates. Direct callers of the `github` renderer also
+  skip annotations when given a `NaN` threshold.
+- Escape pipes, backticks, and newlines in Markdown and PR-comment table cells,
+  percent-encode reserved characters in `SourceLinks` commit refs, and avoid
+  panicking on caller-built `DeltaEntry` rows with `delta: None`.
+- The complexity pass and duplicate detection now skip an inline module gated
+  by a `test` term inside `all(...)`, nested to any depth, as in
+  `#[cfg(all(test, feature = "integration"))]`, and a file whose inner
+  attribute requires `test` the same way, such as
+  `#![cfg(all(test, feature = "integration"))]`. The gate may use a trailing
+  comma or raw identifiers (`r#test`). Previously such code was scored as
+  production code, and its functions read as uncovered when coverage ran
+  without the extra condition enabled. `#[cfg(test)]` on a single function or
+  `impl` is still scored, and so is the file behind an out-of-line
+  `#[cfg(test)] mod name;` declaration.
+- `--duplicates` triage no longer reuses one cached verdict for different
+  pairs whose functions share lines with other functions. A function's
+  source is sent as whole lines, so pairs `(a, b)` and `(x, y)` defined on
+  the same lines of two files sent identical excerpts and got one cache key,
+  though the requests named different functions. When either side shares a
+  line with another function in its file, the key now also covers both
+  names and the columns where each function starts and ends in its excerpt.
+  Pairs that still match in all of these send the model the same code and
+  share a verdict. Every other key is unchanged, so existing cached verdicts
+  stay valid (spec 30,
+  [#180](https://github.com/minikin/cargo-crap/issues/180)).
+
+## [0.10.0] - 2026-11-25
+
+With structural signals enabled, `cargo crap --baseline` reports where
+nesting or other gated signals increased, even when the CRAP score stayed
+the same. Use `--all-rows` to save a baseline that includes every function
+regardless of display limits. The GitHub Action scores the base commit in
+a separate worktree and reports the number of signal regressions.
+`cargo-crap-core` 0.2.0 now provides the scoring and reporting code that
+cargo-crap shares with the JavaScript and TypeScript analyzer, `crapts`.
+
+### Added
+
+- `crapts --duplicates` finds matching JavaScript and TypeScript functions
+  without a coverage file. A saved JSON baseline identifies new and grown
+  groups. Release binaries and the npm launcher include TypeSafe and OpenAI
+  triage with cached verdicts and a per-run request budget.
+- Enable structural signals in `.crapts.toml` to compare JS and TS functions
+  against a saved baseline.
+- `cargo_crap_core::run::PreparedReport` lets a front end render several
+  layouts with the same selection, comparison and gate verdict. Sections can
+  implement `Section::write_pr_comment` to fit a row limit.
+- Added `crapts::coverage::Coverage::unit(&self) -> CoverageUnit` (additive,
+  non-breaking) so callers can inspect the measured coverage unit before
+  source parsing and attribution. `--baseline` is now active in the `crapts`
+  CLI.
+- Added original-string path matching, UTF-16-ordered stray-file examples and
+  strict LCOV reading to cargo-crap-core and its cargo-crap re-exports. The
+  crapts library now reads Istanbul and LCOV reports and returns scored rows,
+  observation counts and diagnostics. The new required `crapts::Row::is_arrow`
+  field identifies arrow functions. Set it in row literals and add it or `..` to
+  exhaustive patterns.
+- The language-neutral modules live in the new `cargo-crap-core` 0.2.0
+  library, with their existing public items: `score`, `entry`, `paths`,
+  `coverage`, `signals::{model, config}`,
+  `duplicates::{model, compare, group, novelty, verdict}`, `delta`,
+  `report`, `filter`, `gate`, `run` and `policy`. A front end that already
+  has scored rows can render a report and get a gate verdict without
+  linking `syn` (spec 49). cargo-crap re-exports `score`, `entry`, `paths`,
+  `coverage`, `delta`, `report`, `filter`, `gate`, `run` and `policy` from
+  its crate root, `signals::{model, config}` and the core's signal names
+  (`Limits`, `Measured`, `Signal`, `SignalSettings`, `Signals`, `Spans`)
+  beside `signals::compute`, and the five duplicate modules beside `duplicates::{extract, fingerprint,
+  normalize, scan, triage}`. Every existing `cargo_crap::` path still
+  resolves to the same type, so a row, tool or policy value passes between
+  the two crates' APIs without conversion. No item's visibility was
+  widened. The release workflow publishes `cargo-crap-core` before
+  cargo-crap, which depends on that exact version.
+- Library callers can use `run::run` to write and flush a report and
+  receive its `gate::GateOutcome`. The `filter` module selects report
+  rows, and `policy` lets each tool choose its summary formats and
+  which rows count toward the threshold gate. Use `Population::All` to
+  count every eligible row, including rows hidden by the display limits.
+  Cargo-crap uses `Population::Shown` to count the displayed rows.
+- Structural maintainability signals (spec 43), opt-in with
+  `[signals] enabled = true`. Each function gets `nesting`, `lines`,
+  `bumps`, `bool_ops`, `stubs` and `panics`, measured in the same pass
+  as cyclomatic complexity; CRAP scores do not change. With
+  `--baseline`, a rise in a gated signal (`nesting`, `bumps`,
+  `bool_ops`, `stubs` by default; `[signals] gate` changes the set)
+  fails `--fail-regression`, a new function fails on any gated stub or
+  panic site and on any `[signals.limits]` ceiling it exceeds, and each
+  finding carries a reason: old and new value, line spans and a
+  suggested action. Reasons appear in the JSON delta (`reasons`,
+  `baseline_signals`), a "Harder to maintain" section in the human,
+  markdown and PR-comment output, and GitHub annotations. A baseline
+  recorded without signals warns and compares none. The repository's
+  own gate now runs with signals on. The complexity cache moves to
+  format 2, so the first run after upgrading re-analyses every file.
+- `--all-rows` clears `--top` and `--min`, from the flags and from
+  `.cargo-crap.toml`, for a JSON baseline that has to hold every function.
+- The GitHub Action's `signal-regressions` output counts the gated
+  structural signals that rose over every function. It is empty when
+  either side was measured without `[signals]`.
+
+### Changed
+
+- **Breaking library API.** Construct `QuestionSet` with `QuestionSet::new`.
+  Its fields are private. Providers can read the questions through `kind()`,
+  `worth()` and `divergence()`.
+- **Breaking library API.** `CoverageKind` is now `#[non_exhaustive]` and
+  includes `Unmeasured`. Add a wildcard arm to downstream matches.
+- **Breaking library API.** Set `RenderExtras::duplicate_context`,
+  `RenderExtras::duplicate_row_limit` and `RenderOptions::duplicate_row_limit`
+  to `None` in full literals to keep the default rendering.
+- **Breaking crapts library API.** Supply `crapts::Row::excerpt_regions` in
+  row literals and `duplicates` in `crapts::config::Config` literals.
+  Printed settings now include `settings.duplicates`. The `crapts::duplicates`
+  module exposes the structural scan.
+- **Breaking (crapts library):** `crapts::Row` gains `fingerprint: crapts::fingerprint::Fingerprint`.
+  Set it in row literals or use `..` in exhaustive patterns. crapts JSON rows
+  now carry `fingerprint`, and `crapts --base <rev>` with `--fail-changed`
+  gates the functions a change adds or edits. `cargo-crap-core` adds the
+  `git` module. cargo-crap output is unchanged.
+- crapts PR comments now fit GitHub's limit of 65,536 UTF-16 code units. A
+  longer body is written with the core report in its summary form, then with
+  fewer duplicate rows and then fewer changed rows. If the smallest body
+  exceeds the limit, the command exits 2 before opening the output.
+- `crapts::Row::measured` holds the six signal counts and their source ranges.
+  Set it in row literals and add it or `..` to exhaustive patterns.
+- Set `Policy::signal_slice_hint` to the text shown when display limits hide
+  a gated signal, or to `None` to omit the hint.
+- **Breaking library API.** Core `Policy` literals gain `notice_spacing`.
+  Set it to `NoticeSpacing::Separated` to keep the blank line between a
+  Markdown or pr-comment marker and the notices after it. crapts uses
+  `NoticeSpacing::Adjacent`, which puts the first notice on line 2.
+- **Breaking library API.** Core `Policy` literals gain `signal_detail_hint`.
+  Set it to `Some("run without --summary for the reasons")` to keep the
+  cargo-crap hint, or `None` to omit it. In full `Settings` and `RenderOptions`
+  literals set `pr_comment_marker: None` and `repo_prefix: None` for the
+  previous behavior. `RenderOptions::new` already supplies these defaults.
+  Core adds `config::find_upwards` and `AllowSet::compile_with_bases`.
+  Existing `AllowSet::compile` calls continue to work. In the crapts library,
+  supply each discovery exclusion's pattern, origin and base directory.
+  Cargo-crap CLI behavior is unchanged.
+
+- **BREAKING (library API):** `run::run` takes a sections slice between the
+  prepared baseline and extras. Cargo-crap callers pass `&[]`. Add
+  `coverage_kind: None` and `notices: &[]` to existing `Analysis` literals
+  and `fail_sections: false` to `Settings`. `GateOutcome.section_failures`
+  reports the supplied sections' failure count, including when gating is off.
+  The cargo-crap baseline loaders now reject a top-level `name_scheme`. To
+  load a crapts report with its measured coverage unit, use
+  `delta::load_crapts_baseline` followed by `BaselineFilter::prepare_crapts`.
+
+- **BREAKING (library API):** A `report::Tool` literal must supply its
+  report and gate policy. Add `policy: cargo_crap::tool::CARGO_CRAP_POLICY`
+  to retain cargo-crap's behavior (spec 47).
+
+- **BREAKING (library API):** reports take their branding from a
+  `report::Tool` value: its name, version, URLs, PR-comment marker and
+  baseline hint (spec 46). cargo-crap's own value is
+  `cargo_crap::tool::CARGO_CRAP`. `RenderOptions` gains `tool` and has no
+  `Default`: build it with `RenderOptions::new(&CARGO_CRAP)`.
+  `delta::load_baseline` and `delta::load_baseline_with_weight` take the
+  `Tool` as a second argument. `report::SCHEMA_VERSION`,
+  `report::REPORT_SCHEMA_URL` and `report::DELTA_SCHEMA_URL` are gone: read
+  `CARGO_CRAP.version` and `CARGO_CRAP.schemas`. The CLI and its output do
+  not change.
+  `merge::CrapEntry` gains an optional `fingerprint` and implements
+  `Default`. Add `fingerprint: None` to exhaustive literals or end them
+  with `..Default::default()`. Name the field in exhaustive patterns or
+  end them with `..`. `coverage::FileCoverage` implements `PartialEq` and
+  `Eq` so callers can compare per-file hit maps.
+
+### Fixed
+
+- The cargo-crap and crapts Markdown and PR-comment headlines count gated
+  structural regressions across all eligible functions. When `--top` or
+  `--min` hides a reason, the report gives the command to see it.
+- A crapts delta whose magnitude is too large to round to six decimals keeps
+  its value instead of serializing as `null`, so the report still matches
+  `delta-v1.json` and reloads as a baseline.
+- A delta run with `--duplicates` pairs a function with its baseline
+  record when the two runs see the file under different roots: an
+  absolute baseline from another checkout, `./src/a.rs` against
+  `/app/src/a.rs`, or another `--path` spelling. Same-named functions,
+  such as two copies of `dup`, used to be reported as new duplicates;
+  now a function pairs with the same-named one whose file shares the
+  longest path suffix, as the CRAP delta already did (spec 21). This
+  narrows the 0.9.0 migration note: an absolute baseline from another
+  checkout no longer needs re-recording for the duplicate comparison,
+  only for the baseline exclude filter and `-p` scoping, which still
+  expect one root (spec 42).
+- The GitHub Action records every function on the base commit, so a `top`
+  or `min` in `.cargo-crap.toml` or `args` can no longer turn a regression
+  into a new function and pass the gate. A `version` without `--all-rows`
+  fails the step when the config sets either (checked with Python 3.11+
+  `tomllib`), and an inherited config above the Git root fails with a
+  prompt to pass `baseline`.
+- The GitHub Action scores the base commit in a worktree of its own and
+  never changes the checkout: the branch, the index and untracked files
+  stay as the job left them.
+- A gate set in `.cargo-crap.toml` or in `args` no longer stops the GitHub
+  Action before the summary, the outputs and the comment. `--fail-above`
+  in `args` beside `fail-above: true` no longer fails as a repeated flag.
+- The GitHub Action refuses the flags it sets itself in `args`, keeps
+  `--summary` and `--show-unchanged` to the report, so `crappy` is counted
+  with `--summary`, and refuses a multi-line `comment-marker` or one with
+  surrounding spaces.
+- The GitHub Action updates only a comment the token's own account wrote,
+  fails delivery on HTTP 401 (matching `crapts`), fits the comment to
+  GitHub's limit, and warns on a 422. A custom marker replaces the default
+  one instead of adding a second marker line.
+- `cargo-crap` adds hidden `--print-signal-regressions` so the Rust GitHub
+  Action exports the post-filter signal regression count across all
+  eligible rows without altering JSON report snapshots.
+- The GitHub Action unsets provider keys for coverage runs, the project's
+  build scripts and tests, and every cargo-crap run but the report.
+- The GitHub Action copies `binary` under the name `cargo-crap`, so a
+  renamed binary runs and a sibling named `cargo-crap` does not, and
+  percent-encodes the working directory in source links.
+- A cargo-crap release candidate is a GitHub prerelease and never becomes
+  the latest release. The tag check also compares `action.yml`'s default
+  version with the tag.
+
+
+## [0.9.0] - 2026-10-17
+
+In a Cargo workspace, `exclude` globs now also match paths relative to the
+workspace root, so `exclude = ["agent/**"]` in a root `.cargo-crap.toml`
+drops a whole member, and a command-line `--exclude` that matches no file
+says so instead of silently doing nothing. Reports in `--workspace` and
+`-p` mode write paths relative to the workspace root in every format
+rather than the runner's absolute checkout path. JSON and SARIF paths
+change form, so consumers that parse them, and library consumers of
+`RenderOptions` and `complexity::analyze_tree_cached`, need to read
+Changed and the migration note below.
+
+### Added
+
+- An `--exclude` glob that excludes no file prints a warning naming the
+  base globs are matched against. Config `exclude` globs and the default
+  exclusions never warn, and the exit code does not change (spec 40).
+
+### Changed
+
+- In `--workspace` and `-p` mode, `exclude` and `--exclude` globs also
+  match a file's path below the workspace root, so `exclude = ["agent/**"]`
+  in a root `.cargo-crap.toml` drops that member. Member-relative globs
+  such as `src/generated/**` work as before, and the default exclusions
+  still match below each member only. The duplicate scan and the baseline
+  filter follow the same rule (spec 40).
+- In `--workspace` and `-p` mode, reports write paths relative to the
+  workspace root instead of absolute: the human table, markdown, the PR
+  comment, both duplicate sections, JSON (`file`, `previous_file`,
+  `duplicates[].first_file` / `second_file`, duplicate group members and
+  the analyzed-file examples under `diagnostics`) and SARIF `uri`. A
+  member outside the workspace root keeps its absolute path, single-path
+  mode is unchanged, and link URLs and GitHub annotations are as before.
+  A workspace-mode `--baseline` reads relative paths against the
+  workspace root, so a baseline compares cleanly across checkouts, and an
+  absolute baseline from an earlier version still compares cleanly in the
+  checkout that recorded it (spec 41).
+- **BREAKING (library API):** `RenderOptions` gains `workspace_root`, and
+  `SourceLinks::with_workspace_root` is new (spec 41).
+- **BREAKING (library API):** `complexity::analyze_tree_cached` takes a
+  `complexity::ExcludeMatcher` and returns `CachedAnalysis` directly.
+  `ExcludeMatcher`, `Exclusion`, `complexity::rust_files_matching`,
+  `complexity::analyze_tree_matching` and `duplicates::scan::scan_matching`
+  are new; the `&[S]` entry points are unchanged (spec 40).
+
+### Migrating from 0.8.x
+
+- An absolute baseline recorded by 0.8.x still compares cleanly only in
+  the checkout that recorded it. To compare across checkouts (CI against a
+  developer machine, or two worktrees), re-record the baseline with 0.9.0:
+  its paths are relative to the workspace root and resolve anywhere.
+- Absolute paths in `exclude` / `--exclude` globs are not supported. Write
+  them relative to the workspace root (`agent/**`) or to each member
+  (`src/generated/**`); a command-line glob that matches nothing now warns.
+- Tools that read `file` (or `uri`) from workspace-mode JSON or SARIF as an
+  absolute path must join it to the workspace root first. Single-path runs
+  are unchanged.
+
+### Internal
+
+- A colour test switched the process-wide colour flag while the human
+  width property ran beside it under `cargo test`, failing it at random.
+  Tests now switch colour on their own thread only.
+
+
+## [0.8.0] - 2026-10-14
+
+`--duplicates` reports functions that all resemble each other as one
+group instead of every pair between them, and triage asks one request per
+group: thirty copies of one function are one candidate and one paid
+request, not 435. On a delta run the PR comment lists only the duplicates
+the change made, and `max-requests` caps the paid requests one run may
+send. A GitHub Action, `uses: minikin/cargo-crap@v1`, scores a crate,
+compares a pull request with its base, comments and gates in one step. The
+PR comment keeps the file name in a location when every row is in one
+file. Library consumers of `RenderOptions`, `duplicates::triage::run` and
+`report::json::Envelope` need changes (see Changed).
+
+### Added
+
+- A GitHub Action, `uses: minikin/cargo-crap@v1`: it installs a released
+  cargo-crap, runs the tests under `cargo llvm-cov` and scores the crate.
+  On a pull request it scores the base commit in the same job, posts or
+  updates the sticky comment and fails on a regression. A fork's pull
+  request gets the report in the job summary instead. Each downloaded
+  archive is checked against the release's `SHA256SUMS`, which every
+  release now carries. Linux, macOS and Windows runners. See
+  [GitHub Action](docs/guides/github-action.md)
+  (spec 39).
+- `[duplicates.triage] max-requests` caps the candidates one run asks the
+  model about. Cached verdicts are free, the budget goes to the most
+  similar candidates first, and the rest print untriaged, with one
+  warning, a line under the human, markdown and pr-comment output, and an
+  `untriaged_groups` count in JSON. `max-requests = 0`
+  asks nothing and needs no API key. Without `max-requests` there is no
+  limit. See
+  [Capping the requests](docs/guides/triage.md#capping-the-requests)
+  (spec 38).
 - A delta run with `--duplicates`, against a baseline recorded with
   `--duplicates`, shows only the duplicate candidates the change made in
   markdown and the PR comment: new ones, and groups that gained members,
@@ -21,44 +439,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one warning. See
   [On a delta run](docs/reference/output-formats.md#on-a-delta-run)
   (spec 37).
-
-### Changed
-
-- On such a delta run triage asks only about the candidates it shows, so
-  an unchanged candidate is not paid for on every pull request (spec 37).
-- A triaged markdown or pr-comment table gives a candidate without a
-  verdict empty verdict cells instead of dropping every verdict (spec 37).
-- `delta-v2.json` accepts `status` and `grown_from` on a duplicate group,
-  through the new `DeltaDuplicateGroup` definition in
-  `duplicates-v1.json`. A validator holding an older copy of the schema
-  rejects them.
-- **BREAKING (library API):** `RenderOptions::triage` holds one
-  `Option<Assessment>` per group, `None` for a group triage was not asked
-  about, `duplicates::render_grouped` takes the same, and
-  `RenderOptions::pair_triage` returns one per pair. `RenderOptions`
-  gains `novelty` and `delta::Baseline` gains `duplicate_groups`.
-  `duplicates::novelty` (`compare`, `Comparison`, `Novelty`) is new.
-
-
-## [0.8.0] - 2026-10-13
-
-`--duplicates` reports functions that all resemble each other as one
-group instead of every pair between them, and triage asks one request per
-group: thirty copies of one function are one candidate and one paid
-request, not 435. A project with only pairs sees no change outside JSON,
-which gains `duplicate_groups`. The PR comment keeps the file name in a
-location when every row is in one file. Library consumers of
-`RenderOptions` need changes (see Changed).
-
-### Added
-
 - `--format json` carries `duplicate_groups` beside `duplicates` on
   `--duplicates` runs: one entry per candidate, groups of two included,
   each with its members, its weakest score and, with triage on, its
   verdict. The duplicate definitions both schemas share moved to
-  `schemas/duplicates-v1.json`. A validator that does not follow
-  references needs that file beside `report-v1.json` or `delta-v2.json`.
-  See [JSON output schema](docs/reference/json.md) (spec 36).
+  `schemas/duplicates-v1.json`. To validate offline, register it under
+  its published URL. See [JSON output schema](docs/reference/json.md)
+  (spec 36).
 
 ### Changed
 
@@ -79,6 +466,29 @@ location when every row is in one file. Library consumers of
   `duplicates::group` (`DuplicateGroup`, `group_pairs`, `pair_groups`),
   `RenderOptions::duplicate_groups`, `RenderOptions::pair_triage` and
   `report::duplicates::render_grouped` are new.
+- On a delta run against a baseline recorded with `--duplicates`, triage
+  asks only about the new and grown candidates, so an unchanged candidate
+  is not paid for on every pull request (spec 37).
+- A triaged markdown or pr-comment table gives a candidate without a
+  verdict empty verdict cells instead of dropping every verdict (spec 37).
+- `delta-v2.json` accepts `status` and `grown_from` on a duplicate group,
+  through the new `DeltaDuplicateGroup` definition in
+  `duplicates-v1.json`. A validator holding an older copy of the schema
+  rejects them.
+- **BREAKING (library API):** `RenderOptions::triage` holds one
+  `Option<Assessment>` per group, `None` for a group triage was not asked
+  about, `duplicates::render_grouped` takes the same, and
+  `RenderOptions::pair_triage` returns one per pair. `RenderOptions`
+  gains `novelty` and `delta::Baseline` gains `duplicate_groups`.
+  `duplicates::novelty` (`compare`, `Comparison`, `Novelty`) is new.
+- **BREAKING (library API):** `duplicates::triage::run` returns `Triaged`,
+  one optional verdict per pair and the number the budget skipped.
+  `config::TriageConfig` and `triage::Settings` gain `max_requests`,
+  `RenderOptions` gains `untriaged`, `report::json::Envelope` gains
+  `untriaged_groups`, and `duplicates::triage::budget` (`plan`, `Plan`,
+  `warning`) is new (spec 38).
+- `report-v1.json` and `delta-v2.json` accept `untriaged_groups`. A
+  validator holding an older copy of either schema rejects it.
 
 ### Fixed
 
@@ -848,7 +1258,11 @@ output points at v2.
 
 <!-- Version links -->
 
-[Unreleased]: https://github.com/minikin/cargo-crap/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/minikin/cargo-crap/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/minikin/cargo-crap/compare/v0.11.0...v0.12.0
+[0.11.0]: https://github.com/minikin/cargo-crap/compare/v0.10.0...v0.11.0
+[0.10.0]: https://github.com/minikin/cargo-crap/compare/v0.9.0...v0.10.0
+[0.9.0]: https://github.com/minikin/cargo-crap/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/minikin/cargo-crap/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/minikin/cargo-crap/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/minikin/cargo-crap/compare/v0.6.0...v0.6.1

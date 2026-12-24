@@ -1,4 +1,7 @@
-# cargo-crap
+# cargo-crap and crapts
+
+The CRAP metric for Rust (`cargo-crap`) and for TypeScript and JavaScript
+(`crapts`).
 
 <p align="center">
   <a href="https://crates.io/crates/cargo-crap"><img src="https://github.com/minikin/cargo-crap/raw/badges/crates.svg" alt="crates.io version"></a>
@@ -11,7 +14,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/minikin/cargo-crap/main/docs/assets/hero-dark.webp">
-    <img src="https://raw.githubusercontent.com/minikin/cargo-crap/main/docs/assets/hero-light.webp" alt="cargo-crap output on a demo crate: the CRAP table in a terminal, a pull request comment with a regression and duplicate pairs triaged by OpenAI, and a diff annotation on the regressed function">
+    <img src="https://raw.githubusercontent.com/minikin/cargo-crap/main/docs/assets/hero-light.webp" alt="cargo-crap and crapts on a demo shop: the CRAP table for a Rust crate in a terminal, a crapts pull request comment failing a changed TypeScript function, the diff annotation on that function, and Rust duplicate pairs triaged by OpenAI">
   </picture>
 </p>
 
@@ -21,12 +24,21 @@
   <a href="https://www.youtube.com/watch?v=XuMR1pgc6pc"><picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/minikin/cargo-crap/raw/HEAD/docs/assets/link-talk-youtube-dark.svg?sanitize=true"><img alt="Talk on YouTube: Your AI Code Might Be CRAP! (Here's How To Fix It)" src="docs/assets/link-talk-youtube.svg"></picture></a>
 </p>
 
-cargo-crap finds the Rust functions that are both complex and untested: the
-ones where a change is most likely to break something without a test
-failing. It parses your source with `syn`, reads the LCOV file your coverage
-tool already writes, and gives every function a CRAP score. Run it locally to
-see where tests are missing, or in CI to fail a build when a score crosses
-the threshold or goes up.
+cargo-crap and crapts find the functions that are both complex and
+untested: the ones where a change is most likely to break something without
+a test failing. `cargo-crap` scores Rust, parsed with `syn`.
+[`crapts`](#crapts-for-typescript) scores TypeScript and JavaScript, parsed
+with `oxc`. Run either locally to see where tests are missing, or in CI to
+fail a build when a score crosses the threshold or goes up.
+
+| | Rust | TypeScript and JavaScript |
+|---|---|---|
+| Tool | `cargo-crap` | `crapts` |
+| Coverage input | LCOV | LCOV or Istanbul JSON |
+| Run | `cargo crap --lcov lcov.info` | `crapts --coverage coverage/lcov.info` |
+| Pull request gate | a saved baseline, or `--base` with none | a saved baseline, or `--base` with none |
+| Structural signals | yes | yes |
+| Duplicates and triage | yes | yes |
 
 ```text
 CRAP(m) = comp(m)² × (1 − cov(m)/100)³ + comp(m)
@@ -37,6 +49,21 @@ coverage in percent. A function with CC 12 and no tests scores 156. Cover
 every line and it scores 12, its complexity. Savoia and Evans introduced the
 metric in 2007. [The CRAP metric](docs/explanation/crap-metric.md) covers the
 formula's properties and history.
+
+## Give this to your coding agent
+
+Copy this prompt, and replace the last line with your task:
+
+```text
+Use cargo-crap (Rust) or crapts (TypeScript and JavaScript) in this project.
+First read this guide and follow it:
+https://raw.githubusercontent.com/minikin/cargo-crap/main/docs/agent-guide.md
+Ask me before you add a gate to CI, change a threshold, or exclude any code.
+My task: find the riskiest untested function here and add real tests for it.
+```
+
+You still have to review the tests it writes and decide whether a score may block a merge.
+Since 0.12.0, `cargo crap --agent-guide` prints the same guide offline.
 
 ## Install
 
@@ -49,7 +76,18 @@ On Arch Linux, `paru -S cargo-crap`. [Install](docs/install.md) has the
 download commands for the release archives on Linux and macOS, and the
 Windows steps.
 
+crapts ships as an npm package with a prebuilt binary:
+
+```bash
+npm install -D @minikin_/crapts
+```
+
+[Installing crapts](docs/crapts/install.md#npm) also covers `cargo binstall`
+and source builds.
+
 ## Quick start
+
+### cargo-crap for Rust
 
 cargo-crap does not run your tests. It reads the LCOV file a coverage tool
 writes, usually `cargo-llvm-cov` (`cargo tarpaulin` works too):
@@ -78,6 +116,42 @@ In a workspace, add `--workspace` to the `cargo llvm-cov` and `cargo crap`
 commands. [Getting started](docs/getting-started.md) has more, including
 `--summary` and `-p`.
 
+### crapts for TypeScript
+
+crapts brings the same score to JavaScript and TypeScript. It does not run
+your tests either: it reads the LCOV or Istanbul coverage that Vitest, Jest,
+nyc or c8 writes, and shares cargo-crap's report formats and baseline gate.
+The npm package needs no install step:
+
+```bash
+npx @minikin_/crapts
+```
+
+Without arguments it exits 2. To score with coverage, pass the LCOV file.
+
+```bash
+npx @minikin_/crapts --coverage coverage/lcov.info
+```
+
+On a branch, it also gates the functions the branch changed against `main`,
+with no saved baseline:
+
+```bash
+npx @minikin_/crapts --coverage coverage/lcov.info --base main --fail-changed
+```
+
+It exits 1 when the branch adds a function above the threshold or makes one
+above it more complex. With `fail-changed-over = true` in `.crapts.toml`, it
+also exits 1 for any edited function above the threshold. [The changed-function
+gate](docs/crapts/guides/changed-gate.md) explains how functions are paired.
+Run `npx @minikin_/crapts --duplicates` for a coverage-free scan. The
+[duplicate guide](docs/crapts/guides/duplicates.md) shows how to compare a
+branch with a saved report and budget TypeSafe or OpenAI requests.
+
+[Install options](docs/crapts/install.md) cover npm, `cargo binstall` and
+source builds. The [crapts documentation](docs/crapts/README.md) has the
+guides and the reference.
+
 ## Reading the report
 
 Rows are sorted worst first. `✗` marks a score above `--threshold`, `▲` a
@@ -101,11 +175,7 @@ branch.
 
 ## Add it to CI
 
-The exit code carries the verdict: 0 when no gate tripped, 1 when
-`--fail-above` or `--fail-regression` tripped, 2 when the run itself failed
-(see [Exit codes](docs/reference/exit-codes.md)). This workflow runs on every
-push to `main` and every pull request, and fails when a function scores above
-the default threshold of 30:
+On GitHub, one step does it, since 0.8.0:
 
 ```yaml
 # .github/workflows/crap.yml
@@ -116,38 +186,100 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+  pull-requests: write
+
 jobs:
   crap:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: llvm-tools-preview
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-llvm-cov,cargo-crap
-      - run: cargo llvm-cov --lcov --output-path lcov.info
-      - run: cargo crap --lcov lcov.info --fail-above
+      - uses: minikin/cargo-crap@v1
 ```
 
-`taiki-e/install-action` downloads the release binaries of `cargo-llvm-cov`
-and `cargo-crap`, so neither is built from source.
+On a pull request it scores the base commit in the same job, posts the
+delta as a comment, and fails when a function's score rose. On a push it
+writes the report to the job summary. See [GitHub Action](docs/guides/github-action.md)
+for its inputs, and [#119](https://github.com/minikin/cargo-crap/pull/119)
+for it live on the hero's demo crate, duplicates triaged by OpenAI included.
 
-On a codebase that already has functions above 30, that gate fails every pull
-request until they are fixed. The [regression gate](docs/guides/regression-gate.md)
-compares against a saved baseline instead and fails only when a score goes
-up. A function added since the baseline is reported as `New` and does not
-trip it, so add `--fail-above` once the old offenders are gone.
+Elsewhere, the exit code carries the verdict: 0 when no gate tripped, 1 when
+`--fail-above`, `--fail-regression` or `--fail-changed` tripped, 2 when the run itself failed
+(see [Exit codes](docs/reference/exit-codes.md)).
+[Integrating with CI](docs/guides/ci.md) shows the commands, the
+[regression gate](docs/guides/regression-gate.md) compares against a saved
+baseline, the [changed-function gate](docs/guides/changed-gate.md) needs none, and SARIF upload for GitHub Code Scanning is there too.
 
-[Integrating with CI](docs/guides/ci.md) also covers SARIF upload for GitHub
-Code Scanning, and the [PR comment bot](docs/guides/pr-comment.md) posts the
-delta as a pull-request comment. [#119](https://github.com/minikin/cargo-crap/pull/119)
-shows it live on the hero's demo crate, duplicates triaged by OpenAI included.
+For TypeScript and JavaScript, the GitHub step is
+`minikin/cargo-crap/actions/crapts@crapts-v1`. It installs crapts from npm and
+gates the pull request's changed functions. Its scripts need Node.js 24 or
+later, so run `actions/setup-node` with `node-version: 24` before it. See its
+[GitHub Action guide](docs/crapts/guides/github-action.md). A repository with
+both languages runs both Actions in one workflow, and each posts its own
+comment.
+
+### Faster pull requests
+
+*Since 0.12.0.* Often coverage cannot change the result: a simple function
+passes even with no tests at all. For a function of complexity `c`, the score
+is lowest at 100% coverage, where it is `c`, and highest at 0%, where it is
+`c² + c`. At the default threshold of 30:
+
+| Complexity | Score at 100% coverage | Score at 0% coverage | Result |
+|---:|---:|---:|---|
+| 1 to 5 | 1 to 5 | 2 to 30 | always passes |
+| 6 to 30 | 6 to 30 | 42 to 930 | coverage decides |
+| 31 or more | 31 or more | 992 or more | always fails |
+
+Complexity comes from the source alone, so cargo-crap needs no build and no
+tests to know it. It looks at the functions a pull request adds or edits, in a
+fraction of a second. When all of them always pass, CI skips the coverage run.
+[The math behind it](docs/explanation/skipping-coverage.md) goes step by step.
+
+Measured on merged pull requests of ten projects, with the CRAP threshold at
+30, the default, and the dependencies already built:
+
+<!-- bench:summary -->
+
+| Project | Pull requests that skip coverage | Coverage step before | When skipped | Saved if the tests must run in its place |
+|---|---:|---:|---:|---:|
+| itertools | 87% | 22 s | 0.1 s | 14% |
+| tokio | 82% | 117 s | 0.3 s | 11% |
+| rayon | 77% | 205 s | 0.1 s | 61% |
+| axum | 67% | 26 s | 0.1 s | 6% |
+| fd | 62% | 3.1 s | 0.1 s | 8% |
+| clap | 52% | 52 s | 0.1 s | 3% |
+| ripgrep | 51% | 11 s | 0.1 s | 5% |
+| hyper | 40% | 32 s | 0.1 s | 2% |
+| bat | 40% | 19 s | 0.1 s | 7% |
+| cargo-crap | 37% | 92 s | 0.2 s | -1% |
+
+<!-- /bench:summary -->
+
+- **Coverage step before:** the tests under coverage, then the gate, on every
+  pull request.
+- **When skipped:** cargo-crap's answer is all that runs. This needs the tests
+  to run in a step of their own.
+- **Saved if the tests must run in its place:** when coverage is your only test
+  run, a plain `cargo test` replaces it. Little is saved, unless coverage slows
+  the tests down a lot, as it does in rayon.
+
+A project that needs coverage on every run anyway, for a coverage badge for
+example, saves nothing. [How it was measured](docs/benchmarks.md) has every
+table and the method.
+
+In the GitHub Action this is `fail-changed: true`. By default the Action runs
+the tests under coverage twice on a pull request. With this input it runs them
+once, or not at all when coverage cannot change a passing result, so keep
+`cargo test` in a step of its own. It checks only the functions the pull
+request edits. See [the guide](docs/guides/github-action.md#gating-only-the-changed-functions),
+or [the commands](docs/guides/changed-gate.md#skipping-coverage-runs) for any
+other CI.
 
 ## Duplicates, triaged
 
-*Since 0.6.0. OpenAI as a provider since 0.7.0.*
+*Since 0.6.0. OpenAI as a provider since 0.7.0. This section shows cargo-crap. For crapts see the [duplicate guide](docs/crapts/guides/duplicates.md).*
 
 `--duplicates` lists functions with the same structure, and it needs no
 coverage. Functions that all resemble each other are one group, so thirty
@@ -179,13 +311,45 @@ order of the pairs or the exit code.
 [Triaging duplicates](docs/guides/triage.md) has the details,
 and [the triage demo](examples/triage-demo) has three pairs to try it on.
 
+## Harder to maintain, explained
+
+*Since 0.10.0.*
+
+`crapts` measures the same six signals for JavaScript and TypeScript. Set
+`[signals] enabled = true` in `.crapts.toml`. See the
+[JS and TS signal definitions](docs/crapts/reference/complexity.md#structural-signals).
+
+With `[signals] enabled = true` in `.cargo-crap.toml`, every function also
+gets six structural signals: nesting depth, length, separate nested chunks
+("bumps"), the most `&&`/`||` in one condition, stubs (`todo!`, `dbg!`) and
+panic sites (`unwrap`, `expect`, `panic!`). Against a baseline,
+`--fail-regression` then also fails when a change makes a function deeper,
+bumpier or adds a complex condition or a `todo!`, and every finding says
+where to look and what to do:
+
+```text
+Harder to maintain:
+  ✗ apply_patch  src/sync.rs:142  nesting 3 → 5  lines 151–188  → flatten-nesting
+  · apply_patch  src/sync.rs:142  lines 48 → 96  lines 140–235  → split-function
+```
+
+`--format json` carries the same reasons for coding agents to act on.
+CRAP scores never change. [Structural signals](docs/explanation/signals.md)
+explains what each one counts and why there is no single score.
+
 ## Documentation
 
-- Guides: [integrating with CI](docs/guides/ci.md),
+- Guides: [integrating with CI](docs/guides/ci.md), [the GitHub Action](docs/guides/github-action.md),
   [regression gate](docs/guides/regression-gate.md),
+  [changed-function gate](docs/guides/changed-gate.md),
   [PR comment bot](docs/guides/pr-comment.md),
   [workspaces and changed-package CI](docs/guides/workspaces.md),
   [Shields.io badge](docs/guides/badge.md).
+- TypeScript and JavaScript (`crapts`):
+  [overview and guides](docs/crapts/README.md),
+  [install](docs/crapts/install.md),
+  [GitHub Action](docs/crapts/guides/github-action.md),
+  [changed-function gate](docs/crapts/guides/changed-gate.md).
 - [Finding duplicates](docs/guides/duplicates.md) and
   [triaging them](docs/guides/triage.md).
 - Reference: [command line](docs/reference/cli.md),
@@ -195,6 +359,7 @@ and [the triage demo](examples/triage-demo) has three pairs to try it on.
   [exit codes](docs/reference/exit-codes.md),
   [what gets a score](docs/reference/complexity.md).
 - How it works: [the CRAP metric](docs/explanation/crap-metric.md),
+  [structural signals](docs/explanation/signals.md),
   [design](docs/explanation/how-it-works.md),
   [the path-matching problem](docs/explanation/path-matching.md).
 - [Troubleshooting](docs/troubleshooting.md) starts with the usual cause of a

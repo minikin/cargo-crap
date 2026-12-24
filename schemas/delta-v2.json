@@ -6,6 +6,7 @@
   "type": "object",
   "required": ["version", "entries", "removed"],
   "additionalProperties": false,
+  "dependencies": { "untriaged_groups": ["duplicate_groups"] },
   "properties": {
     "$schema": {
       "type": "string",
@@ -39,11 +40,20 @@
       "description": "The duplicate pairs grouped into functions that each resemble every other member, ordered by descending score, then by members. A pair whose functions share no larger group is a group of two, so every pair in `duplicates` lies inside one group. Present only on `--duplicates` runs, like `duplicates`. When the baseline recorded its duplicates, each group carries its `status` against them.",
       "items": { "$ref": "duplicates-v1.json#/definitions/DeltaDuplicateGroup" }
     },
+    "untriaged_groups": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "How many duplicate groups the triage budget (`max-requests`) left unasked, so they carry no `triage`. Only new and grown groups are asked on a delta run, so an unchanged group has no `triage` and is never counted. Present only when the budget left one of the asked groups unasked: absent means every asked group got a verdict request, or triage did not run."
+    },
     "try_weight": {
       "type": "number",
       "minimum": 0,
       "maximum": 100,
       "description": "The weight each `?` operator added to cyclomatic complexity when the current run's entries were scored (`try-weight` in `.cargo-crap.toml`). Present only when it is not the default 1.0; absent means 1.0."
+    },
+    "changed": {
+      "$ref": "changed-v1.json",
+      "description": "The functions touched since the merge base with `--base`. Present only on `--base` runs."
     }
   },
   "definitions": {
@@ -77,7 +87,20 @@
         "uncovered": {
           "type": "array",
           "items": { "$ref": "#/definitions/LineRange" },
-          "description": "Maximal runs of instrumented-but-never-hit lines inside the function's span, from the current run. Omitted when empty or when the file had no coverage data at all."
+          "description": "Maximal runs of instrumented-but-never-hit lines inside the function's span, from the current run. Omitted when empty or when no coverage data was found for the function."
+        },
+        "signals": {
+          "$ref": "#/definitions/Signals",
+          "description": "Structural maintainability signals (spec 43). Omitted unless signals are enabled."
+        },
+        "baseline_signals": {
+          "$ref": "#/definitions/Signals",
+          "description": "The paired baseline function's signals (spec 43). Omitted for new functions and baselines recorded without signals."
+        },
+        "reasons": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/Reason" },
+          "description": "What got harder to maintain since the baseline, and where (spec 43). Omitted when empty."
         },
         "baseline_crap": {
           "type": ["number", "null"],
@@ -96,6 +119,35 @@
           "type": "string",
           "description": "Baseline location when this entry was paired across files. Omitted when the entry was matched on the exact (file, function) pair (the common case) or is genuinely new."
         }
+      }
+    },
+    "Signals": {
+      "type": "object",
+      "description": "Structural maintainability signals (spec 43). Present only when `[signals] enabled = true`.",
+      "required": ["nesting", "lines", "bumps", "bool_ops", "stubs", "panics"],
+      "additionalProperties": false,
+      "properties": {
+        "nesting": { "type": "integer", "minimum": 0, "description": "Deepest number of nested bodies (`if`, `match`, loops, `let ... else`, closures, `async` blocks)." },
+        "lines": { "type": "integer", "minimum": 1, "description": "The function's span in lines, signature to closing brace." },
+        "bumps": { "type": "integer", "minimum": 0, "description": "Top-level statements whose own nesting reaches 2." },
+        "bool_ops": { "type": "integer", "minimum": 0, "description": "Most `&&` / `||` operators in one `if` / `while` condition or match guard." },
+        "stubs": { "type": "integer", "minimum": 0, "description": "`todo!`, `unimplemented!` and `dbg!` invocations." },
+        "panics": { "type": "integer", "minimum": 0, "description": "`.unwrap()`, `.expect(...)` calls and `panic!` invocations." }
+      }
+    },
+    "Reason": {
+      "type": "object",
+      "description": "One way a function got harder to maintain since the baseline (spec 43).",
+      "required": ["signal", "value", "gating", "action", "spans"],
+      "additionalProperties": false,
+      "properties": {
+        "signal": { "enum": ["nesting", "lines", "bumps", "bool_ops", "stubs", "panics", "crap"], "description": "The signal that rose, or `crap` for a regressed CRAP score." },
+        "value": { "type": "number", "minimum": 0, "description": "The current value: an integer for signals, the score for `crap`." },
+        "baseline": { "type": "number", "minimum": 0, "description": "The paired baseline value. Omitted for a new function." },
+        "limit": { "type": "integer", "minimum": 0, "description": "The configured limit a new function exceeded." },
+        "gating": { "type": "boolean", "description": "Whether this reason trips `--fail-regression`." },
+        "action": { "enum": ["flatten-nesting", "split-function", "extract-condition", "remove-stub", "handle-error", "add-tests"], "description": "The suggested fix." },
+        "spans": { "type": "array", "items": { "$ref": "#/definitions/LineRange" }, "description": "The line ranges to change." }
       }
     },
     "LineRange": {

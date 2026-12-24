@@ -44,6 +44,15 @@ and ends with one line counting the rest:
 - The summary line, the per-crate rollup, the exit code and every other
   format still count every function.
 
+## The changed-function section
+
+With `--base`, `human`, `markdown` and `pr-comment` put the functions the
+branch edited ahead of the usual report, failures first. `pr-comment` lists
+at most 25 of them. `github` adds one annotation per function above the
+threshold, and `json` carries them in a `changed` object. `shields` does not
+change, and `sarif` refuses `--base`. See
+[Changed-function gate](../guides/changed-gate.md).
+
 ## Fitting the width
 
 *Since 0.7.0.*
@@ -131,11 +140,18 @@ the provider and the model asked:
 - With triage off or failed, the table has only the candidates and their
   similarity. A candidate triage was not asked about keeps empty verdict
   cells in a triaged table.
+- When the [triage budget](../guides/triage.md#capping-the-requests) left
+  candidates unasked, a line under the table says how many: `2 candidates
+  were not triaged: the run's triage budget ran out.` It follows the
+  truncation footer and the delta count line, and precedes the provider
+  line, whether or not any row has a verdict.
 - The PR comment lists at most 25 candidates and says how many it left
   out, and a PR comment with no candidate has no section. Markdown lists
   every candidate, or says that none was found.
 
 ### On a delta run
+
+*Since 0.8.0.*
 
 When the `--baseline` was recorded with `--duplicates`, the section shows
 only what the change made: new candidates, and groups that gained members.
@@ -153,13 +169,15 @@ there is any:
 ```
 
 - Record the baseline with the same `--path` or `--workspace` as the run
-  that compares against it: files are matched by the paths both runs
-  print.
+  that compares against it: the baseline's exclude filter and `-p`
+  scoping expect one root.
 - A function is the same on both sides when its name matches in the same
   file, whatever its lines, so inserting lines above a candidate does not
-  make it new. A function moved to another file keeps its candidates when
-  no other function of that name left or arrived. A renamed function is
-  new.
+  make it new. A file seen under another root (`./src/a.rs` against
+  `/app/src/a.rs`) pairs with the same-named function whose file shares
+  the longest path suffix, when that match is unique both ways. A function
+  moved to another file keeps its candidates when no other function of
+  that name left or arrived. A renamed function is new.
 - A group is unchanged when one baseline group held every member, and
   grown when one held two or more. `grew from N` gives the most of its
   members one baseline group held, so a group that lost one member and
@@ -176,6 +194,18 @@ there is any:
   every candidate is shown, as without a baseline, and stderr says to
   record the baseline with `--duplicates`.
 
+## Harder to maintain
+
+*Since 0.10.0.*
+
+With `[signals] enabled = true` and `--baseline`, `human`, `markdown` and
+`pr-comment` add a "Harder to maintain" section when the rows shown carry a
+reason: one row per reason on those rows, gated ones first. `--top` and
+`--min` can hide a reason that still fails the gate. `github` adds one
+annotation per gated signal reason, and `json` carries the reasons as
+`reasons` on each delta entry that has any. See
+[Structural signals](../explanation/signals.md).
+
 ## SARIF output
 
 `--format sarif` emits a [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html)
@@ -186,7 +216,11 @@ rust-analyzer, and most static-analysis tooling.
   `result` with `level: "warning"` and a physical location pointing at
   the function's start line.
 - Functions below the threshold are not included.
+- In `--workspace` and `-p` mode each `uri` is relative to the workspace
+  root, as JSON paths are.
 - An empty result set still produces a valid SARIF document with the
   full `runs[0].tool.driver` envelope.
 - `--baseline` is rejected with `--format sarif`, since SARIF describes
   findings, not deltas. Use `--format json` for delta output.
+  `--summary` replaces the SARIF document with the text summary, so
+  `--summary --baseline` is accepted.

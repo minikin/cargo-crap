@@ -7,13 +7,17 @@
 //! line — the span has to come from the AST.
 
 use crate::cache::complexity::{ComplexityCache, FileRecord};
+use crate::signals::{self, Signals, Spans};
 use anyhow::{Context, Result};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use proc_macro2::{TokenStream, TokenTree};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use syn::{
     BinOp, ImplItemFn, ItemFn, ItemImpl, ItemTrait, TraitItemFn,
+    ext::IdentExt,
     visit::{self, Visit},
 };
 
@@ -36,6 +40,12 @@ pub struct FunctionComplexity {
     /// analysis's try weight rather than a fixed 1, so the value is
     /// fractional whenever that weight is.
     pub cyclomatic: f64,
+    /// Structural maintainability signals (spec 43). Always computed;
+    /// whether they are reported is the caller's decision.
+    pub signals: Signals,
+    /// Where each signal comes from (spec 43): the line ranges a reason
+    /// points at.
+    pub spans: Spans,
 }
 
 /// Analyze a single Rust source file and return every function found.
@@ -72,7 +82,6 @@ pub fn analyze_source(
     try_weight: f64,
 ) -> Result<Vec<FunctionComplexity>> {
     let syntax = syn::parse_file(source).with_context(|| format!("parsing {}", path.display()))?;
-
     let mut visitor = FunctionVisitor {
         file: path,
         out: Vec::new(),
@@ -92,14 +101,56 @@ pub(crate) fn has_attr(
     attrs.iter().any(|a| a.path().is_ident(name))
 }
 
-/// Returns `true` if `attrs` contains `#[cfg(test)]` exactly.
+/// Returns `true` if `attrs` holds a `#[cfg]` whose predicate requires `test`.
 ///
-/// More complex forms (`#[cfg(not(test))]`, `#[cfg(any(test, ...))]`) are not
-/// matched — we only skip the common, unambiguous case.
+/// That is `#[cfg(test)]`, or an `all(...)` with such a term, as in
+/// `#[cfg(all(test, feature = "integration"))]`: either compiles only under
+/// `cargo test`. `not(test)` and `any(test, ...)` can compile outside tests, so
+/// they are left alone.
 pub(crate) fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|a| {
-        a.path().is_ident("cfg") && a.parse_args::<syn::Ident>().is_ok_and(|id| id == "test")
+    attrs.iter().any(|a| match &a.meta {
+        syn::Meta::List(list) if is_named(&list.path, "cfg") => {
+            matches!(terms(list.tokens.clone()).as_slice(), [only] if requires_test(only))
+        },
+        _ => false,
     })
+}
+
+/// Each term is parsed on its own, so a term syn cannot read as a `Meta`,
+/// such as `true`, never hides a `test` beside it. Such a term is not `test`.
+fn requires_test(term: &TokenStream) -> bool {
+    match syn::parse2::<syn::Meta>(term.clone()) {
+        Ok(syn::Meta::Path(path)) => is_named(&path, "test"),
+        Ok(syn::Meta::List(list)) if is_named(&list.path, "all") => {
+            terms(list.tokens).iter().any(requires_test)
+        },
+        _ => false,
+    }
+}
+
+/// The comma-separated terms of a predicate list, without a trailing empty one.
+fn terms(tokens: TokenStream) -> Vec<TokenStream> {
+    let mut terms = Vec::new();
+    let mut current = TokenStream::new();
+    for tree in tokens {
+        if matches!(&tree, TokenTree::Punct(p) if p.as_char() == ',') {
+            terms.push(std::mem::take(&mut current));
+        } else {
+            current.extend([tree]);
+        }
+    }
+    if !current.is_empty() {
+        terms.push(current);
+    }
+    terms
+}
+
+/// `rustc` reads `r#test` as `test`.
+fn is_named(
+    path: &syn::Path,
+    name: &str,
+) -> bool {
+    path.get_ident().is_some_and(|id| id.unraw() == name)
 }
 
 /// Extract a simple type name from an `impl` self-type for use as a prefix.
@@ -139,12 +190,15 @@ impl<'ast> Visit<'ast> for FunctionVisitor<'_> {
         let start_line = node.sig.fn_token.span.start().line;
         let end_line = node.block.brace_token.span.close().end().line;
         let cyclomatic = count_cyclomatic(&node.block, self.try_weight);
+        let measured = signals::compute(&node.block, start_line, end_line);
         self.out.push(FunctionComplexity {
             file: self.file.to_path_buf(),
             name,
             start_line,
             end_line,
             cyclomatic,
+            signals: measured.signals,
+            spans: measured.spans,
         });
         // Do NOT recurse: skip nested fn items inside function bodies.
     }
@@ -189,12 +243,21 @@ impl<'ast> Visit<'ast> for FunctionVisitor<'_> {
         }
     }
 
+    fn visit_file(
+        &mut self,
+        node: &'ast syn::File,
+    ) {
+        if !is_cfg_test(&node.attrs) {
+            visit::visit_file(self, node);
+        }
+    }
+
     fn visit_item_mod(
         &mut self,
         node: &'ast syn::ItemMod,
     ) {
-        // Skip the entire #[cfg(test)] module — functions inside it will
-        // never appear in coverage reports and would all score pessimistically.
+        // Skip the entire module gated on `test`: functions inside it never
+        // appear in coverage reports and would all score pessimistically.
         if !is_cfg_test(&node.attrs) {
             visit::visit_item_mod(self, node);
         }
@@ -218,12 +281,17 @@ impl FunctionVisitor<'_> {
             Some(ty) => format!("{ty}::{method}"),
             None => method,
         };
+        let start_line = sig.fn_token.span.start().line;
+        let end_line = block.brace_token.span.close().end().line;
+        let measured = signals::compute(block, start_line, end_line);
         self.out.push(FunctionComplexity {
             file: self.file.to_path_buf(),
             name,
-            start_line: sig.fn_token.span.start().line,
-            end_line: block.brace_token.span.close().end().line,
+            start_line,
+            end_line,
             cyclomatic: count_cyclomatic(block, self.try_weight),
+            signals: measured.signals,
+            spans: measured.spans,
         });
     }
 }
@@ -344,6 +412,103 @@ fn build_exclude_set<S: AsRef<str>>(patterns: &[S]) -> Result<GlobSet> {
     builder.build().context("building exclude glob set")
 }
 
+/// The exclude globs of a walk, matched on up to two bases (spec 40).
+///
+/// Member-only globs (the defaults and the nested-member excludes) match the
+/// path below the walked root and nothing else: spec 14 needs `tests/**` to
+/// mean each crate's own `tests/`. User globs match that path and, when there
+/// is a workspace root, the path below the workspace root too.
+#[derive(Debug, Default)]
+pub struct ExcludeMatcher {
+    member_only: GlobSet,
+    user: GlobSet,
+    workspace_root: Option<PathBuf>,
+    /// One flag per user glob: whether any [`check`](Self::check) matched it.
+    matched: Vec<AtomicBool>,
+}
+
+/// What [`ExcludeMatcher::check`] decided for one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exclusion {
+    /// True when any glob, member-only or user, matched.
+    pub excluded: bool,
+    /// The index of every user glob that matched under either base,
+    /// ascending and without repeats, whether or not another glob matched
+    /// too.
+    pub user_globs: Vec<usize>,
+}
+
+impl ExcludeMatcher {
+    /// # Errors
+    ///
+    /// Returns an error when a pattern is not a valid glob.
+    pub fn new<M: AsRef<str>, U: AsRef<str>>(
+        member_only: &[M],
+        user: &[U],
+        workspace_root: Option<&Path>,
+    ) -> Result<Self> {
+        Ok(Self {
+            member_only: build_exclude_set(member_only)?,
+            user: build_exclude_set(user)?,
+            workspace_root: workspace_root.map(Path::to_path_buf),
+            matched: user.iter().map(|_| AtomicBool::new(false)).collect(),
+        })
+    }
+
+    /// Every glob member-only and no workspace root: the single-base
+    /// matching every `&[S]` entry point has always done.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a pattern is not a valid glob.
+    pub fn member_only<S: AsRef<str>>(excludes: &[S]) -> Result<Self> {
+        Self::new(excludes, &[] as &[&str], None)
+    }
+
+    /// Match `file`, found by walking `root`, and remember every user glob
+    /// that matched for [`user_globs_matched`](Self::user_globs_matched).
+    /// Capture the walk's match counts before reusing this matcher in a later pass.
+    /// Subsequent checks also contribute to its cumulative counts.
+    #[must_use]
+    pub fn check(
+        &self,
+        root: &Path,
+        file: &Path,
+    ) -> Exclusion {
+        let below_root = file.strip_prefix(root).ok();
+        let below_workspace = self
+            .workspace_root
+            .as_deref()
+            .and_then(|workspace| file.strip_prefix(workspace).ok());
+        let mut user_globs: Vec<usize> = below_root
+            .into_iter()
+            .chain(below_workspace)
+            .flat_map(|rel| self.user.matches(rel))
+            .collect();
+        user_globs.sort_unstable();
+        user_globs.dedup();
+        for &i in &user_globs {
+            self.matched[i].store(true, Ordering::Relaxed);
+        }
+        let excluded =
+            !user_globs.is_empty() || below_root.is_some_and(|rel| self.member_only.is_match(rel));
+        Exclusion {
+            excluded,
+            user_globs,
+        }
+    }
+
+    /// For each user glob, in order: whether any file checked so far matched
+    /// it under either base.
+    #[must_use]
+    pub fn user_globs_matched(&self) -> Vec<bool> {
+        self.matched
+            .iter()
+            .map(|flag| flag.load(Ordering::Relaxed))
+            .collect()
+    }
+}
+
 /// Walk a directory tree and analyze every `.rs` file, honoring `.gitignore`.
 ///
 /// `excludes` is a list of glob patterns (relative to `root`) for paths that
@@ -366,22 +531,69 @@ pub fn analyze_tree_weighted<S: AsRef<str>>(
     excludes: &[S],
     try_weight: f64,
 ) -> Result<Vec<FunctionComplexity>> {
-    let paths = rust_files(root, excludes)?;
+    let excludes = ExcludeMatcher::member_only(excludes)?;
+    Ok(analyze_tree_matching(root, &excludes, try_weight))
+}
 
-    // Phase 2: analyze files in parallel. Each file is independent so rayon
-    // can schedule them across all available cores with no synchronization.
-    let all: Vec<FunctionComplexity> = paths
+/// [`analyze_tree_weighted`], with the files to skip decided by `excludes`.
+#[must_use]
+pub fn analyze_tree_matching(
+    root: &Path,
+    excludes: &ExcludeMatcher,
+    try_weight: f64,
+) -> Vec<FunctionComplexity> {
+    walk_tree(root, excludes, try_weight, None).functions
+}
+
+/// What [`walk_tree`] found, with the files it covered.
+#[derive(Debug, Default)]
+pub struct TreeWalk {
+    /// Every function, in walk order.
+    pub functions: Vec<FunctionComplexity>,
+    /// One record per file analysed to store in the next cache: see
+    /// [`CachedAnalysis::records`]. Empty without a cache.
+    pub records: Vec<FileRecord>,
+    /// Every file walked, spelled as in [`FunctionComplexity::file`],
+    /// whether or not it holds a function.
+    pub files: Vec<PathBuf>,
+    /// The files among them that could not be read or parsed. Each was
+    /// reported on stderr.
+    pub failed: Vec<PathBuf>,
+}
+
+/// Analyze every `.rs` file under `root` that `excludes` leaves in, serving
+/// unchanged files from `cache` when there is one. A cache computes under
+/// its own `?` weight, which is expected to equal `try_weight`.
+#[must_use]
+pub fn walk_tree(
+    root: &Path,
+    excludes: &ExcludeMatcher,
+    try_weight: f64,
+    cache: Option<&ComplexityCache>,
+) -> TreeWalk {
+    let files = rust_files_matching(root, excludes);
+    let canonical_root = cache.and_then(|_| std::fs::canonicalize(root).ok());
+    // Each file is independent, so rayon can schedule them across all
+    // available cores with no synchronization.
+    let analysed: Vec<Option<AnalysedFile>> = files
         .par_iter()
-        .flat_map_iter(|path| match analyze_file_weighted(path, try_weight) {
-            Ok(fns) => fns,
-            Err(err) => {
-                eprintln!("warning: could not analyze {}: {err}", path.display());
-                vec![]
-            },
+        .map(|path| {
+            let entry = cache.zip(cache_key(path, root, canonical_root.as_deref()));
+            analyze_walked_file(path, try_weight, entry)
         })
         .collect();
-
-    Ok(all)
+    let mut walk = TreeWalk::default();
+    for (path, analysed) in files.iter().zip(analysed) {
+        match analysed {
+            Some((functions, record)) => {
+                walk.functions.extend(functions);
+                walk.records.extend(record);
+            },
+            None => walk.failed.push(path.clone()),
+        }
+    }
+    walk.files = files;
+    walk
 }
 
 /// What [`analyze_tree_cached`] found: the functions, in walk order, and one
@@ -402,32 +614,16 @@ pub struct CachedAnalysis {
 /// The functions and the warnings are the same as an uncached walk's. Each
 /// file is keyed by the canonical walk root joined with its path below the
 /// root, so the key does not depend on how the root was spelled.
-///
-/// # Errors
-///
-/// Returns an error when an exclude pattern is not a valid glob.
-pub fn analyze_tree_cached<S: AsRef<str>>(
+#[must_use]
+pub fn analyze_tree_cached(
     root: &Path,
-    excludes: &[S],
+    excludes: &ExcludeMatcher,
     cache: &ComplexityCache,
-) -> Result<CachedAnalysis> {
-    let try_weight = cache.try_weight();
-    let paths = rust_files(root, excludes)?;
-    let canonical_root = std::fs::canonicalize(root).ok();
-    let analysed: Vec<(Vec<FunctionComplexity>, Option<FileRecord>)> = paths
-        .par_iter()
-        .map(|path| {
-            let key = cache_key(path, root, canonical_root.as_deref());
-            analyze_file_cached(path, key, try_weight, cache)
-        })
-        .collect();
-    let mut functions = Vec::new();
-    let mut records = Vec::new();
-    for (fns, record) in analysed {
-        functions.extend(fns);
-        records.extend(record);
-    }
-    Ok(CachedAnalysis { functions, records })
+) -> CachedAnalysis {
+    let TreeWalk {
+        functions, records, ..
+    } = walk_tree(root, excludes, cache.try_weight(), Some(cache));
+    CachedAnalysis { functions, records }
 }
 
 /// The canonical path `path` is cached under: the canonical root joined
@@ -448,39 +644,38 @@ fn cache_key(
     })
 }
 
-/// One file of [`analyze_tree_cached`]: a hit, a fresh parse, or a warning
-/// worded as an uncached walk words it.
-fn analyze_file_cached(
+/// One file's functions, and its record when it was looked up in a cache.
+type AnalysedFile = (Vec<FunctionComplexity>, Option<FileRecord>);
+
+/// One file of [`walk_tree`], looked up in the cache under its key when it
+/// has both. `None` when the file could not be read or parsed, after a
+/// warning on stderr.
+fn analyze_walked_file(
     path: &Path,
-    key: Option<PathBuf>,
     try_weight: f64,
-    cache: &ComplexityCache,
-) -> (Vec<FunctionComplexity>, Option<FileRecord>) {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            let err =
-                anyhow::Error::new(err).context(format!("reading source file {}", path.display()));
-            eprintln!("warning: could not analyze {}: {err}", path.display());
-            return (Vec::new(), None);
-        },
-    };
-    if let Some(hit) = key.as_ref().and_then(|key| cache.lookup(key, &bytes, path)) {
-        return (hit.functions, Some(hit.record));
+    entry: Option<(&ComplexityCache, PathBuf)>,
+) -> Option<AnalysedFile> {
+    analyze_bytes(path, try_weight, entry)
+        .inspect_err(|err| eprintln!("warning: could not analyze {}: {err}", path.display()))
+        .ok()
+}
+
+fn analyze_bytes(
+    path: &Path,
+    try_weight: f64,
+    entry: Option<(&ComplexityCache, PathBuf)>,
+) -> Result<AnalysedFile> {
+    let context = || format!("reading source file {}", path.display());
+    let bytes = std::fs::read(path).with_context(context)?;
+    if let Some((cache, key)) = &entry
+        && let Some(hit) = cache.lookup(key, &bytes, path)
+    {
+        return Ok((hit.functions, Some(hit.record)));
     }
-    let parsed = std::str::from_utf8(&bytes)
-        .with_context(|| format!("reading source file {}", path.display()))
-        .and_then(|source| analyze_source(path, source, try_weight));
-    match parsed {
-        Ok(fns) => {
-            let record = key.map(|key| FileRecord::new(key, &bytes, &fns));
-            (fns, record)
-        },
-        Err(err) => {
-            eprintln!("warning: could not analyze {}: {err}", path.display());
-            (Vec::new(), None)
-        },
-    }
+    let source = std::str::from_utf8(&bytes).with_context(context)?;
+    let functions = analyze_source(path, source, try_weight)?;
+    let record = entry.map(|(_, key)| FileRecord::new(key, &bytes, &functions));
+    Ok((functions, record))
 }
 
 /// Every `.rs` file under `root` that survives `excludes` and `.gitignore`.
@@ -495,42 +690,41 @@ pub fn rust_files<S: AsRef<str>>(
     root: &Path,
     excludes: &[S],
 ) -> Result<Vec<PathBuf>> {
-    let exclude_set = build_exclude_set(excludes)?;
+    let excludes = ExcludeMatcher::member_only(excludes)?;
+    Ok(rust_files_matching(root, &excludes))
+}
 
+/// [`rust_files`], with the files to skip decided by `excludes`.
+#[must_use]
+pub fn rust_files_matching(
+    root: &Path,
+    excludes: &ExcludeMatcher,
+) -> Vec<PathBuf> {
     // Single-threaded walk — the filesystem is inherently sequential and the
     // ignore crate is not Send.
-    let paths: Vec<PathBuf> = {
-        let walker = ignore::WalkBuilder::new(root)
-            .standard_filters(true)
-            .build();
-
-        walker
-            .filter_map(|result| {
-                let entry = match result {
-                    Ok(e) => e,
-                    Err(err) => {
-                        eprintln!("warning: walk error: {err}");
-                        return None;
-                    },
-                };
-                if !entry.file_type().is_some_and(|t| t.is_file()) {
+    ignore::WalkBuilder::new(root)
+        .standard_filters(true)
+        .build()
+        .filter_map(|result| {
+            let entry = match result {
+                Ok(e) => e,
+                Err(err) => {
+                    eprintln!("warning: walk error: {err}");
                     return None;
-                }
-                if entry.path().extension().and_then(|e| e.to_str()) != Some("rs") {
-                    return None;
-                }
-                if !exclude_set.is_empty()
-                    && let Ok(rel) = entry.path().strip_prefix(root)
-                    && exclude_set.is_match(rel)
-                {
-                    return None;
-                }
-                Some(entry.path().to_path_buf())
-            })
-            .collect()
-    };
-
-    Ok(paths)
+                },
+            };
+            if !entry.file_type().is_some_and(|t| t.is_file()) {
+                return None;
+            }
+            if entry.path().extension().and_then(|e| e.to_str()) != Some("rs") {
+                return None;
+            }
+            if excludes.check(root, entry.path()).excluded {
+                return None;
+            }
+            Some(entry.path().to_path_buf())
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -990,6 +1184,137 @@ mod inner {
     }
 
     #[test]
+    fn modules_gated_on_test_and_more_are_skipped() {
+        let f = write_temp(
+            r#"
+#[cfg(all(test, feature = "integration"))]
+mod integration {
+    pub fn gated() -> i32 { 1 }
+}
+#[cfg(all(feature = "a", all(unix, test)))]
+mod nested {
+    pub fn nested_gated() -> i32 { 1 }
+}
+#[cfg(any(test, feature = "a"))]
+mod either {
+    pub fn either_fn() -> i32 { 1 }
+}
+#[cfg(not(test))]
+mod production {
+    pub fn not_test_fn() -> i32 { 1 }
+}
+#[cfg(all(unix, feature = "a"))]
+mod plain_all {
+    pub fn plain_all_fn() -> i32 { 1 }
+}
+#[cfg(all(test, true))]
+mod with_bool {
+    pub fn bool_gated() -> i32 { 1 }
+}
+#[cfg(all(test, 1 + 1))]
+mod with_unparseable_term {
+    pub fn unparseable_gated() -> i32 { 1 }
+}
+#[cfg(test,)]
+mod trailing_comma {
+    pub fn trailing_gated() -> i32 { 1 }
+}
+#[cfg(all(test, unix),)]
+mod all_trailing_comma {
+    pub fn all_trailing_gated() -> i32 { 1 }
+}
+#[cfg(r#test)]
+mod raw_test {
+    pub fn raw_gated() -> i32 { 1 }
+}
+#[cfg(r#all(r#test, unix))]
+mod raw_all {
+    pub fn raw_all_gated() -> i32 { 1 }
+}
+#[r#cfg(test)]
+mod raw_cfg {
+    pub fn raw_cfg_gated() -> i32 { 1 }
+}
+#[cfg(all())]
+mod empty_all {
+    pub fn empty_all_fn() -> i32 { 1 }
+}
+#[cfg_attr(unix, cfg(test))]
+mod conditional {
+    pub fn cfg_attr_fn() -> i32 { 1 }
+}
+#[cfg(test, unix)]
+mod two_predicates {
+    pub fn two_predicates_fn() -> i32 { 1 }
+}
+#[cfg(all(not(test), unix))]
+mod all_not_test {
+    pub fn all_not_test_fn() -> i32 { 1 }
+}
+#[cfg(nottest)]
+mod other_name {
+    pub fn other_name_fn() -> i32 { 1 }
+}
+#[custom(test)]
+mod other_attribute {
+    pub fn other_attribute_fn() -> i32 { 1 }
+}
+"#,
+        );
+        let fns = analyze_file(f.path()).expect("analyze");
+        let names: Vec<_> = fns.iter().map(|fc| fc.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "either_fn",
+                "not_test_fn",
+                "plain_all_fn",
+                "empty_all_fn",
+                "cfg_attr_fn",
+                "two_predicates_fn",
+                "all_not_test_fn",
+                "other_name_fn",
+                "other_attribute_fn",
+            ]
+        );
+    }
+
+    #[test]
+    fn cfg_test_on_a_single_function_or_impl_is_still_scored() {
+        let f = write_temp(
+            r"
+#[cfg(test)]
+fn gated_fn() -> i32 { 1 }
+struct S;
+#[cfg(test)]
+impl S {
+    fn gated_method(&self) -> i32 { 1 }
+}
+",
+        );
+        let fns = analyze_file(f.path()).expect("analyze");
+        let names: Vec<_> = fns.iter().map(|fc| fc.name.as_str()).collect();
+        assert_eq!(names, ["gated_fn", "S::gated_method"]);
+    }
+
+    #[test]
+    fn a_file_gated_on_test_is_skipped() {
+        let gated = write_temp(
+            r#"#![cfg(all(test, feature = "integration"))]
+fn gated() -> i32 { 1 }
+"#,
+        );
+        assert!(
+            analyze_file(gated.path()).expect("analyze").is_empty(),
+            "a file gated on test has no rows"
+        );
+        let production = write_temp("#![cfg(not(test))]\nfn kept() -> i32 { 1 }\n");
+        let fns = analyze_file(production.path()).expect("analyze");
+        let names: Vec<_> = fns.iter().map(|fc| fc.name.as_str()).collect();
+        assert_eq!(names, ["kept"]);
+    }
+
+    #[test]
     fn cfg_feature_module_is_not_skipped() {
         // Kills: replacing `&&` with `||` in is_cfg_test — that mutation
         // would make any `#[cfg(...)]` attribute look like #[cfg(test)],
@@ -1073,6 +1398,252 @@ fn allowed() -> i32 { 42 }
         assert!(result.is_err(), "invalid glob must return an error");
     }
 
+    // --- spec 40: two-base exclude matching ---
+
+    fn matcher(
+        member_only: &[&str],
+        user: &[&str],
+        workspace_root: Option<&str>,
+    ) -> ExcludeMatcher {
+        ExcludeMatcher::new(member_only, user, workspace_root.map(Path::new)).expect("valid globs")
+    }
+
+    fn check(
+        m: &ExcludeMatcher,
+        root: &str,
+        file: &str,
+    ) -> Exclusion {
+        m.check(Path::new(root), Path::new(file))
+    }
+
+    #[test]
+    fn a_user_glob_matches_the_workspace_relative_path() {
+        let m = matcher(&[], &["agent/**"], Some("/ws"));
+        let hit = check(&m, "/ws/agent", "/ws/agent/src/lib.rs");
+        assert!(hit.excluded);
+        assert_eq!(hit.user_globs, vec![0]);
+    }
+
+    #[test]
+    fn a_user_glob_still_matches_the_member_relative_path() {
+        let m = matcher(&[], &["src/generated/**"], Some("/ws"));
+        let hit = check(&m, "/ws/agent", "/ws/agent/src/generated/gen.rs");
+        assert!(hit.excluded);
+        assert_eq!(hit.user_globs, vec![0]);
+    }
+
+    #[test]
+    fn a_member_only_glob_never_matches_the_workspace_relative_path() {
+        let m = matcher(&["tests/**"], &[], Some("/ws"));
+        let hit = check(&m, "/ws/tests/harness", "/ws/tests/harness/src/lib.rs");
+        assert!(!hit.excluded);
+        assert_eq!(hit.user_globs, Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_member_only_glob_matches_the_member_relative_path() {
+        let m = matcher(&["tests/**"], &[], Some("/ws"));
+        let hit = check(&m, "/ws/agent", "/ws/agent/tests/it.rs");
+        assert!(hit.excluded);
+        assert!(hit.user_globs.is_empty(), "a default is not a user glob");
+    }
+
+    #[test]
+    fn a_user_glob_equal_to_a_default_gets_the_workspace_base() {
+        let m = matcher(&["tests/**"], &["tests/**"], Some("/ws"));
+        let hit = check(&m, "/ws/tests/harness", "/ws/tests/harness/src/lib.rs");
+        assert!(hit.excluded);
+        assert_eq!(hit.user_globs, vec![0]);
+    }
+
+    #[test]
+    fn every_overlapping_user_glob_is_reported_once() {
+        let m = matcher(
+            &["src/**"],
+            &["agent/**", "nope/**", "agent/src/**", "src/**"],
+            Some("/ws"),
+        );
+        let hit = check(&m, "/ws/agent", "/ws/agent/src/lib.rs");
+        assert!(hit.excluded);
+        assert_eq!(hit.user_globs, vec![0, 2, 3]);
+    }
+
+    #[test]
+    fn without_a_workspace_root_a_user_glob_is_member_relative_only() {
+        let m = matcher(&[], &["agent/**"], None);
+        let hit = check(&m, "/ws/agent", "/ws/agent/src/lib.rs");
+        assert!(!hit.excluded);
+        assert_eq!(hit.user_globs, Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_file_outside_the_workspace_root_uses_the_member_base_only() {
+        let m = matcher(&[], &["outside/**", "src/**"], Some("/ws"));
+        let hit = check(&m, "/elsewhere/outside", "/elsewhere/outside/src/lib.rs");
+        assert!(hit.excluded);
+        assert_eq!(hit.user_globs, vec![1]);
+    }
+
+    #[test]
+    fn the_matcher_remembers_which_user_globs_ever_matched() {
+        let m = matcher(
+            &["tests/**"],
+            &["agent/**", "nope/**", "src/**"],
+            Some("/ws"),
+        );
+        assert_eq!(m.user_globs_matched(), [false, false, false]);
+        let _ = check(&m, "/ws/agent", "/ws/agent/src/lib.rs");
+        assert_eq!(m.user_globs_matched(), [true, false, true]);
+        let _ = check(&m, "/ws/nope", "/ws/nope/lib.rs");
+        assert_eq!(m.user_globs_matched(), [true, true, true]);
+    }
+
+    #[test]
+    fn rust_files_skips_what_its_globs_match() {
+        use std::fs;
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("src")).expect("mkdir");
+        fs::create_dir_all(dir.path().join("gen")).expect("mkdir");
+        fs::write(dir.path().join("src/a.rs"), "fn a() {}").expect("write");
+        fs::write(dir.path().join("gen/b.rs"), "fn b() {}").expect("write");
+        let files = rust_files(dir.path(), &["gen/**"]).expect("valid glob");
+        assert_eq!(files, vec![dir.path().join("src/a.rs")]);
+        assert!(rust_files(dir.path(), &["[invalid"]).is_err());
+    }
+
+    #[test]
+    fn an_invalid_user_glob_is_an_error() {
+        assert!(ExcludeMatcher::new(&[] as &[&str], &["[invalid"], None).is_err());
+    }
+
+    #[test]
+    fn a_workspace_walk_drops_a_member_by_its_workspace_relative_path() {
+        use std::fs;
+        let ws = tempfile::tempdir().expect("tempdir");
+        let member = ws.path().join("agent");
+        fs::create_dir_all(member.join("src")).expect("mkdir");
+        fs::write(member.join("src/lib.rs"), "fn gone() {}").expect("write");
+        let other = ws.path().join("crates/rules");
+        fs::create_dir_all(other.join("src")).expect("mkdir");
+        fs::write(other.join("src/lib.rs"), "fn kept() {}").expect("write");
+        let m = ExcludeMatcher::new(&[] as &[&str], &["agent/**"], Some(ws.path()))
+            .expect("valid globs");
+
+        assert_eq!(rust_files_matching(&member, &m), Vec::<PathBuf>::new());
+        assert_eq!(rust_files_matching(&other, &m).len(), 1);
+        let fns = analyze_tree_matching(&member, &m, 1.0);
+        assert!(fns.is_empty(), "got: {fns:?}");
+    }
+
+    #[test]
+    fn a_cached_workspace_walk_drops_a_member_by_its_workspace_relative_path() {
+        use crate::cache::complexity::{ComplexityCache, Executable, Header};
+        use std::fs;
+        let ws = tempfile::tempdir().expect("tempdir");
+        let member = ws.path().join("agent");
+        fs::create_dir_all(member.join("src/generated")).expect("mkdir");
+        fs::write(member.join("src/lib.rs"), "fn kept() {}").expect("write");
+        fs::write(member.join("src/generated/gen.rs"), "fn gone() {}").expect("write");
+        let cache = ComplexityCache::empty(Header {
+            executable: Executable {
+                path: "/x".to_owned(),
+                len: 1,
+                mtime_ns: 1,
+            },
+            try_weight: 1.0,
+        });
+        let m = ExcludeMatcher::new(&[] as &[&str], &["agent/src/generated/**"], Some(ws.path()))
+            .expect("valid globs");
+
+        let analysis = analyze_tree_cached(&member, &m, &cache);
+
+        let names: Vec<&str> = analysis.functions.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["kept"]);
+        assert_eq!(analysis.records.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_is_skipped_and_the_walk_goes_on() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("lib.rs"), "fn kept() {}").expect("write");
+        let locked = dir.path().join("locked");
+        fs::create_dir(&locked).expect("mkdir");
+        fs::write(locked.join("hidden.rs"), "fn hidden() {}").expect("write");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod");
+        if fs::read_dir(&locked).is_ok() {
+            // Root ignores the mode, so there is no walk error to provoke.
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("chmod back");
+            return;
+        }
+
+        let files = rust_files_matching(dir.path(), &ExcludeMatcher::default());
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("chmod back");
+        assert_eq!(files, vec![dir.path().join("lib.rs")]);
+    }
+
+    /// One path component drawn from a small alphabet, so generated globs
+    /// and generated paths actually meet.
+    fn component() -> impl Strategy<Value = String> {
+        prop::sample::select(vec!["ws", "agent", "src", "tests", "gen", "x"])
+            .prop_map(str::to_owned)
+    }
+
+    fn rel_path() -> impl Strategy<Value = Vec<String>> {
+        prop::collection::vec(component(), 1..5)
+    }
+
+    fn glob() -> impl Strategy<Value = String> {
+        (prop::collection::vec(component(), 0..3), any::<bool>()).prop_map(|(parts, deep)| {
+            let mut glob = if deep {
+                "**/".to_owned()
+            } else {
+                String::new()
+            };
+            glob.push_str(&parts.join("/"));
+            glob.push_str(if parts.is_empty() { "**" } else { "/**" });
+            glob
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn the_workspace_base_never_changes_a_single_path_run(
+            member_only in prop::collection::vec(glob(), 0..3),
+            user in prop::collection::vec(glob(), 0..3),
+            below in rel_path(),
+        ) {
+            let root = Path::new("/r");
+            let file = root.join(below.join("/")).with_extension("rs");
+            let m = ExcludeMatcher::new(&member_only, &user, None).expect("valid");
+            let all: Vec<&String> = member_only.iter().chain(&user).collect();
+            let flat = build_exclude_set(&all).expect("valid");
+            let rel = file.strip_prefix(root).expect("below root");
+            prop_assert_eq!(m.check(root, &file).excluded, flat.is_match(rel));
+        }
+
+        #[test]
+        fn the_workspace_base_only_adds_exclusions(
+            member_only in prop::collection::vec(glob(), 0..3),
+            user in prop::collection::vec(glob(), 0..3),
+            member in rel_path(),
+            below in rel_path(),
+        ) {
+            let ws = Path::new("/w");
+            let root = ws.join(member.join("/"));
+            let file = root.join(below.join("/")).with_extension("rs");
+            let with_root = ExcludeMatcher::new(&member_only, &user, Some(ws)).expect("valid");
+            let without = ExcludeMatcher::new(&member_only, &user, None).expect("valid");
+            let narrow = without.check(&root, &file);
+            let wide = with_root.check(&root, &file);
+            prop_assert!(!narrow.excluded || wide.excluded);
+            prop_assert!(narrow.user_globs.iter().all(|i| wide.user_globs.contains(i)));
+        }
+    }
+
     /// One statement of a generated function body, with what it contributes
     /// to the *enclosing* function: fixed-cost decision points and `?`
     /// operators. Closures and nested items contribute nothing, whatever
@@ -1137,6 +1708,15 @@ fn allowed() -> i32 { 42 }
     }
 
     proptest! {
+        /// Spec 43: measuring signals never moves CC, whatever the body.
+        #[test]
+        fn signals_never_change_cyclomatic_complexity(picks in picks()) {
+            let (body, _, _) = assemble(&picks);
+            let source = format!("fn f(x: Option<i32>) -> Option<i32> {{ {body} }}");
+            let analysed = analyze_source(Path::new("lib.rs"), &source, 1.0).expect("valid");
+            prop_assert_eq!(analysed[0].cyclomatic.to_bits(), cc_of_body(&body, 1.0).to_bits());
+        }
+
         /// Weighting `?` shifts CC by exactly `w` per `?`, and the weight-0
         /// count is the fixed-cost decision points alone.
         #[test]
@@ -1204,11 +1784,10 @@ fn allowed() -> i32 { 42 }
     }
 
     #[test]
-    fn a_file_with_no_key_is_parsed_and_not_stored() {
+    fn a_missing_source_produces_no_functions_or_cache_record() {
         use crate::cache::complexity::{ComplexityCache, Executable, Header};
-        let dir = tempfile::tempdir().expect("temp dir");
-        let file = dir.path().join("a.rs");
-        std::fs::write(&file, "fn a() { if true {} }\n").expect("write");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.rs");
         let cache = ComplexityCache::empty(Header {
             executable: Executable {
                 path: "/x".to_owned(),
@@ -1217,7 +1796,45 @@ fn allowed() -> i32 { 42 }
             },
             try_weight: 1.0,
         });
-        let (fns, record) = analyze_file_cached(&file, None, 1.0, &cache);
+        assert!(analyze_walked_file(&path, 1.0, Some((&cache, path.clone()))).is_none());
+    }
+
+    #[test]
+    fn a_walk_names_every_file_and_the_ones_that_failed() {
+        use crate::cache::complexity::{ComplexityCache, Executable, Header};
+        let dir = tempfile::tempdir().expect("temp dir");
+        for (name, source) in [
+            ("empty.rs", ""),
+            ("good.rs", "fn a() {}\n"),
+            ("broken.rs", "fn b() {\n"),
+        ] {
+            std::fs::write(dir.path().join(name), source).expect("write");
+        }
+        let cache = ComplexityCache::empty(Header {
+            executable: Executable {
+                path: "/x".to_owned(),
+                len: 1,
+                mtime_ns: 1,
+            },
+            try_weight: 1.0,
+        });
+        for (cache, records) in [(None, 0), (Some(&cache), 2)] {
+            let mut walk = walk_tree(dir.path(), &ExcludeMatcher::default(), 1.0, cache);
+            walk.files.sort();
+            let files = ["broken.rs", "empty.rs", "good.rs"].map(|name| dir.path().join(name));
+            assert_eq!(walk.files, files);
+            assert_eq!(walk.failed, files[..1]);
+            assert_eq!(walk.functions.len(), 1);
+            assert_eq!(walk.records.len(), records);
+        }
+    }
+
+    #[test]
+    fn a_file_with_no_key_is_parsed_and_not_stored() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("a.rs");
+        std::fs::write(&file, "fn a() { if true {} }\n").expect("write");
+        let (fns, record) = analyze_walked_file(&file, 1.0, None).expect("parses");
         assert_eq!(fns.len(), 1);
         assert!((fns[0].cyclomatic - 2.0).abs() < f64::EPSILON);
         assert!(record.is_none());
@@ -1240,7 +1857,7 @@ fn allowed() -> i32 { 42 }
             },
             try_weight: 0.5,
         });
-        let analysis = analyze_tree_cached(dir.path(), &[] as &[&str], &cache).expect("walks");
+        let analysis = analyze_tree_cached(dir.path(), &ExcludeMatcher::default(), &cache);
         assert!((analysis.functions[0].cyclomatic - 1.5).abs() < f64::EPSILON);
     }
 
@@ -1260,7 +1877,17 @@ fn allowed() -> i32 { 42 }
             for (j, ifs) in fns.iter().enumerate() {
                 writeln!(source, "fn f{i}_{j}(x: i32) {{").expect("a String");
                 for k in 0..*ifs {
-                    writeln!(source, "    if x > {k} {{ }}").expect("a String");
+                    // Alternate flat and nested conditionals, and leave a
+                    // panic site in some, so the signals vary too (spec 43).
+                    if k % 2 == 0 {
+                        writeln!(source, "    if x > {k} {{ }}").expect("a String");
+                    } else {
+                        writeln!(
+                            source,
+                            "    if x > {k} {{ if x < 9 {{ x.checked_add(1).unwrap(); }} }}"
+                        )
+                        .expect("a String");
+                    }
                 }
                 source.push_str("}\n");
             }
@@ -1268,8 +1895,11 @@ fn allowed() -> i32 { 42 }
         }
     }
 
-    /// (file, name, start, end, cc bits): everything a report reads.
-    fn rows(fns: &[FunctionComplexity]) -> Vec<(PathBuf, String, usize, usize, u64)> {
+    /// (file, name, start, end, cc bits, signals, spans): everything a
+    /// report reads.
+    type Row = (PathBuf, String, usize, usize, u64, Signals, Spans);
+
+    fn rows(fns: &[FunctionComplexity]) -> Vec<Row> {
         fns.iter()
             .map(|f| {
                 (
@@ -1278,6 +1908,8 @@ fn allowed() -> i32 { 42 }
                     f.start_line,
                     f.end_line,
                     f.cyclomatic.to_bits(),
+                    f.signals,
+                    f.spans.clone(),
                 )
             })
             .collect()
@@ -1286,6 +1918,7 @@ fn allowed() -> i32 { 42 }
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(32))]
 
+        /// The rows compare signals and spans too (spec 43).
         #[test]
         fn a_cached_analysis_equals_an_uncached_one(
             first in generated_tree(),
@@ -1309,11 +1942,37 @@ fn allowed() -> i32 { 42 }
                     write_tree(&root, &edits);
                 }
                 let cache = ComplexityCache::load(&file, header.clone());
-                let cached = analyze_tree_cached(&root, &[] as &[&str], &cache).expect("walks");
+                let cached = analyze_tree_cached(&root, &ExcludeMatcher::default(), &cache);
                 let plain = analyze_tree_weighted(&root, &[] as &[&str], 1.0).expect("walks");
                 prop_assert_eq!(rows(&cached.functions), rows(&plain));
                 cache.save(&file, std::slice::from_ref(&root), cached.records).expect("writable");
             }
+        }
+
+        /// Spec 43: a warm cache hands back exactly the signals and spans a
+        /// fresh analysis computes.
+        #[test]
+        fn cached_and_uncached_analyses_agree_on_signals(files in generated_tree()) {
+            use crate::cache::complexity::{ComplexityCache, Executable, Header};
+            let dir = tempfile::tempdir().expect("temp dir");
+            let root = dir.path().join("src");
+            std::fs::create_dir_all(&root).expect("mkdir");
+            let file = dir.path().join("cache.json");
+            let header = Header {
+                executable: Executable { path: "/x".to_owned(), len: 1, mtime_ns: 1 },
+                try_weight: 1.0,
+            };
+            write_tree(&root, &files);
+            let cold = ComplexityCache::load(&file, header.clone());
+            let first = analyze_tree_cached(&root, &ExcludeMatcher::default(), &cold);
+            cold.save(&file, std::slice::from_ref(&root), first.records).expect("writable");
+            let warm = ComplexityCache::load(&file, header);
+            let cached = analyze_tree_cached(&root, &ExcludeMatcher::default(), &warm);
+            let plain = analyze_tree_weighted(&root, &[] as &[&str], 1.0).expect("walks");
+            let signals = |fns: &[FunctionComplexity]| -> Vec<(String, Signals, Spans)> {
+                fns.iter().map(|f| (f.name.clone(), f.signals, f.spans.clone())).collect()
+            };
+            prop_assert_eq!(signals(&cached.functions), signals(&plain));
         }
     }
 }

@@ -60,6 +60,149 @@ fn crap() -> Command {
     cmd
 }
 
+fn mixed_instrumentation_fixture() -> TempDir {
+    let dir = TempDir::new().expect("temp dir");
+    fs::create_dir(dir.path().join("src")).expect("create src directory");
+    write(
+        dir.path(),
+        "src/lib.rs",
+        "pub fn covered(x: u32) -> u32 {
+    if x > 1 {
+        x
+    } else {
+        0
+    }
+}
+
+#[cfg(windows)]
+pub fn windows_only(x: u32) -> u32 {
+    match x {
+        0 => 1,
+        1 => 2,
+        2 => 3,
+        _ => 4,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn covers_the_first_function() {
+        assert_eq!(super::covered(2), 2);
+    }
+}
+",
+    );
+    write(
+        dir.path(),
+        "lcov.info",
+        "SF:src/lib.rs\nDA:1,1\nDA:2,1\nDA:3,1\nDA:5,0\nDA:7,1\nDA:22,1\nDA:23,1\nDA:24,1\nend_of_record\n",
+    );
+    dir
+}
+
+#[test]
+fn an_uninstrumented_function_in_a_matched_file_follows_the_pessimistic_default() {
+    // Given the mixed file from #173, as seen by a non-Windows coverage run
+    let dir = mixed_instrumentation_fixture();
+    // When the user supplies LCOV without overriding the missing-coverage policy
+    let doc = json_run(dir.path(), &["--lcov", "lcov.info"]);
+    let human = crap()
+        .current_dir(dir.path())
+        .args(["--lcov", "lcov.info"])
+        .assert()
+        .success();
+    let stdout = std::str::from_utf8(&human.get_output().stdout).expect("human report");
+    // Then only the instrumented function has measured coverage
+    let windows_only = entry(&doc, "windows_only");
+    assert_eq!(windows_only.get("coverage"), Some(&serde_json::Value::Null));
+    assert_eq!(windows_only["cyclomatic"], 5.0);
+    assert_eq!(windows_only["line"], 10);
+    assert_eq!(windows_only["crap"], 30.0);
+    assert!(windows_only.get("uncovered").is_none());
+    let covered = entry(&doc, "covered");
+    assert_eq!(covered["coverage"], 80.0);
+    assert_eq!(covered["line"], 1);
+    assert_eq!(covered["crap"], 2.032);
+    assert!(
+        stdout.lines().any(|line| {
+            line.contains("30.0") && line.contains(" — ") && line.contains(" windows_only ")
+        }),
+        "{stdout}"
+    );
+    assert!(
+        stdout.lines().any(|line| {
+            line.contains("2.0") && line.contains("80.0%") && line.contains(" covered ")
+        }),
+        "{stdout}"
+    );
+    let diagnostics = &doc["diagnostics"];
+    assert_eq!(diagnostics["analyzed_files"], 1);
+    assert_eq!(diagnostics["matched_files"], 1);
+    assert_eq!(diagnostics["source_only"]["count"], 0);
+}
+
+#[test]
+fn missing_optimistic_scores_an_uninstrumented_function_in_a_matched_file_at_100_percent_while_keeping_coverage_null()
+ {
+    // Given a gated function whose file has LCOV records for its neighbor
+    let dir = mixed_instrumentation_fixture();
+    // When optimistic scoring emits JSON
+    let doc = json_run(
+        dir.path(),
+        &["--lcov", "lcov.info", "--missing", "optimistic"],
+    );
+    // Then the optimistic assumption affects the score and leaves measured coverage null
+    let windows_only = entry(&doc, "windows_only");
+    assert_eq!(windows_only.get("coverage"), Some(&serde_json::Value::Null));
+    assert_eq!(windows_only["crap"], 5.0);
+    assert!(windows_only.get("uncovered").is_none());
+}
+
+#[test]
+fn missing_skip_drops_only_the_uninstrumented_function_from_a_matched_file() {
+    // Given a matched file with both an instrumented and a gated function
+    let dir = mixed_instrumentation_fixture();
+    // When missing coverage is skipped in the JSON report
+    let doc = json_run(dir.path(), &["--lcov", "lcov.info", "--missing", "skip"]);
+    // Then the covered row and the file match both survive
+    let entries = doc["entries"].as_array().expect("entries");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["function"], "covered");
+    assert_eq!(doc["diagnostics"]["matched_files"], 1);
+    assert_eq!(doc["diagnostics"]["source_only"]["count"], 0);
+}
+
+#[test]
+fn coverage_outside_a_functions_span_never_changes_that_functions_row() {
+    // Given a file whose LCOV entry records DA lines only outside windows_only's span,
+    // and a second LCOV report that omits src/lib.rs altogether
+    let dir = mixed_instrumentation_fixture();
+    write(
+        dir.path(),
+        "unmatched.info",
+        "SF:src/other.rs\nDA:1,1\nend_of_record\n",
+    );
+    // When cargo crap scores both under each --missing policy
+    for policy in ["pessimistic", "optimistic", "skip"] {
+        let matched = json_run(dir.path(), &["--lcov", "lcov.info", "--missing", policy]);
+        let unmatched = json_run(
+            dir.path(),
+            &["--lcov", "unmatched.info", "--missing", policy],
+        );
+        let find = |doc: &serde_json::Value| {
+            doc["entries"]
+                .as_array()
+                .expect("entries")
+                .iter()
+                .find(|row| row["function"] == "windows_only")
+                .cloned()
+        };
+        // Then windows_only's presence, coverage, crap, and uncovered match identically
+        assert_eq!(find(&matched), find(&unmatched), "policy={policy}");
+    }
+}
+
 #[test]
 fn two_functions_differing_only_in_names_and_literals_are_exact_structural_duplicates() {
     // Given the spec's worked example in two files
@@ -764,6 +907,1060 @@ fn matching_weights_compare_silently() {
     assert_eq!(delta["entries"][0]["status"], "unchanged", "{delta}");
 }
 
+// --- Spec 40 · Exclude globs also match workspace-relative paths -----------
+
+// ---- Spec 40 · T2 ----
+
+/// A fresh copy of `tests/fixtures/spec40_workspace`: a virtual manifest,
+/// `agent2` at `agent/`, `agent2-rules` at `crates/rules/` and `harness` at
+/// `tests/harness/`, with `src/generated/gen.rs` in the first two. Every
+/// function's name says where it lives. Copied so a test can add a config
+/// and the run's cache lands outside the repository.
+fn spec40_workspace() -> TempDir {
+    let dir = TempDir::new().expect("temp dir");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/spec40_workspace"),
+        dir.path(),
+    );
+    dir
+}
+
+fn copy_tree(
+    from: &Path,
+    to: &Path,
+) {
+    for entry in fs::read_dir(from).expect("read fixture dir") {
+        let entry = entry.expect("fixture entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("file type").is_dir() {
+            fs::create_dir_all(&target).expect("mkdir");
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), &target).expect("copy fixture file");
+        }
+    }
+}
+
+/// The function names a JSON run in `dir` reports, sorted.
+fn reported_functions(
+    dir: &Path,
+    args: &[&str],
+) -> Vec<String> {
+    let mut names = strings_at(&json_in(dir, args)["entries"], "function");
+    names.sort();
+    names
+}
+
+#[test]
+fn a_workspace_relative_exclude_drops_a_whole_member() {
+    // Given the workspace
+    let ws = spec40_workspace();
+    // When I run `cargo crap --workspace --exclude 'agent/**'`
+    let names = reported_functions(ws.path(), &["--workspace", "--exclude", "agent/**"]);
+    // Then no function from agent/ appears in the output
+    // And the functions from crates/rules/ are still shown
+    assert_eq!(names, ["harness_src", "rules_generated", "rules_src"]);
+}
+
+#[test]
+fn a_workspace_relative_exclude_in_the_config_file_drops_a_member() {
+    // Given the workspace
+    // And a .cargo-crap.toml at the workspace root with exclude = ["crates/rules/**"]
+    let ws = spec40_workspace();
+    write(
+        ws.path(),
+        ".cargo-crap.toml",
+        "exclude = [\"crates/rules/**\"]\n",
+    );
+    // When I run `cargo crap --workspace`
+    let names = reported_functions(ws.path(), &["--workspace"]);
+    // Then no function from crates/rules/ appears in the output
+    // And the functions from agent/ are still shown
+    assert_eq!(names, ["agent_generated", "agent_src", "harness_src"]);
+}
+
+#[test]
+fn a_leading_double_star_glob_matches_through_the_workspace_relative_path() {
+    // Given the workspace
+    let ws = spec40_workspace();
+    let unexcluded = reported_functions(ws.path(), &["-p", "agent2"]);
+    assert_eq!(
+        unexcluded,
+        ["agent_generated", "agent_src"],
+        "the control run"
+    );
+    // When I run `cargo crap -p agent2 --exclude '**/agent/src/**'`
+    let names = reported_functions(ws.path(), &["-p", "agent2", "--exclude", "**/agent/src/**"]);
+    // Then no function from agent/src/ appears in the output
+    assert_eq!(names, Vec::<String>::new());
+}
+
+#[test]
+fn member_relative_user_excludes_keep_working_in_every_member() {
+    // Given the workspace, with src/generated/gen.rs in both agent/ and crates/rules/
+    let ws = spec40_workspace();
+    // When I run `cargo crap --workspace --exclude 'src/generated/**'`
+    let names = reported_functions(ws.path(), &["--workspace", "--exclude", "src/generated/**"]);
+    // Then no function from either member's src/generated/ appears in the output
+    // And the other functions in each member's src/ are still shown
+    assert_eq!(names, ["agent_src", "harness_src", "rules_src"]);
+}
+
+#[test]
+fn default_excludes_do_not_get_the_workspace_base() {
+    // Given a workspace with a member `harness` at tests/harness/ holding functions in src/lib.rs
+    let ws = spec40_workspace();
+    // When I run `cargo crap --workspace`
+    let names = reported_functions(ws.path(), &["--workspace"]);
+    // Then the functions in tests/harness/src/lib.rs are shown
+    assert!(names.contains(&"harness_src".to_owned()), "{names:?}");
+}
+
+#[test]
+fn a_user_glob_equal_to_a_default_does_get_the_workspace_base() {
+    // Given a workspace with a member `harness` at tests/harness/ holding functions in src/lib.rs
+    let ws = spec40_workspace();
+    // When I run `cargo crap --workspace --exclude 'tests/**'`
+    let names = reported_functions(ws.path(), &["--workspace", "--exclude", "tests/**"]);
+    // Then no function from tests/harness/ appears in the output
+    assert!(!names.contains(&"harness_src".to_owned()), "{names:?}");
+    assert!(names.contains(&"agent_src".to_owned()), "{names:?}");
+}
+
+#[test]
+fn single_path_matching_is_unchanged() {
+    // Given a crate at crate/ with functions in crate/src/
+    let dir = TempDir::new().expect("temp dir");
+    fs::create_dir_all(dir.path().join("crate/src")).expect("mkdir");
+    write(
+        &dir.path().join("crate/src"),
+        "lib.rs",
+        "pub fn kept() {}\n",
+    );
+    // When I run `cargo crap --path crate/ --exclude 'crate/src/**'`
+    let names = reported_functions(
+        dir.path(),
+        &["--path", "crate/", "--exclude", "crate/src/**"],
+    );
+    // Then the functions in crate/src/ are still shown
+    assert_eq!(names, ["kept"]);
+}
+
+// ---- Spec 40 · T3 ----
+
+/// A function long enough to clear the duplicate pass's node floor, named
+/// `name`; any two are exact structural duplicates.
+fn spec40_duplicate(name: &str) -> String {
+    format!(
+        "pub fn {name}(xs: &[i32]) -> Vec<i32> {{
+    let mut ys = Vec::new();
+    for x in xs {{
+        if x % 2 == 1 {{
+            ys.push(x + 1);
+        }}
+    }}
+    ys
+}}
+"
+    )
+}
+
+#[test]
+fn the_duplicate_scan_honours_a_workspace_relative_exclude() {
+    // Given the workspace
+    let ws = spec40_workspace();
+    // And a pair of near-identical functions, one in agent/ and one in crates/rules/
+    // And a second pair of near-identical functions, both in crates/rules/
+    write(
+        &ws.path().join("agent/src"),
+        "dup.rs",
+        &spec40_duplicate("agent_dup"),
+    );
+    write(
+        &ws.path().join("crates/rules/src"),
+        "dup.rs",
+        &format!(
+            "{}{}",
+            spec40_duplicate("rules_dup_a"),
+            spec40_duplicate("rules_dup_b")
+        ),
+    );
+    // When I run `cargo crap --workspace --duplicates --exclude 'agent/**'`
+    let out = crap()
+        .current_dir(ws.path())
+        .args([
+            "--workspace",
+            "--duplicates",
+            "--exclude",
+            "agent/**",
+            "--format",
+            "json",
+        ])
+        .assert()
+        .success();
+    let doc: serde_json::Value =
+        serde_json::from_slice(&out.get_output().stdout).expect("json envelope");
+    let pairs: Vec<(String, String)> = doc["duplicates"]
+        .as_array()
+        .expect("a duplicates array")
+        .iter()
+        .map(|p| {
+            let name = |key: &str| p[key].as_str().expect("a function").to_owned();
+            (name("first_function"), name("second_function"))
+        })
+        .collect();
+    // Then the pair spanning agent/ and crates/rules/ is not reported
+    // And the pair inside crates/rules/ is still reported
+    assert_eq!(
+        pairs,
+        [("rules_dup_a".to_owned(), "rules_dup_b".to_owned())]
+    );
+}
+
+// ---- Spec 40 · T4 ----
+
+fn json_in(
+    dir: &Path,
+    args: &[&str],
+) -> serde_json::Value {
+    let out = crap()
+        .current_dir(dir)
+        .args(args)
+        .args(["--format", "json"])
+        .assert()
+        .success();
+    serde_json::from_slice(&out.get_output().stdout).expect("json envelope")
+}
+
+fn strings_at(
+    rows: &serde_json::Value,
+    key: &str,
+) -> Vec<String> {
+    rows.as_array()
+        .expect("an array")
+        .iter()
+        .filter_map(|row| row[key].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn a_baseline_entry_under_a_workspace_relative_exclude_is_not_reported_removed() {
+    // Given a baseline recorded with `cargo crap --workspace --format json` in the
+    // same checkout, including functions from agent/
+    let ws = spec40_workspace();
+    let recorded = json_in(ws.path(), &["--workspace"]);
+    assert!(strings_at(&recorded["entries"], "function").contains(&"agent_src".to_owned()));
+    fs::write(ws.path().join("baseline.json"), recorded.to_string()).expect("write baseline");
+    // When I run `cargo crap --workspace --exclude 'agent/**' --baseline baseline.json`
+    let delta = json_in(
+        ws.path(),
+        &[
+            "--workspace",
+            "--exclude",
+            "agent/**",
+            "--baseline",
+            "baseline.json",
+        ],
+    );
+    // Then no function from agent/ is reported as removed
+    assert_eq!(
+        strings_at(&delta["removed"], "function"),
+        Vec::<String>::new()
+    );
+    // And no function from agent/ is paired with a current function as a move
+    let moved_from = strings_at(&delta["entries"], "previous_file");
+    let under_agent = |f: &String| Path::new(f).components().any(|c| c.as_os_str() == "agent");
+    assert!(!moved_from.iter().any(under_agent), "{moved_from:?}");
+    let mut current = strings_at(&delta["entries"], "function");
+    current.sort();
+    assert_eq!(current, ["harness_src", "rules_generated", "rules_src"]);
+}
+
+// ---- Spec 40 · T5 ----
+
+const NO_FILE: &str = "excluded no file";
+
+fn stderr_of(
+    dir: &Path,
+    args: &[&str],
+) -> String {
+    let out = crap().current_dir(dir).args(args).assert().success();
+    String::from_utf8(out.get_output().stderr.clone()).expect("utf-8")
+}
+
+fn no_match_warnings(stderr: &str) -> Vec<&str> {
+    stderr.lines().filter(|l| l.contains(NO_FILE)).collect()
+}
+
+/// A crate at the root of a temp dir with `src/lib.rs`, plus `extra` files.
+fn spec40_crate(extra: &[(&str, &str)]) -> TempDir {
+    let dir = TempDir::new().expect("temp dir");
+    for (path, body) in [("src/lib.rs", "pub fn kept() {}\n")].iter().chain(extra) {
+        let file = dir.path().join(path);
+        fs::create_dir_all(file.parent().expect("a parent")).expect("mkdir");
+        fs::write(file, body).expect("write");
+    }
+    dir
+}
+
+#[test]
+fn the_warning_in_single_path_mode_names_path_as_the_base() {
+    // Given a crate at crate/ with functions in crate/src/
+    let dir = spec40_crate(&[("crate/src/lib.rs", "pub fn inner() {}\n")]);
+    // When I run `cargo crap --path crate/ --exclude 'crate/src/**'`
+    let stderr = stderr_of(
+        dir.path(),
+        &["--path", "crate/", "--exclude", "crate/src/**"],
+    );
+    // Then stderr contains one warning naming the glob 'crate/src/**' as excluding no file
+    // And the warning says globs are relative to `--path`
+    assert_eq!(
+        no_match_warnings(&stderr),
+        ["warning: --exclude 'crate/src/**' excluded no file; globs are relative to `--path`"]
+    );
+}
+
+#[test]
+fn a_command_line_exclude_that_excludes_nothing_is_warned_about() {
+    // Given the workspace
+    let ws = spec40_workspace();
+    // When I run `cargo crap --workspace --exclude 'agnet/**'`
+    let out = crap()
+        .current_dir(ws.path())
+        .args(["--workspace", "--exclude", "agnet/**"])
+        .assert();
+    let stderr = String::from_utf8(out.get_output().stderr.clone()).expect("utf-8");
+    // Then stderr contains one warning naming the glob 'agnet/**' as excluding no file
+    // And the warning says globs are relative to each member's directory or the workspace root
+    assert_eq!(
+        no_match_warnings(&stderr),
+        [
+            "warning: --exclude 'agnet/**' excluded no file; globs are relative to \
+          each member's directory or the workspace root"
+        ]
+    );
+    // And the exit code is the one the run would have without the glob
+    let without = crap().current_dir(ws.path()).arg("--workspace").assert();
+    assert_eq!(
+        out.get_output().status.code(),
+        without.get_output().status.code()
+    );
+}
+
+#[test]
+fn a_command_line_exclude_that_excludes_something_is_not_warned_about() {
+    // Given the workspace
+    let ws = spec40_workspace();
+    // When I run `cargo crap --workspace --exclude 'agent/**' --exclude 'agnet/**'`
+    let stderr = stderr_of(
+        ws.path(),
+        &[
+            "--workspace",
+            "--exclude",
+            "agent/**",
+            "--exclude",
+            "agnet/**",
+        ],
+    );
+    let warnings = no_match_warnings(&stderr);
+    // Then stderr contains a warning naming 'agnet/**'
+    // And stderr contains no warning naming 'agent/**'
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("'agnet/**'"), "{warnings:?}");
+}
+
+#[test]
+fn overlapping_command_line_excludes_are_both_counted() {
+    // Given the workspace
+    let ws = spec40_workspace();
+    // When I run `cargo crap --workspace --exclude 'agent/**' --exclude 'agent/src/**'`
+    let stderr = stderr_of(
+        ws.path(),
+        &[
+            "--workspace",
+            "--exclude",
+            "agent/**",
+            "--exclude",
+            "agent/src/**",
+        ],
+    );
+    // Then stderr contains no warning naming 'agent/**'
+    // And stderr contains no warning naming 'agent/src/**'
+    assert_eq!(no_match_warnings(&stderr), Vec::<&str>::new());
+}
+
+#[test]
+fn a_command_line_exclude_equal_to_a_default_is_counted() {
+    // Given a crate with functions in tests/common.rs
+    let dir = spec40_crate(&[("tests/common.rs", "pub fn helper() {}\n")]);
+    // When I run `cargo crap --exclude 'tests/**'`
+    let stderr = stderr_of(dir.path(), &["--exclude", "tests/**"]);
+    // Then stderr contains no warning naming 'tests/**'
+    assert_eq!(no_match_warnings(&stderr), Vec::<&str>::new());
+}
+
+#[test]
+fn a_config_exclude_that_excludes_nothing_is_not_warned_about() {
+    // Given the workspace
+    // And a .cargo-crap.toml at the workspace root with exclude = ["agent/**"]
+    let ws = spec40_workspace();
+    write(ws.path(), ".cargo-crap.toml", "exclude = [\"agent/**\"]\n");
+    // When I run `cargo crap -p agent2-rules`
+    let stderr = stderr_of(ws.path(), &["-p", "agent2-rules"]);
+    // Then stderr contains no warning naming 'agent/**'
+    assert_eq!(no_match_warnings(&stderr), Vec::<&str>::new());
+}
+
+#[test]
+fn default_excludes_that_exclude_nothing_are_not_warned_about() {
+    // Given a crate with no tests/, benches/ or examples/ directory
+    let dir = spec40_crate(&[]);
+    // When I run `cargo crap`
+    let stderr = stderr_of(dir.path(), &[]);
+    // Then stderr contains no warning naming 'tests/**', 'benches/**' or 'examples/**'
+    assert_eq!(no_match_warnings(&stderr), Vec::<&str>::new());
+}
+
+// ---- Spec 40 · T6 ----
+
+#[test]
+fn the_help_text_names_both_bases() {
+    // When I run `cargo crap --help`
+    let out = crap().arg("--help").assert().success();
+    let help = String::from_utf8(out.get_output().stdout.clone()).expect("utf-8");
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Then the --exclude description contains "relative to `--path`, or in
+    // workspace mode to each member's directory or the workspace root"
+    assert!(
+        help.contains(
+            "relative to `--path`, or in workspace mode to each member's directory \
+             or the workspace root"
+        ),
+        "{help}"
+    );
+}
+
+// --- Spec 41 · Workspace-mode reports show paths relative to the root ----
+
+/// A fresh copy of `tests/fixtures/sample_workspace` (`alpha` at
+/// `crates/alpha/`, `beta` at `crates/beta/`) with an `lcov.info` covering
+/// every line of both members by absolute path.
+fn spec41_workspace() -> TempDir {
+    let dir = TempDir::new().expect("temp dir");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample_workspace"),
+        dir.path(),
+    );
+    let root = os_path(dir.path());
+    let mut lcov = String::new();
+    for (member, lines) in [("alpha", 15), ("beta", 3)] {
+        let file = root.join(format!("crates/{member}/src/lib.rs"));
+        writeln!(lcov, "SF:{}", file.display()).expect("write");
+        for line in 1..=lines {
+            writeln!(lcov, "DA:{line},1").expect("write");
+        }
+        lcov.push_str("end_of_record\n");
+    }
+    write(dir.path(), "lcov.info", &lcov);
+    dir
+}
+
+/// Every `<file>:<line>` code span in `text`.
+fn code_span_locations(text: &str) -> Vec<&str> {
+    text.split('`')
+        .skip(1)
+        .step_by(2)
+        .filter(|span| span.contains(".rs:"))
+        .collect()
+}
+
+/// `text` with Windows separators written as `/`: spec 41 leaves the
+/// separator alone, and these tests check where a path starts, not how it
+/// is spelled.
+fn slashes(text: &str) -> String {
+    text.replace('\\', "/")
+}
+
+/// Stdout of a successful run in `dir`, separators as [`slashes`] writes them.
+fn stdout_in(
+    dir: &Path,
+    args: &[&str],
+) -> String {
+    let out = crap().current_dir(dir).args(args).assert().success();
+    slashes(&String::from_utf8(out.get_output().stdout.clone()).expect("utf-8"))
+}
+
+// ---- Spec 41 · T2 ----
+
+#[test]
+fn the_human_table_shows_workspace_relative_locations() {
+    // Given the workspace
+    let ws = spec41_workspace();
+    // When I run `cargo crap --workspace --lcov lcov.info`
+    let stdout = stdout_in(ws.path(), &["--workspace", "--lcov", "lcov.info"]);
+    // Then the Location of alpha's functions starts with "crates/alpha/src/lib.rs:"
+    assert!(stdout.contains("crates/alpha/src/lib.rs:"), "{stdout}");
+    // And no Location contains the workspace root's absolute path
+    let root = os_path(ws.path());
+    for absolute in [ws.path(), root.as_path()] {
+        let absolute = slashes(absolute.to_str().expect("utf-8"));
+        assert!(
+            !stdout.contains(absolute.as_str()),
+            "{absolute} in {stdout}"
+        );
+    }
+}
+
+#[test]
+fn a_p_run_shows_workspace_relative_locations() {
+    // Given the workspace
+    let ws = spec41_workspace();
+    // When I run `cargo crap -p alpha --lcov lcov.info --format markdown`
+    let stdout = stdout_in(
+        ws.path(),
+        &["-p", "alpha", "--lcov", "lcov.info", "--format", "markdown"],
+    );
+    // Then every location in the output starts with "crates/alpha/src/lib.rs:"
+    let locations = code_span_locations(&stdout);
+    assert!(!locations.is_empty(), "{stdout}");
+    assert!(
+        locations
+            .iter()
+            .all(|l| l.starts_with("crates/alpha/src/lib.rs:")),
+        "{locations:?}"
+    );
+}
+
+#[test]
+fn source_link_text_is_relative_and_the_url_is_unchanged() {
+    // Given the workspace
+    let ws = spec41_workspace();
+    // When I run `cargo crap --workspace --lcov lcov.info --format markdown
+    //   --repo-url https://github.com/o/r --commit-ref abc123`
+    let stdout = stdout_in(
+        ws.path(),
+        &[
+            "--workspace",
+            "--lcov",
+            "lcov.info",
+            "--format",
+            "markdown",
+            "--repo-url",
+            "https://github.com/o/r",
+            "--commit-ref",
+            "abc123",
+        ],
+    );
+    // Then the link text for alpha's top function reads "crates/alpha/src/lib.rs:<line>"
+    // And its URL is "https://github.com/o/r/blob/abc123/crates/alpha/src/lib.rs#L<line>"
+    let link = stdout
+        .split("[`crates/alpha/src/lib.rs:")
+        .nth(1)
+        .unwrap_or_else(|| panic!("a relative link text: {stdout}"));
+    let (line_no, rest) = link.split_once("`](").expect("a link");
+    assert_eq!(
+        rest.split_once(')').expect("a closed link").0,
+        format!("https://github.com/o/r/blob/abc123/crates/alpha/src/lib.rs#L{line_no}")
+    );
+    // From a member directory the URL is still the one the absolute path gives:
+    // the path below the working directory.
+    let from_beta = stdout_in(
+        &ws.path().join("crates/beta"),
+        &[
+            "--workspace",
+            "--lcov",
+            "../../lcov.info",
+            "--format",
+            "markdown",
+            "--repo-url",
+            "https://github.com/o/r",
+            "--commit-ref",
+            "abc123",
+        ],
+    );
+    assert!(
+        from_beta.contains(
+            "[`crates/beta/src/lib.rs:1`](https://github.com/o/r/blob/abc123/src/lib.rs#L1)"
+        ),
+        "{from_beta}"
+    );
+}
+
+#[test]
+fn github_annotations_are_unchanged() {
+    // Given the workspace
+    let ws = spec41_workspace();
+    // When I run `cargo crap --workspace --lcov lcov.info --format github --threshold 0`
+    let stdout = stdout_in(
+        ws.path(),
+        &[
+            "--workspace",
+            "--lcov",
+            "lcov.info",
+            "--format",
+            "github",
+            "--threshold",
+            "0",
+        ],
+    );
+    // Then every annotation's file= parameter starts with "crates/"
+    let files: Vec<&str> = stdout
+        .lines()
+        .filter_map(|l| l.split("file=").nth(1))
+        .collect();
+    assert!(!files.is_empty(), "{stdout}");
+    assert!(files.iter().all(|f| f.starts_with("crates/")), "{files:?}");
+    // From a member directory they are still below the working directory.
+    let from_beta = stdout_in(
+        &ws.path().join("crates/beta"),
+        &[
+            "--workspace",
+            "--lcov",
+            "../../lcov.info",
+            "--format",
+            "github",
+            "--threshold",
+            "0",
+        ],
+    );
+    assert!(from_beta.contains("file=src/lib.rs,"), "{from_beta}");
+    assert!(!from_beta.contains("file=crates/"), "{from_beta}");
+}
+
+#[test]
+fn the_pr_comment_writes_workspace_relative_locations_and_links() {
+    // Given the workspace
+    let ws = spec41_workspace();
+    // When I run `cargo crap --workspace --format pr-comment --threshold 0
+    //   --repo-url https://github.com/o/r --commit-ref abc`
+    let stdout = stdout_in(
+        ws.path(),
+        &[
+            "--workspace",
+            "--lcov",
+            "lcov.info",
+            "--format",
+            "pr-comment",
+            "--threshold",
+            "0",
+            "--repo-url",
+            "https://github.com/o/r",
+            "--commit-ref",
+            "abc",
+        ],
+    );
+    // Then no location is absolute. The comment strips the rows' shared
+    // directory prefix (spec 12), which kept absolute paths out of it before
+    // spec 41 too; this pins that the workspace-relative copy keeps it so.
+    let root = os_path(ws.path());
+    for absolute in [ws.path(), root.as_path()] {
+        let absolute = slashes(absolute.to_str().expect("utf-8"));
+        assert!(
+            !stdout.contains(absolute.as_str()),
+            "{absolute} in {stdout}"
+        );
+    }
+    // And each link keeps the full workspace-relative path
+    assert!(
+        stdout.contains(
+            "[`alpha/src/lib.rs:5`](https://github.com/o/r/blob/abc/crates/alpha/src/lib.rs#L5)"
+        ),
+        "{stdout}"
+    );
+}
+
+// ---- Spec 41 · T3 ----
+
+fn entry_files(json: &serde_json::Value) -> Vec<String> {
+    let mut files: Vec<String> = strings_at(&json["entries"], "file")
+        .iter()
+        .map(|f| slashes(f))
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+#[test]
+fn json_entries_carry_workspace_relative_file_paths() {
+    // Given the workspace
+    let ws = spec41_workspace();
+    // When I run `cargo crap --workspace --lcov lcov.info --format json`
+    let json = json_in(ws.path(), &["--workspace", "--lcov", "lcov.info"]);
+    // Then every entries[].file is "crates/alpha/src/lib.rs" or "crates/beta/src/lib.rs"
+    assert_eq!(
+        entry_files(&json),
+        ["crates/alpha/src/lib.rs", "crates/beta/src/lib.rs"]
+    );
+}
+
+#[test]
+fn json_duplicate_locations_are_workspace_relative() {
+    // Given the workspace, with a near-identical pair of functions in alpha and beta
+    let ws = spec41_workspace();
+    write(
+        &ws.path().join("crates/alpha/src"),
+        "dup.rs",
+        &spec40_duplicate("alpha_dup"),
+    );
+    write(
+        &ws.path().join("crates/beta/src"),
+        "dup.rs",
+        &spec40_duplicate("beta_dup"),
+    );
+    // When I run `cargo crap --workspace --duplicates --format json`
+    let json = json_in(ws.path(), &["--workspace", "--duplicates"]);
+    // Then each duplicate member's file is "crates/alpha/src/lib.rs" or "crates/beta/src/lib.rs"
+    let pair = &json["duplicates"][0];
+    let file = |key: &str| slashes(pair[key].as_str().expect("a path"));
+    assert_eq!(file("first_file"), "crates/alpha/src/dup.rs", "{json}");
+    assert_eq!(file("second_file"), "crates/beta/src/dup.rs", "{json}");
+    let members = json["duplicate_groups"][0]["members"]
+        .to_string()
+        .replace("\\\\", "/");
+    assert!(members.contains("\"crates/alpha/src/dup.rs\""), "{members}");
+    assert!(members.contains("\"crates/beta/src/dup.rs\""), "{members}");
+}
+
+#[test]
+fn sarif_locations_are_workspace_relative() {
+    // Given the workspace
+    let ws = spec41_workspace();
+    // When I run `cargo crap --workspace --lcov lcov.info --format sarif --threshold 0`
+    let stdout = stdout_in(
+        ws.path(),
+        &[
+            "--workspace",
+            "--lcov",
+            "lcov.info",
+            "--format",
+            "sarif",
+            "--threshold",
+            "0",
+        ],
+    );
+    let sarif: serde_json::Value = serde_json::from_str(&stdout).expect("sarif json");
+    // Then every result's artifactLocation.uri starts with "crates/"
+    let uris: Vec<&str> = sarif["runs"][0]["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .map(|r| {
+            r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+                .as_str()
+                .expect("a uri")
+        })
+        .collect();
+    assert!(!uris.is_empty(), "{stdout}");
+    assert!(uris.iter().all(|u| u.starts_with("crates/")), "{uris:?}");
+}
+
+#[test]
+fn paths_do_not_depend_on_the_working_directory() {
+    // Given the workspace
+    let ws = spec41_workspace();
+    // When I run `cargo crap --workspace --lcov lcov.info --format json` from crates/beta/
+    let from_beta = json_in(
+        &ws.path().join("crates/beta"),
+        &["--workspace", "--lcov", "../../lcov.info"],
+    );
+    // Then the entries[].file values are the ones the same run gives from the workspace root
+    let from_root = json_in(ws.path(), &["--workspace", "--lcov", "lcov.info"]);
+    assert_eq!(entry_files(&from_beta), entry_files(&from_root));
+}
+
+#[test]
+fn a_member_outside_the_workspace_root_keeps_its_absolute_path() {
+    // Given a workspace at ws/ with a member `outside` at a sibling directory,
+    // joined with package.workspace = "../ws"
+    let dir = TempDir::new().expect("temp dir");
+    let root = os_path(dir.path());
+    fs::create_dir_all(root.join("ws/inside/src")).expect("mkdir");
+    fs::create_dir_all(root.join("outside/src")).expect("mkdir");
+    write(
+        &root.join("ws"),
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"inside\", \"../outside\"]\nresolver = \"2\"\n",
+    );
+    write(
+        &root.join("ws/inside"),
+        "Cargo.toml",
+        "[package]\nname = \"inside\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &root.join("ws/inside/src"),
+        "lib.rs",
+        "pub fn inside_fn() {}\n",
+    );
+    write(
+        &root.join("outside"),
+        "Cargo.toml",
+        "[package]\nname = \"outside\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         workspace = \"../ws\"\n",
+    );
+    write(
+        &root.join("outside/src"),
+        "lib.rs",
+        "pub fn outside_fn() {}\n",
+    );
+    // When I run `cargo crap --workspace --format json` from ws/
+    let json = json_in(&root.join("ws"), &["--workspace"]);
+    // Then the entries for `outside` carry its absolute file path
+    let outside = root.join("outside/src/lib.rs");
+    assert_eq!(
+        entry_files(&json),
+        [
+            slashes(outside.to_str().expect("utf-8")),
+            "inside/src/lib.rs".to_owned()
+        ]
+    );
+}
+
+#[test]
+fn single_path_mode_keeps_the_path_form_path_gave() {
+    // Given a crate with functions in src/lib.rs
+    let dir = spec40_crate(&[]);
+    // When I run `cargo crap --lcov lcov.info --format json` with the default --path
+    write(
+        dir.path(),
+        "lcov.info",
+        "SF:src/lib.rs\nDA:1,1\nend_of_record\n",
+    );
+    let json = json_in(dir.path(), &["--lcov", "lcov.info"]);
+    // Then every entries[].file starts with "./src/"
+    assert_eq!(entry_files(&json), ["./src/lib.rs"]);
+}
+
+#[test]
+fn coverage_is_matched_as_before() {
+    // Given the workspace, with alpha's functions fully covered in lcov.info
+    let ws = spec41_workspace();
+    // When I run `cargo crap --workspace --lcov lcov.info --format json`
+    let json = json_in(ws.path(), &["--workspace", "--lcov", "lcov.info"]);
+    // Then every alpha entry reports coverage 100
+    let alpha: Vec<&serde_json::Value> = json["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter(|e| {
+            e["function"]
+                .as_str()
+                .is_some_and(|f| f.starts_with("alpha"))
+        })
+        .collect();
+    assert!(!alpha.is_empty(), "{json}");
+    assert!(alpha.iter().all(|e| e["coverage"] == 100.0), "{alpha:?}");
+}
+
+// ---- Spec 41 · T4 ----
+
+/// The spec 41 workspace with a duplicate pair across alpha and beta. Both
+/// functions are named `dup`, so the duplicate delta can only pair them by
+/// path, never by a name unique to one side.
+fn spec41_workspace_with_duplicates() -> TempDir {
+    let ws = spec41_workspace();
+    write(
+        &ws.path().join("crates/alpha/src"),
+        "dup.rs",
+        &spec40_duplicate("dup"),
+    );
+    write(
+        &ws.path().join("crates/beta/src"),
+        "dup.rs",
+        &spec40_duplicate("dup"),
+    );
+    ws
+}
+
+/// Assert `delta` compared every function as unchanged and found no new
+/// duplicate group.
+fn assert_nothing_changed(delta: &serde_json::Value) {
+    let statuses = strings_at(&delta["entries"], "status");
+    assert!(!statuses.is_empty(), "{delta}");
+    assert!(statuses.iter().all(|s| s == "unchanged"), "{statuses:?}");
+    assert_eq!(
+        strings_at(&delta["removed"], "function"),
+        Vec::<String>::new()
+    );
+    let groups = strings_at(&delta["duplicate_groups"], "status");
+    assert!(!groups.is_empty(), "{delta}");
+    assert!(groups.iter().all(|s| s == "unchanged"), "{groups:?}");
+}
+
+#[test]
+fn an_absolute_baseline_from_the_same_checkout_compares_unchanged() {
+    // Given a baseline written by cargo-crap 0.8.0 with `--workspace --format json
+    // --duplicates` in this checkout
+    let ws = spec41_workspace_with_duplicates();
+    // Both runs start in the resolved spelling of the checkout, as 0.8.0
+    // wrote it: on Windows `TEMP` is an 8.3 short path (`RUNNER~1`), and a
+    // run started there reports short member paths the baseline must match.
+    let root = os_path(ws.path());
+    let mut baseline = json_in(
+        &root,
+        &["--workspace", "--lcov", "lcov.info", "--duplicates"],
+    );
+    let absolute = |v: &mut serde_json::Value| {
+        let rel = v.as_str().expect("a path").to_owned();
+        *v = root.join(rel).to_str().expect("utf-8").into();
+    };
+    for entry in baseline["entries"].as_array_mut().expect("entries") {
+        absolute(&mut entry["file"]);
+    }
+    for group in baseline["duplicate_groups"].as_array_mut().expect("groups") {
+        for member in group["members"].as_array_mut().expect("members") {
+            absolute(&mut member["file"]);
+        }
+    }
+    fs::write(ws.path().join("baseline.json"), baseline.to_string()).expect("write");
+    // And no source change since
+    // When I run `cargo crap --workspace --lcov lcov.info --duplicates --baseline baseline.json`
+    let delta = json_in(
+        &root,
+        &[
+            "--workspace",
+            "--lcov",
+            "lcov.info",
+            "--duplicates",
+            "--baseline",
+            "baseline.json",
+        ],
+    );
+    // Then every entry is Unchanged
+    // And none is New, Moved or removed
+    // And no duplicate group is reported as new
+    assert_nothing_changed(&delta);
+}
+
+#[test]
+fn a_relative_baseline_from_another_checkout_compares_unchanged() {
+    // Given a baseline written with `--workspace --format json --duplicates` in a
+    // copy of the workspace at another absolute path
+    let other = spec41_workspace_with_duplicates();
+    let baseline = json_in(
+        other.path(),
+        &["--workspace", "--lcov", "lcov.info", "--duplicates"],
+    );
+    // And the same source in this checkout
+    let ws = spec41_workspace_with_duplicates();
+    fs::write(ws.path().join("baseline.json"), baseline.to_string()).expect("write");
+    // When I run `cargo crap --workspace --lcov lcov.info --duplicates --baseline baseline.json`
+    let delta = json_in(
+        ws.path(),
+        &[
+            "--workspace",
+            "--lcov",
+            "lcov.info",
+            "--duplicates",
+            "--baseline",
+            "baseline.json",
+        ],
+    );
+    // Then every entry is Unchanged
+    // And none is New, Moved or removed
+    // And no duplicate group is reported as new
+    assert_nothing_changed(&delta);
+}
+
+#[test]
+fn the_baseline_exclude_filter_applies_to_relative_baseline_paths() {
+    // Given a baseline written with `--workspace --no-default-excludes --format json`
+    // that includes functions in crates/alpha/tests/
+    let ws = spec41_workspace();
+    let baseline = json_in(ws.path(), &["--workspace", "--no-default-excludes"]);
+    let files = strings_at(&baseline["entries"], "file");
+    assert!(
+        files
+            .iter()
+            .any(|f| slashes(f).starts_with("crates/alpha/tests/")),
+        "{files:?}"
+    );
+    fs::write(ws.path().join("baseline.json"), baseline.to_string()).expect("write");
+    // When I run `cargo crap --workspace --lcov lcov.info --baseline baseline.json`
+    let delta = json_in(
+        ws.path(),
+        &[
+            "--workspace",
+            "--lcov",
+            "lcov.info",
+            "--baseline",
+            "baseline.json",
+        ],
+    );
+    // Then no function from crates/alpha/tests/ is reported as removed
+    assert_eq!(strings_at(&delta["removed"], "file"), Vec::<String>::new());
+}
+
+#[test]
+fn the_p_member_scope_applies_to_relative_baseline_paths() {
+    // Given a baseline written with `--workspace --format json`
+    let ws = spec41_workspace();
+    let baseline = json_in(ws.path(), &["--workspace"]);
+    fs::write(ws.path().join("baseline.json"), baseline.to_string()).expect("write");
+    // When I run `cargo crap -p alpha --lcov lcov.info --baseline baseline.json`
+    let delta = json_in(
+        ws.path(),
+        &[
+            "-p",
+            "alpha",
+            "--lcov",
+            "lcov.info",
+            "--baseline",
+            "baseline.json",
+        ],
+    );
+    // Then no function from crates/beta/ is reported as removed
+    assert_eq!(strings_at(&delta["removed"], "file"), Vec::<String>::new());
+}
+
+// --- Spec 42 · The duplicate delta matches files across checkouts --------
+
+// ---- Spec 42 · T2 ----
+
+#[test]
+fn an_absolute_baseline_from_another_checkout_reports_no_new_duplicates() {
+    // Given a crate with two near-identical functions named `dup`, in src/a.rs and src/b.rs
+    let dir = spec40_crate(&[]);
+    write(&dir.path().join("src"), "a.rs", &spec40_duplicate("dup"));
+    write(&dir.path().join("src"), "b.rs", &spec40_duplicate("dup"));
+    // And a JSON baseline recorded with `--duplicates` whose member paths are
+    // absolute under another checkout root
+    let mut baseline = json_in(dir.path(), &["--duplicates"]);
+    let elsewhere = |v: &mut serde_json::Value| {
+        let rel = slashes(v.as_str().expect("a path"));
+        *v = format!("/elsewhere/checkout/{}", rel.trim_start_matches("./")).into();
+    };
+    for entry in baseline["entries"].as_array_mut().expect("entries") {
+        elsewhere(&mut entry["file"]);
+    }
+    for group in baseline["duplicate_groups"].as_array_mut().expect("groups") {
+        for member in group["members"].as_array_mut().expect("members") {
+            elsewhere(&mut member["file"]);
+        }
+    }
+    fs::write(dir.path().join("baseline.json"), baseline.to_string()).expect("write");
+    // When I run `cargo crap --duplicates --baseline baseline.json --format json`
+    let delta = json_in(dir.path(), &["--duplicates", "--baseline", "baseline.json"]);
+    // Then every duplicate group's status is "unchanged"
+    let groups = strings_at(&delta["duplicate_groups"], "status");
+    assert_eq!(groups, ["unchanged"], "{delta}");
+    // And no group is reported as resolved
+    let markdown = stdout_in(
+        dir.path(),
+        &[
+            "--duplicates",
+            "--baseline",
+            "baseline.json",
+            "--format",
+            "markdown",
+        ],
+    );
+    assert!(
+        markdown.contains("## No new duplicate candidates\n\n1 existing candidate unchanged.\n"),
+        "{markdown}"
+    );
+}
+
 // --- Spec 30 · Duplicate-pair triage ----------------------------------------
 //
 // Each task fills only its own heading, so parallel branches never touch the
@@ -1436,6 +2633,139 @@ fn editing_a_function_body_invalidates_that_pairs_cached_verdict() {
     let second_run: Vec<_> = stub.requests().into_iter().skip(3).collect();
     assert_eq!(second_run.len(), 1, "only the pair with `two` in it");
     assert!(second_run.iter().all(|r| r.body.contains("fn two")));
+}
+
+/// The triage line under the duplicate group that lists `member`.
+#[cfg(feature = "triage")]
+fn verdict_of<'a>(
+    stdout: &'a str,
+    member: &str,
+) -> &'a str {
+    let group = stdout
+        .split("DUPLICATE ")
+        .skip(1)
+        .find(|group| group.contains(member))
+        .unwrap_or_else(|| panic!("no group lists {member}: {stdout}"));
+    group
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("triage: "))
+        .unwrap_or_else(|| panic!("the {member} group has no verdict: {stdout}"))
+}
+
+/// A stub answering `parameterisable` for the pair whose first side
+/// `marks`, and `same_logic` for every other.
+#[cfg(feature = "triage")]
+fn stub_telling_pairs_apart(marks: fn(&serde_json::Value) -> bool) -> support::api_stub::ApiStub {
+    use support::api_stub::{ApiStub, Reply};
+    ApiStub::respond_with(move |request| {
+        if marks(&request.json()["state"]["function_a"]) {
+            Reply::json(&triage_answer("parameterisable", 0.9))
+        } else {
+            Reply::json(&triage_answer("same_logic", 0.9))
+        }
+    })
+}
+
+/// Two runs: the first answers each pair fresh, the second from the cache.
+/// Returns both runs' stdout after checking the request counts.
+#[cfg(feature = "triage")]
+fn cold_then_warm(
+    dir: &Path,
+    stub: &support::api_stub::ApiStub,
+) -> (String, String) {
+    let first = run_with_config(dir, TRIAGE_ON, stub, &[]);
+    let first = String::from_utf8(first.stdout).expect("utf-8");
+    assert_eq!(stub.request_count(), 2, "{first}");
+    let second = run_with_config(dir, TRIAGE_ON, stub, &[]);
+    assert_eq!(stub.request_count(), 2, "the second run asked nothing");
+    (first, String::from_utf8(second.stdout).expect("utf-8"))
+}
+
+#[cfg(feature = "triage")]
+#[test]
+fn functions_sharing_a_line_keep_their_own_cached_verdicts() {
+    // Given triage is enabled
+    // And one file defines functions a and x on one line
+    // And another file defines functions b and y on one line
+    // And a is paired with b and x with y
+    let dir = TempDir::new().expect("temp dir");
+    let filter = |name: &str| {
+        format!(
+            "fn {name}(xs: &[i32]) -> Vec<i32> {{ let mut ys = Vec::new(); \
+             for x in xs {{ if x % 2 == 1 {{ ys.push(x + 1); }} }} ys }}"
+        )
+    };
+    let one_line =
+        |a: &str, x: &str| format!("{} {}\n", filter(a), loop_and_match(x).replace('\n', " "));
+    write(dir.path(), "one.rs", &one_line("alpha", "gamma"));
+    write(dir.path(), "two.rs", &one_line("beta", "delta"));
+    let stub = stub_telling_pairs_apart(|side| side["name"] == "alpha");
+    // When cargo-crap runs twice against a recording API
+    // Then the first run makes one request per pair
+    // And the second run makes no request
+    let (first, second) = cold_then_warm(dir.path(), &stub);
+    // And each pair carries the verdict its own request returned
+    assert_eq!(second, first);
+    assert!(
+        verdict_of(&second, "alpha").starts_with("parameterisable"),
+        "{second}"
+    );
+    assert!(
+        verdict_of(&second, "gamma").starts_with("same-logic"),
+        "{second}"
+    );
+}
+
+#[cfg(feature = "triage")]
+#[test]
+fn same_named_functions_on_identical_shared_lines_keep_their_own_cached_verdicts() {
+    // Line 2 of every file is the same text, but a string literal left open
+    // by line 1 decides which of its two `run` bodies is code. Every pair
+    // sends the same names and the same excerpts; only the columns of the
+    // active `run` tell the two pairs apart.
+    let line = "\"; fn run(xs: &[i32]) -> Vec<i32> { let mut ys = Vec::new(); \
+                for x in xs { if x % 2 == 1 { ys.push(x + 1); } } ys } fn h() {} \
+                const U: &str = \"; "
+        .to_owned()
+        + &loop_and_match("run").replace('\n', " ")
+        + " fn h() {} const U: &str = \"";
+    let open = format!("const S: &str = \"\n{line}\n;\n");
+    let closed = format!("const S: &str =\n{line}\n\";\n");
+    let dir = TempDir::new().expect("temp dir");
+    write(dir.path(), "a_open.rs", &open);
+    write(dir.path(), "b_open.rs", &open);
+    write(dir.path(), "c_closed.rs", &closed);
+    write(dir.path(), "d_closed.rs", &closed);
+    let stub = stub_telling_pairs_apart(|side| {
+        side["location"]
+            .as_str()
+            .is_some_and(|at| at.contains("a_open.rs"))
+    });
+    let (first, second) = cold_then_warm(dir.path(), &stub);
+    let requests = stub.requests();
+    let sent: Vec<_> = requests
+        .iter()
+        .map(|r| {
+            let state = &r.json()["state"];
+            (
+                state["function_a"]["name"].clone(),
+                state["function_a"]["source"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sent[0], sent[1],
+        "the two requests send the same names and source"
+    );
+    assert_eq!(second, first);
+    assert!(
+        verdict_of(&second, "a_open.rs").starts_with("parameterisable"),
+        "{second}"
+    );
+    assert!(
+        verdict_of(&second, "c_closed.rs").starts_with("same-logic"),
+        "{second}"
+    );
 }
 
 #[cfg(feature = "triage")]
@@ -3583,7 +4913,12 @@ fn a_refused_question_discards_the_whole_triage() {
     let base = format!("{}/v1", stub.base_url());
     let out = run_openai_at(dir.path(), &openai_config(""), &base, &[]);
     let plain = untriaged(dir.path(), &[]);
-    assert_eq!(stub.request_count(), 3);
+    // Two or three: the refusal can stop the third request before it starts.
+    assert!(
+        (2..=3).contains(&stub.request_count()),
+        "{}",
+        stub.request_count()
+    );
     // Then no pair carries a triage line
     assert_eq!(out.stdout, plain.stdout);
     assert!(!String::from_utf8_lossy(&out.stdout).contains("triage:"));
@@ -3718,6 +5053,53 @@ const BOTH_KEYS: Keys = Keys {
 };
 
 #[cfg(feature = "triage")]
+fn seed_legacy_verdict(dir: &Path) {
+    let source = |file: &str| {
+        let text = std::fs::read_to_string(dir.join(file)).expect("source");
+        text.trim_end_matches('\n').to_owned()
+    };
+    let entry =
+        cache_file_before_providers(&source("alpha.rs"), &source("beta.rs"), "jev-latest", 1);
+    let cache = dir.join("target/cargo-crap/triage");
+    std::fs::create_dir_all(&cache).expect("cache dir");
+    std::fs::write(
+        cache.join(entry),
+        r#"{"kind":"parameterisable","confidence":0.77,"worth_extracting":1.0,"divergence_risk":0.2}"#,
+    )
+    .expect("cache entry");
+}
+
+#[cfg(feature = "triage")]
+#[test]
+fn s36_cold_rust_request_and_keyless_legacy_cache_hit() {
+    let cold = alpha_beta_tree();
+    let stub = same_logic_stub();
+    let output = run_against(cold.path(), TRIAGE_ON, &stub.base_url(), true, &[]);
+    assert!(output.status.success());
+    assert_eq!(stub.request_count(), 1);
+    assert_eq!(
+        rooted(&stub.requests()[0].body, cold.path()),
+        typesafe_golden()
+    );
+
+    let seeded = alpha_beta_tree();
+    seed_legacy_verdict(seeded.path());
+    let output = run_against(seeded.path(), TRIAGE_ON, &stub.base_url(), false, &[]);
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("triage: parameterisable")
+    );
+    assert!(
+        !String::from_utf8(output.stderr)
+            .unwrap()
+            .contains(TRIAGE_SKIPPED)
+    );
+    assert_eq!(stub.request_count(), 1);
+}
+
+#[cfg(feature = "triage")]
 #[test]
 fn existing_typesafe_verdicts_stay_cached_across_the_upgrade() {
     // Given a verdict cache entry stored under the key spec 30 computes for a
@@ -3726,19 +5108,7 @@ fn existing_typesafe_verdicts_stay_cached_across_the_upgrade() {
     // a side's source is its lines without the final newline, and TypeSafe's
     // default model is jev-latest. A failure here may mean one of those moved.
     let dir = alpha_beta_tree();
-    let source = |file: &str| {
-        let text = std::fs::read_to_string(dir.path().join(file)).expect("source");
-        text.trim_end_matches('\n').to_owned()
-    };
-    let entry =
-        cache_file_before_providers(&source("alpha.rs"), &source("beta.rs"), "jev-latest", 1);
-    let cache = dir.path().join("target/cargo-crap/triage");
-    std::fs::create_dir_all(&cache).expect("cache dir");
-    std::fs::write(
-        cache.join(entry),
-        r#"{"kind":"parameterisable","confidence":0.77,"worth_extracting":1.0,"divergence_risk":0.2}"#,
-    )
-    .expect("cache entry");
+    seed_legacy_verdict(dir.path());
     // And neither body has changed
     let stub = both_providers_stub("same_logic");
     // When cargo-crap runs with triage enabled and no provider named
@@ -6350,5 +7720,3105 @@ fn a_baseline_with_no_duplicate_record_shows_every_group() {
         let (section, rows) = duplicate_rows(&stdout);
         assert_eq!(rows.len(), 2, "{section}");
         assert!(rows.iter().all(|r| r.starts_with("| 🔴 |")), "{section}");
+    }
+}
+
+// ── Spec 38: a triage budget ──────────────────────────────────────────────
+
+#[test]
+fn a_negative_budget_is_a_configuration_error() {
+    // Given `.cargo-crap.toml` sets `max-requests = -1` under
+    // `[duplicates.triage]`
+    let dir = TempDir::new().expect("temp dir");
+    write(
+        dir.path(),
+        ".cargo-crap.toml",
+        "[duplicates.triage]\nmax-requests = -1\n",
+    );
+    // When I run `cargo crap --duplicates`
+    let out = run_inside(dir.path(), "human", &["--duplicates"]);
+    // Then the run exits 2
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    // And stderr names `max-requests`, rejected as a value rather than as
+    // an unknown key
+    let stderr = String::from_utf8(out.stderr).expect("utf-8");
+    assert!(stderr.contains("max-requests"), "{stderr}");
+    assert!(stderr.contains("expected u32"), "{stderr}");
+    assert!(!stderr.contains("unknown field"), "{stderr}");
+}
+
+/// A triage config pairing only identical shapes, with `budget` as its
+/// `max-requests` line, or none.
+#[cfg(feature = "triage")]
+fn budget_config(budget: &str) -> String {
+    format!(
+        "[duplicates]\nenabled = true\nthreshold = 1.0\n\n[duplicates.triage]\nenabled = true\n{budget}"
+    )
+}
+
+/// Which duplicate groups of a JSON report carry a verdict, in order.
+#[cfg(feature = "triage")]
+fn triaged_groups(stdout: &[u8]) -> Vec<bool> {
+    let doc: serde_json::Value = serde_json::from_slice(stdout).expect("one JSON document");
+    doc["duplicate_groups"]
+        .as_array()
+        .expect("groups")
+        .iter()
+        .map(|g| g.get("triage").is_some())
+        .collect()
+}
+
+#[cfg(feature = "triage")]
+fn same_logic_stub() -> support::api_stub::ApiStub {
+    use support::api_stub::{ApiStub, Reply};
+    ApiStub::scripted(vec![Reply::json(&triage_answer_worth(
+        "same_logic",
+        0.9,
+        3.0,
+    ))])
+}
+
+#[cfg(feature = "triage")]
+#[test]
+fn groups_past_the_budget_stay_untriaged() {
+    // Given triage is enabled with `max-requests = 2`
+    // And a tree with five duplicate groups, none of them cached
+    let dir = TempDir::new().expect("temp dir");
+    write(dir.path(), "pairs.rs", &shaped_pairs(0..5));
+    let stub = same_logic_stub();
+    // When I run `cargo crap --duplicates`
+    let out = run_with_config(
+        dir.path(),
+        &budget_config("max-requests = 2\n"),
+        &stub,
+        &["--format", "json"],
+    );
+    let stderr = String::from_utf8(out.stderr.clone()).expect("utf-8");
+    // Then exactly two triage requests are made
+    assert_eq!(stub.request_count(), 2, "{stderr}");
+    // And the two strongest groups carry a verdict and the other three do not
+    assert_eq!(
+        triaged_groups(&out.stdout),
+        [true, true, false, false, false]
+    );
+    // And stderr warns once that 3 groups were left untriaged and names
+    // `max-requests`
+    assert_eq!(
+        stderr.matches("left 3 duplicate groups untriaged").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(stderr.contains("max-requests"), "{stderr}");
+}
+
+#[cfg(feature = "triage")]
+#[test]
+fn cached_verdicts_do_not_count_against_the_budget() {
+    // Given triage is enabled with `max-requests = 1`
+    // And three duplicate groups whose verdicts are cached
+    let dir = TempDir::new().expect("temp dir");
+    write(dir.path(), "pairs.rs", &shaped_pairs(0..3));
+    let warm = same_logic_stub();
+    run_with_config(dir.path(), &budget_config(""), &warm, &["--format", "json"]);
+    assert_eq!(warm.request_count(), 3, "the three are cached");
+    // And two new groups that are not
+    write(dir.path(), "more.rs", &shaped_pairs(3..5));
+    let stub = same_logic_stub();
+    // When I run `cargo crap --duplicates`
+    let out = run_with_config(
+        dir.path(),
+        &budget_config("max-requests = 1\n"),
+        &stub,
+        &["--format", "json"],
+    );
+    let stderr = String::from_utf8(out.stderr.clone()).expect("utf-8");
+    // Then exactly one triage request is made
+    assert_eq!(stub.request_count(), 1, "{stderr}");
+    // And four groups carry a verdict
+    let triaged = triaged_groups(&out.stdout);
+    assert_eq!(triaged.iter().filter(|t| **t).count(), 4, "{triaged:?}");
+    // And stderr warns that 1 group was left untriaged
+    assert!(
+        stderr.contains("left 1 duplicate group untriaged"),
+        "{stderr}"
+    );
+}
+
+#[cfg(feature = "triage")]
+#[test]
+fn a_budget_of_0_asks_nothing_and_needs_no_key() {
+    // Given triage is enabled with `max-requests = 0`
+    // And one duplicate group whose verdict is cached and one that is not
+    let dir = TempDir::new().expect("temp dir");
+    write(dir.path(), "pairs.rs", &shaped_pairs(0..1));
+    let warm = same_logic_stub();
+    run_with_config(dir.path(), &budget_config(""), &warm, &["--format", "json"]);
+    assert_eq!(warm.request_count(), 1, "the first group is cached");
+    write(dir.path(), "more.rs", &shaped_pairs(1..2));
+    // And no API key is set
+    let stub = same_logic_stub();
+    // When I run `cargo crap --duplicates`
+    let out = triage_run(dir.path(), &budget_config("max-requests = 0\n"))
+        .env("TYPESAFE_BASE_URL", stub.base_url())
+        .args(["--format", "json"])
+        .output()
+        .expect("cargo-crap runs");
+    let stderr = String::from_utf8(out.stderr.clone()).expect("utf-8");
+    // Then no triage request is made
+    assert_eq!(stub.request_count(), 0, "{stderr}");
+    // And the cached group carries its verdict
+    let triaged = triaged_groups(&out.stdout);
+    assert_eq!(
+        triaged.iter().filter(|t| **t).count(),
+        1,
+        "{triaged:?} {stderr}"
+    );
+    // And stderr warns that 1 group was left untriaged, and says nothing
+    // about a missing key
+    assert!(
+        stderr.contains("left 1 duplicate group untriaged"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("API_KEY"), "{stderr}");
+}
+
+#[cfg(feature = "triage")]
+#[test]
+fn without_a_budget_every_group_is_asked() {
+    // Given triage is enabled with no `max-requests`
+    // And a tree with five duplicate groups, none of them cached
+    let dir = TempDir::new().expect("temp dir");
+    write(dir.path(), "pairs.rs", &shaped_pairs(0..5));
+    let stub = same_logic_stub();
+    // When I run `cargo crap --duplicates`
+    let out = run_with_config(dir.path(), &budget_config(""), &stub, &["--format", "json"]);
+    let stderr = String::from_utf8(out.stderr).expect("utf-8");
+    // Then five triage requests are made
+    assert_eq!(stub.request_count(), 5, "{stderr}");
+    // And stderr has no budget warning
+    assert!(!stderr.contains("budget"), "{stderr}");
+}
+
+#[cfg(feature = "triage")]
+#[test]
+fn a_budget_that_covers_every_group_says_nothing() {
+    // Given triage is enabled with `max-requests = 10`
+    // And a tree with five duplicate groups, none of them cached
+    let dir = TempDir::new().expect("temp dir");
+    write(dir.path(), "pairs.rs", &shaped_pairs(0..5));
+    let stub = same_logic_stub();
+    // When I run `cargo crap --duplicates`
+    let out = run_with_config(
+        dir.path(),
+        &budget_config("max-requests = 10\n"),
+        &stub,
+        &["--format", "json"],
+    );
+    let stderr = String::from_utf8(out.stderr).expect("utf-8");
+    // Then five triage requests are made
+    assert_eq!(stub.request_count(), 5, "{stderr}");
+    // And stderr has no budget warning
+    assert!(!stderr.contains("budget"), "{stderr}");
+}
+
+#[cfg(feature = "triage")]
+#[test]
+fn the_budget_goes_to_the_strongest_group_first() {
+    // Given a budget of 1 and two groups, the stronger one last by location
+    let dir = TempDir::new().expect("temp dir");
+    write(
+        dir.path(),
+        "a.rs",
+        r"fn tally_a(a: i32, b: i32) -> i32 {
+    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+    let mut acc = 0;
+    for v in lo..hi {
+        acc += match v % 4 {
+            0 => v * 2,
+            1 => -v,
+            _ => 1,
+        };
+    }
+    acc.max(0)
+}
+fn tally_b(a: i32, b: i32) -> i32 {
+    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+    let mut acc = 0;
+    for v in lo..hi {
+        acc += match v % 4 {
+            0 => v * 2,
+            1 => -v,
+            2 => v,
+            _ => 1,
+        };
+    }
+    acc.max(0)
+}
+",
+    );
+    write(
+        dir.path(),
+        "z.rs",
+        r#"fn shout_a(words: &[&str]) -> String {
+    let mut out = String::new();
+    for w in words.iter().rev() {
+        out.push_str(&w.to_uppercase());
+        out.push_str(", ");
+    }
+    out.truncate(out.len().saturating_sub(2));
+    format!("[{out}]")
+}
+fn shout_b(words: &[&str]) -> String {
+    let mut out = String::new();
+    for w in words.iter().rev() {
+        out.push_str(&w.to_uppercase());
+        out.push_str(", ");
+    }
+    out.truncate(out.len().saturating_sub(2));
+    format!("[{out}]")
+}
+"#,
+    );
+    let config = "[duplicates]\nenabled = true\nthreshold = 0.5\n\n[duplicates.triage]\nenabled = true\nmax-requests = 1\n";
+    let stub = same_logic_stub();
+    // When cargo-crap runs
+    let out = run_with_config(dir.path(), config, &stub, &["--format", "json"]);
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON document");
+    // Then the one request is about the stronger group, wherever it sits
+    assert_eq!(stub.request_count(), 1);
+    for group in doc["duplicate_groups"].as_array().expect("groups") {
+        let strong = group["members"][0]["function"] == "shout_a";
+        assert_eq!(group.get("triage").is_some(), strong, "{group}");
+    }
+}
+
+#[cfg(feature = "triage")]
+#[test]
+fn the_pr_comment_says_why_rows_have_no_verdict() {
+    // Given triage is enabled with `max-requests = 1`
+    // And a tree with three duplicate groups, none of them cached
+    let dir = TempDir::new().expect("temp dir");
+    write(dir.path(), "pairs.rs", &shaped_pairs(0..3));
+    let stub = same_logic_stub();
+    let config = budget_config("max-requests = 1\n");
+    // When I run `cargo crap --duplicates --format pr-comment`
+    let out = run_with_config(dir.path(), &config, &stub, &["--format", "pr-comment"]);
+    let stdout = String::from_utf8(out.stdout).expect("utf-8");
+    let (section, rows) = duplicate_rows(&stdout);
+    // Then the table has three rows, the first with a verdict and two with
+    // empty verdict cells
+    assert_eq!(rows.len(), 3, "{section}");
+    assert!(rows[0].starts_with("| 🔴 |"), "{section}");
+    assert!(
+        rows[1..].iter().all(|r| r.starts_with("|  | ")),
+        "{section}"
+    );
+    // And a line under the table reads
+    // "2 candidates were not triaged: the run's triage budget ran out."
+    let line = "\n2 candidates were not triaged: the run's triage budget ran out.\n";
+    assert!(section.contains(line), "{section}");
+    // When I run the same with `--format markdown` on a tree with no cached
+    // verdicts
+    let fresh = TempDir::new().expect("temp dir");
+    write(fresh.path(), "pairs.rs", &shaped_pairs(0..3));
+    let out = run_with_config(fresh.path(), &config, &stub, &["--format", "markdown"]);
+    // Then the same line is under the table
+    let stdout = String::from_utf8(out.stdout).expect("utf-8");
+    assert!(stdout.contains(line), "{stdout}");
+}
+
+#[cfg(feature = "triage")]
+#[test]
+fn json_counts_the_groups_the_budget_skipped() {
+    // Given triage is enabled with `max-requests = 1`
+    // And a tree with three duplicate groups, none of them cached
+    let dir = TempDir::new().expect("temp dir");
+    write(dir.path(), "pairs.rs", &shaped_pairs(0..3));
+    let stub = same_logic_stub();
+    // When I run `cargo crap --duplicates --format json`
+    let out = run_with_config(
+        dir.path(),
+        &budget_config("max-requests = 1\n"),
+        &stub,
+        &["--format", "json"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stub.request_count(), 1);
+    // Then one group carries `triage` and two do not
+    assert_eq!(triaged_groups(&out.stdout), [true, false, false]);
+    // And the envelope's `untriaged_groups` is 2
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    assert_eq!(doc["untriaged_groups"], 2, "{doc}");
+    let validator = schemas::compile("schemas/report-v1.json");
+    assert!(validator.is_valid(&doc), "{doc}");
+    // When the budget covers every group
+    let fresh = TempDir::new().expect("temp dir");
+    write(fresh.path(), "pairs.rs", &shaped_pairs(0..3));
+    let covering = same_logic_stub();
+    let out = run_with_config(
+        fresh.path(),
+        &budget_config("max-requests = 10\n"),
+        &covering,
+        &["--format", "json"],
+    );
+    assert_eq!(covering.request_count(), 3);
+    // Then the envelope has no `untriaged_groups` key
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    assert_eq!(triaged_groups(&out.stdout), [true, true, true]);
+    assert!(doc.get("untriaged_groups").is_none(), "{doc}");
+}
+
+#[cfg(feature = "triage")]
+#[test]
+fn the_human_table_says_why_rows_have_no_verdict() {
+    // Given triage is enabled with `max-requests = 1`
+    // And a tree with three duplicate groups, none of them cached
+    let dir = TempDir::new().expect("temp dir");
+    write(dir.path(), "pairs.rs", &shaped_pairs(0..3));
+    let stub = same_logic_stub();
+    // When I run `cargo crap --duplicates`
+    let out = run_with_config(dir.path(), &budget_config("max-requests = 1\n"), &stub, &[]);
+    // Then a line under the duplicates table reads
+    // "2 candidates were not triaged: the run's triage budget ran out."
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let stdout = String::from_utf8(out.stdout).expect("utf-8");
+    let section = &stdout[stdout.find("3 duplicate candidates:").expect(&stderr)..];
+    assert_eq!(section.matches("  triage: ").count(), 1, "{section}");
+    let line = "\n2 candidates were not triaged: the run's triage budget ran out.\n";
+    assert!(section.ends_with(line), "{section}");
+}
+
+#[cfg(feature = "triage")]
+#[test]
+fn on_a_delta_run_the_human_line_names_the_new_candidates() {
+    // Given triage is enabled with `max-requests = 1`
+    // And a baseline recorded with `--duplicates` holding two groups that are
+    // still present
+    // And the current tree adds two new pairs
+    // (built twice, so the second run starts from an empty verdict cache)
+    let tree = || {
+        let (dir, store) = (
+            TempDir::new().expect("temp dir"),
+            TempDir::new().expect("temp dir"),
+        );
+        write(dir.path(), "pairs.rs", &shaped_pairs(0..2));
+        write(
+            dir.path(),
+            ".cargo-crap.toml",
+            "[duplicates]\nenabled = true\nthreshold = 1.0\n",
+        );
+        let baseline = record_duplicates(dir.path(), store.path());
+        write(dir.path(), "more.rs", &shaped_pairs(2..4));
+        (dir, store, baseline)
+    };
+    let (dir, _store, baseline) = tree();
+    let stub = same_logic_stub();
+    // When I run `cargo crap --duplicates --baseline base.json`
+    let out = run_with_config(
+        dir.path(),
+        &budget_config("max-requests = 1\n"),
+        &stub,
+        &["--baseline", baseline.to_str().expect("utf-8")],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let stdout = String::from_utf8(out.stdout).expect("utf-8");
+    // Then the human section lists all four groups
+    let section = &stdout[stdout.find("4 duplicate candidates:").expect(&stderr)..];
+    // And a line under it reads
+    // "1 of the 2 new candidates was not triaged: the run's triage budget
+    // ran out."
+    let line = "\n1 of the 2 new candidates was not triaged: the run's triage budget ran out.\n";
+    assert!(section.ends_with(line), "{section}");
+    // When I run the same with `--format json`
+    let (dir, _store, baseline) = tree();
+    let stub = same_logic_stub();
+    let out = run_with_config(
+        dir.path(),
+        &budget_config("max-requests = 1\n"),
+        &stub,
+        &[
+            "--baseline",
+            baseline.to_str().expect("utf-8"),
+            "--format",
+            "json",
+        ],
+    );
+    // Then the envelope's `untriaged_groups` is 1
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    assert_eq!(doc["untriaged_groups"], 1, "{doc}");
+    let validator = schemas::compile("schemas/delta-v2.json");
+    assert!(validator.is_valid(&doc), "{doc}");
+}
+
+#[cfg(feature = "triage")]
+#[test]
+fn on_a_delta_run_the_budget_goes_to_the_new_groups() {
+    // Given triage is enabled with `max-requests = 1`
+    // And a baseline recorded with `--duplicates` holding two groups that are
+    // still present
+    let (dir, store) = (
+        TempDir::new().expect("temp dir"),
+        TempDir::new().expect("temp dir"),
+    );
+    write(dir.path(), "pairs.rs", &shaped_pairs(0..2));
+    write(
+        dir.path(),
+        ".cargo-crap.toml",
+        "[duplicates]\nenabled = true\nthreshold = 1.0\n",
+    );
+    let baseline = record_duplicates(dir.path(), store.path());
+    // And the current tree adds two new pairs
+    write(dir.path(), "more.rs", &shaped_pairs(2..4));
+    let stub = same_logic_stub();
+    // When I run `cargo crap --duplicates --baseline base.json --format pr-comment`
+    let out = run_with_config(
+        dir.path(),
+        &budget_config("max-requests = 1\n"),
+        &stub,
+        &[
+            "--baseline",
+            baseline.to_str().expect("utf-8"),
+            "--format",
+            "pr-comment",
+        ],
+    );
+    let stdout = String::from_utf8(out.stdout).expect("utf-8");
+    let (section, rows) = duplicate_rows(&stdout);
+    // Then exactly one triage request is made, about the stronger new pair
+    assert_eq!(stub.request_count(), 1, "{section}");
+    let asked = &stub.requests()[0].body;
+    assert!(
+        asked.contains("p02_a") && !asked.contains("p00_a"),
+        "{asked}"
+    );
+    assert_eq!(rows.len(), 2, "{section}");
+    assert!(rows[0].starts_with("| 🔴 |"), "{section}");
+    // And the line under the table reads
+    // "1 candidate was not triaged: the run's triage budget ran out."
+    assert!(
+        section.contains("\n1 candidate was not triaged: the run's triage budget ran out.\n"),
+        "{section}"
+    );
+}
+
+#[cfg(feature = "triage")]
+#[test]
+fn a_budget_of_0_on_a_cold_cache_still_explains_the_table() {
+    // Given triage is enabled with `max-requests = 0`
+    // And a tree with two duplicate groups, neither cached
+    let dir = TempDir::new().expect("temp dir");
+    write(dir.path(), "pairs.rs", &shaped_pairs(0..2));
+    let stub = same_logic_stub();
+    // When I run `cargo crap --duplicates --format pr-comment`
+    let out = run_with_config(
+        dir.path(),
+        &budget_config("max-requests = 0\n"),
+        &stub,
+        &["--format", "pr-comment"],
+    );
+    let stdout = String::from_utf8(out.stdout).expect("utf-8");
+    let (section, _) = duplicate_rows(&stdout);
+    // Then the table has no verdict columns
+    assert!(!section.contains("Verdict"), "{section}");
+    // And a line under it reads
+    // "2 candidates were not triaged: the run's triage budget ran out."
+    assert!(
+        section.contains("\n2 candidates were not triaged: the run's triage budget ran out.\n"),
+        "{section}"
+    );
+}
+
+// --- Spec 43 · Structural maintainability signals ---------------------------
+
+// ---- Spec 43 · T4 ----
+
+/// A tree with one trivial function under the given `.cargo-crap.toml`.
+fn signals_tree(config: &str) -> TempDir {
+    let dir = TempDir::new().expect("temp dir");
+    write(dir.path(), "lib.rs", "fn run() -> i32 {\n    1\n}\n");
+    write(dir.path(), ".cargo-crap.toml", config);
+    dir
+}
+
+#[test]
+fn an_unknown_signal_in_the_gate_list_is_a_tool_error() {
+    // Given `[signals] gate = ["nestng"]`
+    let dir = signals_tree("[signals]\ngate = [\"nestng\"]\n");
+    // When the tool runs
+    let out = crap()
+        .current_dir(dir.path())
+        .args(["--path", dir.path().to_str().expect("utf-8")])
+        .output()
+        .expect("runs");
+    // Then it exits 2
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    // And stderr names "nestng" and lists the valid signal names
+    let stderr = String::from_utf8(out.stderr).expect("utf-8");
+    assert!(stderr.contains("\"nestng\""), "{stderr}");
+    for name in ["nesting", "lines", "bumps", "bool-ops", "stubs", "panics"] {
+        assert!(stderr.contains(name), "{name}: {stderr}");
+    }
+}
+
+#[test]
+fn a_negative_limit_is_a_tool_error() {
+    // Given `[signals.limits] nesting = -1`
+    let dir = signals_tree("[signals.limits]\nnesting = -1\n");
+    // When the tool runs
+    let out = crap()
+        .current_dir(dir.path())
+        .args(["--path", dir.path().to_str().expect("utf-8")])
+        .output()
+        .expect("runs");
+    // Then it exits 2
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    // And stderr names `signals.limits.nesting`
+    let stderr = String::from_utf8(out.stderr).expect("utf-8");
+    assert!(stderr.contains("signals.limits.nesting"), "{stderr}");
+}
+
+// ---- Spec 43 · T5 ----
+
+/// One function per line shape the signals tell apart, under an optional
+/// `.cargo-crap.toml`.
+fn shaped_tree(config: Option<&str>) -> TempDir {
+    let dir = TempDir::new().expect("temp dir");
+    write(
+        dir.path(),
+        "lib.rs",
+        "fn straight() -> i32 {
+    let a = 1;
+    a + 1
+}
+
+fn shaped(xs: &[i32]) -> i32 {
+    let mut n = 0;
+    for x in xs {
+        if *x > 0 && *x < 9 {
+            n += x.checked_add(1).unwrap();
+        }
+    }
+    n
+}
+",
+    );
+    if let Some(config) = config {
+        write(dir.path(), ".cargo-crap.toml", config);
+    }
+    dir
+}
+
+const SIGNALS_ON: &str = "[signals]\nenabled = true\n";
+
+/// Run `format` from `dir` and return stdout.
+fn stdout_of(
+    dir: &Path,
+    extra: &[&str],
+) -> String {
+    let out = crap()
+        .current_dir(dir)
+        .args(["--path", dir.to_str().expect("utf-8")])
+        .args(extra)
+        .assert()
+        .success();
+    String::from_utf8(out.get_output().stdout.clone()).expect("utf-8")
+}
+
+/// The entry for `function` in a JSON report or delta.
+fn entry<'a>(
+    doc: &'a serde_json::Value,
+    function: &str,
+) -> &'a serde_json::Value {
+    doc["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|e| e["function"] == function)
+        .unwrap_or_else(|| panic!("no entry for {function}: {doc}"))
+}
+
+#[test]
+fn straight_line_code_has_zero_shape_signals() {
+    // Given a function whose body is `let a = 1; a + 1`
+    // And `[signals] enabled = true`
+    let dir = shaped_tree(Some(SIGNALS_ON));
+    // When the run writes JSON
+    let doc = json_run(dir.path(), &["--path", dir.path().to_str().expect("utf-8")]);
+    // Then the entry's signals are nesting 0, bumps 0, bool_ops 0, stubs 0, panics 0
+    let signals = &entry(&doc, "straight")["signals"];
+    for key in ["nesting", "bumps", "bool_ops", "stubs", "panics"] {
+        assert_eq!(signals[key], 0, "{key}: {signals}");
+    }
+    assert_eq!(signals["lines"], 4, "{signals}");
+}
+
+#[test]
+fn signals_are_off_by_default_and_nothing_changes() {
+    // Given a project with no `[signals]` table in `.cargo-crap.toml`.
+    // Both configurations run in this one directory, so every path in the
+    // output is the same and the outputs compare byte for byte on every
+    // platform (JSON escapes Windows separators; GitHub escapes `:`).
+    let dir = shaped_tree(None);
+    let config = dir.path().join(".cargo-crap.toml");
+    let baseline_of = |dir: &Path| {
+        let file = dir.join("baseline.json");
+        fs::write(&file, stdout_of(dir, &["--format", "json"])).expect("write");
+        file.to_str().expect("utf-8").to_owned()
+    };
+    let baseline = baseline_of(dir.path());
+    let both = |args: &[&str]| {
+        let _ = fs::remove_file(&config);
+        let plain = stdout_of(dir.path(), args);
+        fs::write(&config, "[signals]\nenabled = false\n").expect("write config");
+        let off = stdout_of(dir.path(), args);
+        (plain, off)
+    };
+    // When the tool runs in any format, with or without --baseline
+    for format in [
+        "human",
+        "json",
+        "github",
+        "markdown",
+        "pr-comment",
+        "sarif",
+        "shields",
+    ] {
+        let (a, b) = both(&["--format", format]);
+        // Then the output is the same as with signals explicitly off
+        assert_eq!(a, b, "{format}");
+        assert!(
+            !a.contains("signals") && !a.contains("reasons"),
+            "{format}: {a}"
+        );
+        if format == "sarif" {
+            continue; // SARIF refuses --baseline.
+        }
+        let (a, b) = both(&["--format", format, "--baseline", &baseline]);
+        assert_eq!(a, b, "{format} --baseline");
+        // And no JSON entry has a `signals`, `baseline_signals` or `reasons` key
+        assert!(
+            !a.contains("signals") && !a.contains("reasons"),
+            "{format} --baseline: {a}"
+        );
+    }
+    // And a baseline recorded with signals changes nothing for a run
+    // without them: it reads exactly like the same baseline without signals
+    let dir = shaped_tree(Some(SIGNALS_ON));
+    let with = baseline_of(dir.path());
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&with).expect("read")).expect("JSON");
+    assert!(doc.to_string().contains("\"signals\""), "{doc}");
+    for e in doc["entries"].as_array_mut().expect("entries") {
+        e.as_object_mut().expect("object").remove("signals");
+    }
+    let without = dir.path().join("plain-baseline.json");
+    fs::write(&without, doc.to_string()).expect("write");
+    let without = without.to_str().expect("utf-8").to_owned();
+    fs::remove_file(dir.path().join(".cargo-crap.toml")).expect("signals off");
+    for format in ["human", "json", "github", "markdown", "pr-comment"] {
+        let a = stdout_of(dir.path(), &["--format", format, "--baseline", &with]);
+        let b = stdout_of(dir.path(), &["--format", format, "--baseline", &without]);
+        assert_eq!(a, b, "{format} against a baseline with signals");
+        assert!(
+            !a.contains("signals") && !a.contains("reasons"),
+            "{format}: {a}"
+        );
+    }
+}
+
+#[test]
+fn enabling_signals_leaves_every_crap_score_untouched() {
+    // Given the same project
+    let off = shaped_tree(None);
+    let on = shaped_tree(Some(SIGNALS_ON));
+    // When the tool runs once without `[signals]` and once with it enabled
+    let a = json_run(off.path(), &["--path", off.path().to_str().expect("utf-8")]);
+    let b = json_run(on.path(), &["--path", on.path().to_str().expect("utf-8")]);
+    // Then every entry's cyclomatic, coverage and crap values are equal
+    for function in ["straight", "shaped"] {
+        for key in ["cyclomatic", "coverage", "crap"] {
+            assert_eq!(
+                entry(&a, function)[key],
+                entry(&b, function)[key],
+                "{function}.{key}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_json_report_carries_signals_per_entry() {
+    // Given `[signals] enabled = true` and `--format json`
+    let dir = shaped_tree(Some(SIGNALS_ON));
+    // When the envelope is written
+    let doc = json_run(dir.path(), &["--path", dir.path().to_str().expect("utf-8")]);
+    // Then every entry has a `signals` object with the six keys, all
+    // non-negative integers
+    for e in doc["entries"].as_array().expect("entries") {
+        let signals = e["signals"].as_object().expect("a signals object");
+        let mut keys: Vec<&str> = signals.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["bool_ops", "bumps", "lines", "nesting", "panics", "stubs"]
+        );
+        assert!(signals.values().all(|v| v.as_u64().is_some()), "{e}");
+    }
+    let shaped = &entry(&doc, "shaped")["signals"];
+    assert_eq!(shaped["nesting"], 2, "{shaped}");
+    assert_eq!(shaped["bool_ops"], 1, "{shaped}");
+    assert_eq!(shaped["panics"], 1, "{shaped}");
+    assert_matches_schema("schemas/report-v1.json", &doc);
+}
+
+// ---- Spec 43 · T6 ----
+
+/// Record `dir`'s JSON report as `baseline.json`, letting `edit` change it
+/// first, and return the file's path.
+fn edited_baseline(
+    dir: &Path,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> String {
+    let mut doc = json_run(dir, &["--path", dir.to_str().expect("utf-8")]);
+    edit(&mut doc);
+    let file = dir.join("baseline.json");
+    fs::write(&file, doc.to_string()).expect("write baseline");
+    file.to_str().expect("utf-8").to_owned()
+}
+
+/// The baseline entry for `function`, mutably.
+fn entry_mut<'a>(
+    doc: &'a mut serde_json::Value,
+    function: &str,
+) -> &'a mut serde_json::Value {
+    doc["entries"]
+        .as_array_mut()
+        .expect("entries")
+        .iter_mut()
+        .find(|e| e["function"] == function)
+        .unwrap_or_else(|| panic!("no entry for {function}"))
+}
+
+/// The JSON delta of `dir` against `baseline`, with any extra arguments.
+fn delta_run(
+    dir: &Path,
+    baseline: &str,
+    extra: &[&str],
+) -> std::process::Output {
+    crap()
+        .current_dir(dir)
+        .args(["--path", dir.to_str().expect("utf-8")])
+        .args(["--format", "json", "--baseline", baseline])
+        .args(extra)
+        .output()
+        .expect("runs")
+}
+
+fn delta_doc(out: &std::process::Output) -> serde_json::Value {
+    serde_json::from_slice(&out.stdout).expect("one JSON document")
+}
+
+/// The reasons of `function`'s delta entry, as (signal, value, baseline).
+fn reasons_of(
+    doc: &serde_json::Value,
+    function: &str,
+) -> Vec<serde_json::Value> {
+    entry(doc, function)["reasons"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn reason<'a>(
+    reasons: &'a [serde_json::Value],
+    signal: &str,
+) -> &'a serde_json::Value {
+    reasons
+        .iter()
+        .find(|r| r["signal"] == signal)
+        .unwrap_or_else(|| panic!("no {signal} reason in {reasons:?}"))
+}
+
+#[test]
+fn an_unchanged_or_improved_signal_produces_no_reason() {
+    // Given a baseline where a function has nesting 5
+    let dir = shaped_tree(Some(SIGNALS_ON));
+    let baseline = edited_baseline(dir.path(), |doc| {
+        entry_mut(doc, "shaped")["signals"]["nesting"] = 5.into();
+    });
+    // And a current run where it has nesting 2 (it is 2 in the tree)
+    // When the tool runs with --baseline
+    let out = delta_run(dir.path(), &baseline, &[]);
+    assert!(out.status.success(), "{out:?}");
+    // Then the delta entry has no reason for "nesting"
+    let doc = delta_doc(&out);
+    assert_eq!(entry(&doc, "shaped")["signals"]["nesting"], 2);
+    assert!(
+        reasons_of(&doc, "shaped")
+            .iter()
+            .all(|r| r["signal"] != "nesting"),
+        "{doc}"
+    );
+    assert_matches_schema("schemas/delta-v2.json", &doc);
+}
+
+#[test]
+fn a_moved_function_is_compared_with_its_old_location() {
+    // Given a baseline where `apply_patch` lives in `src/sync.rs` with bumps 1
+    let dir = TempDir::new().expect("temp dir");
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("sync")).expect("mkdir");
+    write(dir.path(), ".cargo-crap.toml", SIGNALS_ON);
+    let one_bump = "fn apply_patch(a: bool, b: bool) {\n    if a {\n        if b {\n            f();\n        }\n    }\n}\n";
+    write(&src, "sync.rs", one_bump);
+    let baseline = edited_baseline(dir.path(), |_| {});
+    // And a current run where it lives in `src/sync/patch.rs` with bumps 2
+    fs::remove_file(src.join("sync.rs")).expect("move away");
+    let two_bumps = "fn apply_patch(a: bool, b: bool) {\n    if a {\n        if b {\n            f();\n        }\n    }\n    if b {\n        if a {\n            g();\n        }\n    }\n}\n";
+    write(&src.join("sync"), "patch.rs", two_bumps);
+    // When the tool runs with --baseline
+    let out = delta_run(dir.path(), &baseline, &[]);
+    assert!(out.status.success(), "{out:?}");
+    let doc = delta_doc(&out);
+    // Then the delta entry has previous_file `src/sync.rs`
+    let moved = entry(&doc, "apply_patch");
+    assert!(
+        moved["previous_file"]
+            .as_str()
+            .is_some_and(|p| p.replace('\\', "/").ends_with("src/sync.rs")),
+        "{moved}"
+    );
+    // And a reason with signal "bumps", value 2 and baseline 1
+    let reasons = reasons_of(&doc, "apply_patch");
+    let bumps = reason(&reasons, "bumps");
+    assert_eq!(
+        (&bumps["value"], &bumps["baseline"]),
+        (&2.into(), &1.into())
+    );
+}
+
+/// `apply_patch` with a `todo!()` on line 31, a `.unwrap()` on line 44 and
+/// its deepest nesting in the top-level statement spanning lines 151–188.
+fn located_source() -> String {
+    let mut lines = vec!["fn apply_patch(x: Option<i32>) {".to_owned()];
+    let pad = |lines: &mut Vec<String>, upto: usize| {
+        while lines.len() < upto - 1 {
+            lines.push("    // padding".to_owned());
+        }
+    };
+    pad(&mut lines, 31);
+    lines.push("    todo!();".to_owned());
+    pad(&mut lines, 44);
+    lines.push("    let v = x.unwrap();".to_owned());
+    pad(&mut lines, 151);
+    lines.push("    if v > 0 {".to_owned()); // line 151
+    lines.push("        if v < 9 {".to_owned());
+    lines.push("            for _ in 0..v {".to_owned());
+    pad(&mut lines, 186);
+    lines.push("            }".to_owned()); // line 186
+    lines.push("        }".to_owned()); // line 187
+    lines.push("    }".to_owned()); // line 188
+    lines.push("}".to_owned());
+    lines.join("\n") + "\n"
+}
+
+#[test]
+fn each_reason_points_at_the_code_to_change() {
+    // Given a function with a `todo!()` on line 31, a `.unwrap()` on line
+    // 44, and a nesting regression whose deepest construct sits in the
+    // top-level statement spanning lines 151–188
+    let dir = TempDir::new().expect("temp dir");
+    write(dir.path(), ".cargo-crap.toml", SIGNALS_ON);
+    write(dir.path(), "lib.rs", &located_source());
+    let baseline = edited_baseline(dir.path(), |doc| {
+        let signals = &mut entry_mut(doc, "apply_patch")["signals"];
+        signals["nesting"] = 1.into();
+        signals["stubs"] = 0.into();
+        signals["panics"] = 0.into();
+    });
+    // When the delta JSON is written
+    let out = delta_run(dir.path(), &baseline, &[]);
+    let doc = delta_doc(&out);
+    let reasons = reasons_of(&doc, "apply_patch");
+    let spans = |signal: &str| reason(&reasons, signal)["spans"].clone();
+    // Then the "stubs" reason has spans [31–31]
+    assert_eq!(
+        spans("stubs"),
+        serde_json::json!([{"start": 31, "end": 31}])
+    );
+    // And the "panics" reason has spans [44–44]
+    assert_eq!(
+        spans("panics"),
+        serde_json::json!([{"start": 44, "end": 44}])
+    );
+    // And the "nesting" reason has spans [151–188]
+    assert_eq!(
+        spans("nesting"),
+        serde_json::json!([{"start": 151, "end": 188}])
+    );
+    assert_matches_schema("schemas/delta-v2.json", &doc);
+}
+
+#[test]
+fn a_crap_regression_gets_an_add_tests_reason() {
+    // Given `[signals] enabled = true`
+    // And a function whose CRAP regressed from 18.0 with uncovered ranges
+    // 142–158 and 171
+    let dir = TempDir::new().expect("temp dir");
+    write(dir.path(), ".cargo-crap.toml", SIGNALS_ON);
+    let mut source: Vec<String> = (1..140).map(|_| "// padding".to_owned()).collect();
+    source.push("fn grow(a: bool, b: bool, c: bool) -> i32 {".to_owned()); // line 140
+    for _ in 141..175 {
+        source.push("    if a && b || c { f(); }".to_owned());
+    }
+    source.push("    0".to_owned());
+    source.push("}".to_owned());
+    write(dir.path(), "lib.rs", &(source.join("\n") + "\n"));
+    let path = dir.path().join("lib.rs");
+    let mut lcov = format!("SF:{}\n", path.display());
+    for line in 141..175 {
+        let hits = u32::from(!((142..=158).contains(&line) || line == 171));
+        writeln!(lcov, "DA:{line},{hits}").expect("a String");
+    }
+    lcov.push_str("end_of_record\n");
+    write(dir.path(), "lcov.info", &lcov);
+    let lcov_path = dir.path().join("lcov.info");
+    let lcov_arg = lcov_path.to_str().expect("utf-8");
+    let mut doc = json_run(
+        dir.path(),
+        &[
+            "--path",
+            dir.path().to_str().expect("utf-8"),
+            "--lcov",
+            lcov_arg,
+        ],
+    );
+    let now = entry(&doc, "grow")["crap"].clone();
+    entry_mut(&mut doc, "grow")["crap"] = 18.0.into();
+    let baseline = dir.path().join("baseline.json");
+    fs::write(&baseline, doc.to_string()).expect("write");
+    // When the delta JSON is written
+    let out = delta_run(
+        dir.path(),
+        baseline.to_str().expect("utf-8"),
+        &["--lcov", lcov_arg],
+    );
+    let doc = delta_doc(&out);
+    // Then the entry has a reason with signal "crap", its score, baseline
+    // 18.0, action "add-tests" and spans [142–158, 171–171]
+    let reasons = reasons_of(&doc, "grow");
+    let crap_reason = reason(&reasons, "crap");
+    assert_eq!(crap_reason["value"], now);
+    assert_eq!(crap_reason["baseline"], 18.0);
+    assert_eq!(crap_reason["action"], "add-tests");
+    assert_eq!(
+        crap_reason["spans"],
+        serde_json::json!([{"start": 142, "end": 158}, {"start": 171, "end": 171}])
+    );
+}
+
+#[test]
+fn a_baseline_recorded_without_signals_warns_and_skips_the_comparison() {
+    // Given a baseline JSON whose entries have no `signals` key
+    let dir = shaped_tree(None);
+    let baseline = edited_baseline(dir.path(), |_| {});
+    assert!(
+        !fs::read_to_string(&baseline)
+            .expect("read")
+            .contains("signals")
+    );
+    // And `[signals] enabled = true`
+    write(dir.path(), ".cargo-crap.toml", SIGNALS_ON);
+    // When the tool runs with --baseline and --fail-regression
+    let out = delta_run(dir.path(), &baseline, &["--fail-regression"]);
+    // Then stderr carries one warning that the baseline has no signals
+    let stderr = String::from_utf8(out.stderr.clone()).expect("utf-8");
+    assert_eq!(
+        stderr.matches("the baseline has no signals").count(),
+        1,
+        "{stderr}"
+    );
+    // And no delta entry has a signal reason
+    let doc = delta_doc(&out);
+    for e in doc["entries"].as_array().expect("entries") {
+        assert!(e.get("reasons").is_none(), "{e}");
+    }
+    // And the exit code depends only on CRAP regressions (there are none)
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+}
+
+// ---- Spec 43 · T7 ----
+
+/// A tree holding `body` as `sync::apply_patch`-style function `name`,
+/// under `config`.
+fn one_function_tree(
+    name: &str,
+    body: &str,
+    config: &str,
+) -> TempDir {
+    let dir = TempDir::new().expect("temp dir");
+    write(dir.path(), ".cargo-crap.toml", config);
+    write(
+        dir.path(),
+        "lib.rs",
+        &format!("fn {name}(a: bool, b: bool) {{\n{body}\n}}\n"),
+    );
+    dir
+}
+
+const NESTED_3: &str = "    if a {\n        if b {\n            for _ in 0..1 {\n                f();\n            }\n        }\n    }";
+
+#[test]
+fn a_gated_signal_regression_trips_the_gate_even_when_crap_is_unchanged() {
+    // Given a baseline where `apply_patch` has nesting 1 and the same CRAP
+    let dir = one_function_tree("apply_patch", NESTED_3, SIGNALS_ON);
+    let baseline = edited_baseline(dir.path(), |doc| {
+        entry_mut(doc, "apply_patch")["signals"]["nesting"] = 1.into();
+    });
+    // And a current run where it has nesting 3 and CRAP unchanged
+    // When the tool runs with --baseline and --fail-regression
+    let out = delta_run(dir.path(), &baseline, &["--fail-regression"]);
+    // Then the exit code is 1
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    // And the delta entry has a nesting reason, value 3, baseline 1,
+    // gating true and action "flatten-nesting"
+    let doc = delta_doc(&out);
+    assert_eq!(entry(&doc, "apply_patch")["status"], "unchanged");
+    let reasons = reasons_of(&doc, "apply_patch");
+    let nesting = reason(&reasons, "nesting");
+    assert_eq!(nesting["value"], 3);
+    assert_eq!(nesting["baseline"], 1);
+    assert_eq!(nesting["gating"], true);
+    assert_eq!(nesting["action"], "flatten-nesting");
+}
+
+#[test]
+fn a_report_only_signal_increase_is_reported_but_does_not_gate() {
+    // Given a baseline where a function has lines 48 … and a current run
+    // where it has more, with no other signal or CRAP change
+    let dir = one_function_tree("long", "    f();", SIGNALS_ON);
+    let baseline = edited_baseline(dir.path(), |doc| {
+        entry_mut(doc, "long")["signals"]["lines"] = 1.into();
+    });
+    // When the tool runs with --baseline and --fail-regression
+    let out = delta_run(dir.path(), &baseline, &["--fail-regression"]);
+    // Then the exit code is 0
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    // And the delta entry has a lines reason, gating false, "split-function"
+    let doc = delta_doc(&out);
+    let reasons = reasons_of(&doc, "long");
+    let lines = reason(&reasons, "lines");
+    assert_eq!(
+        (&lines["value"], &lines["baseline"]),
+        (&3.into(), &1.into())
+    );
+    assert_eq!(lines["gating"], false);
+    assert_eq!(lines["action"], "split-function");
+}
+
+#[test]
+fn a_new_function_with_a_stub_trips_the_gate() {
+    // Given a current run with a function `parse_header` absent from the
+    // baseline, whose body contains `todo!()`
+    let dir = one_function_tree("existing", "    f();", SIGNALS_ON);
+    let baseline = edited_baseline(dir.path(), |_| {});
+    write(
+        dir.path(),
+        "header.rs",
+        "fn parse_header() {\n    todo!()\n}\n",
+    );
+    // When the tool runs with --baseline and --fail-regression
+    let out = delta_run(dir.path(), &baseline, &["--fail-regression"]);
+    // Then the exit code is 1
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    // And the delta entry has a stubs reason, value 1, baseline 0, gating
+    let doc = delta_doc(&out);
+    assert_eq!(entry(&doc, "parse_header")["status"], "new");
+    let reasons = reasons_of(&doc, "parse_header");
+    let stubs = reason(&reasons, "stubs");
+    assert_eq!(
+        (&stubs["value"], &stubs["baseline"]),
+        (&1.into(), &0.into())
+    );
+    assert_eq!(stubs["gating"], true);
+}
+
+#[test]
+fn a_new_function_above_a_configured_limit_trips_the_gate() {
+    // Given `[signals.limits] nesting = 2`
+    let config = "[signals]\nenabled = true\n[signals.limits]\nnesting = 2\n";
+    let dir = one_function_tree("existing", "    f();", config);
+    let baseline = edited_baseline(dir.path(), |_| {});
+    // And a function absent from the baseline with nesting 3
+    write(
+        dir.path(),
+        "deep.rs",
+        &format!("fn deep(a: bool, b: bool) {{\n{NESTED_3}\n}}\n"),
+    );
+    // When the tool runs with --baseline and --fail-regression
+    let out = delta_run(dir.path(), &baseline, &["--fail-regression"]);
+    // Then the exit code is 1
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    // And the delta entry has a nesting reason, value 3, limit 2, no baseline
+    let doc = delta_doc(&out);
+    let reasons = reasons_of(&doc, "deep");
+    let nesting = reason(&reasons, "nesting");
+    assert_eq!(
+        (&nesting["value"], &nesting["limit"]),
+        (&3.into(), &2.into())
+    );
+    assert!(nesting.get("baseline").is_none(), "{nesting}");
+}
+
+#[test]
+fn a_new_function_is_not_shape_checked_without_limits() {
+    // Given no `[signals.limits]` table
+    let dir = one_function_tree("existing", "    f();", SIGNALS_ON);
+    let baseline = edited_baseline(dir.path(), |_| {});
+    // And a function absent from the baseline with deep nesting and no
+    // stubs or panics
+    write(
+        dir.path(),
+        "deep.rs",
+        &format!("fn deep(a: bool, b: bool) {{\n{NESTED_3}\n}}\n"),
+    );
+    // When the tool runs with --baseline and --fail-regression
+    let out = delta_run(dir.path(), &baseline, &["--fail-regression"]);
+    // Then the exit code is 0
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    // And the delta entry has no reasons
+    assert_eq!(
+        reasons_of(&delta_doc(&out), "deep"),
+        Vec::<serde_json::Value>::new()
+    );
+}
+
+#[test]
+fn the_gate_set_is_configurable() {
+    // Given `[signals] gate = ["lines"]`
+    let config = "[signals]\nenabled = true\ngate = [\"lines\"]\n";
+    let dir = one_function_tree("apply_patch", NESTED_3, config);
+    // And a function whose lines and nesting both rose
+    let baseline = edited_baseline(dir.path(), |doc| {
+        let signals = &mut entry_mut(doc, "apply_patch")["signals"];
+        signals["lines"] = 2.into();
+        signals["nesting"] = 1.into();
+    });
+    // When the tool runs with --baseline and --fail-regression
+    let out = delta_run(dir.path(), &baseline, &["--fail-regression"]);
+    // Then the exit code is 1
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    // And the "lines" reason gates and the "nesting" reason does not
+    let reasons = reasons_of(&delta_doc(&out), "apply_patch");
+    assert_eq!(reason(&reasons, "lines")["gating"], true);
+    assert_eq!(reason(&reasons, "nesting")["gating"], false);
+}
+
+#[test]
+fn without_fail_regression_signals_only_report() {
+    // Given a function whose nesting rose
+    let dir = one_function_tree("apply_patch", NESTED_3, SIGNALS_ON);
+    let baseline = edited_baseline(dir.path(), |doc| {
+        entry_mut(doc, "apply_patch")["signals"]["nesting"] = 1.into();
+    });
+    // When the tool runs with --baseline and without --fail-regression
+    let out = delta_run(dir.path(), &baseline, &[]);
+    // Then the exit code is 0
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    // And the delta entry still has the "nesting" reason
+    let reasons = reasons_of(&delta_doc(&out), "apply_patch");
+    assert_eq!(reason(&reasons, "nesting")["value"], 3);
+}
+
+// ---- Spec 43 · T8 ----
+
+/// `apply_patch` with nesting 3 against a baseline that recorded nesting 1
+/// (gated) and fewer lines (report-only): one reason of each kind.
+fn two_reason_delta() -> (TempDir, String) {
+    let dir = one_function_tree("apply_patch", NESTED_3, SIGNALS_ON);
+    let baseline = edited_baseline(dir.path(), |doc| {
+        let signals = &mut entry_mut(doc, "apply_patch")["signals"];
+        signals["nesting"] = 1.into();
+        signals["lines"] = 2.into();
+    });
+    (dir, baseline)
+}
+
+fn delta_text(
+    dir: &Path,
+    baseline: &str,
+    format: &str,
+) -> String {
+    let out = crap()
+        .current_dir(dir)
+        .args(["--path", dir.to_str().expect("utf-8")])
+        .args(["--format", format, "--baseline", baseline])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).expect("utf-8")
+}
+
+#[test]
+fn human_and_markdown_delta_output_list_what_got_harder() {
+    // Given a delta run with one gated nesting reason and one report-only
+    // lines reason
+    let (dir, baseline) = two_reason_delta();
+    for format in ["human", "markdown"] {
+        // When the human or markdown format renders
+        let out = delta_text(dir.path(), &baseline, format);
+        // Then a "Harder to maintain" section lists the function, each
+        // signal as `old → new`, its line span and its action
+        let section = &out[out
+            .find("Harder to maintain")
+            .unwrap_or_else(|| panic!("{format}: {out}"))..];
+        let nesting = section
+            .find("nesting 1 → 3")
+            .or_else(|| section.find("| nesting | 1 → 3 |"));
+        let lines = section
+            .find("lines 2 → 9")
+            .or_else(|| section.find("| lines | 2 → 9 |"));
+        assert!(section.contains("apply_patch"), "{format}: {section}");
+        assert!(
+            section.contains("2–8") && section.contains("1–9"),
+            "{format}: {section}"
+        );
+        assert!(
+            section.contains("flatten-nesting") && section.contains("split-function"),
+            "{format}: {section}"
+        );
+        // And gated reasons are listed before report-only ones
+        let (nesting, lines) = (nesting.expect("nesting row"), lines.expect("lines row"));
+        assert!(nesting < lines, "{format}: {section}");
+    }
+}
+
+// ---- Spec 43 · T9 ----
+
+#[test]
+fn the_pr_comment_has_a_capped_section() {
+    // Given a delta run with more gated reasons than the PR comment's
+    // per-section cap (25)
+    let dir = TempDir::new().expect("temp dir");
+    write(dir.path(), ".cargo-crap.toml", SIGNALS_ON);
+    let mut source = String::new();
+    for i in 0..27 {
+        writeln!(source, "fn stub_{i:02}() {{\n    todo!()\n}}").expect("a String");
+    }
+    write(dir.path(), "lib.rs", &source);
+    let baseline = edited_baseline(dir.path(), |doc| {
+        for e in doc["entries"].as_array_mut().expect("entries") {
+            e["signals"]["stubs"] = 0.into();
+        }
+    });
+    // When the pr-comment format renders
+    let out = delta_text(dir.path(), &baseline, "pr-comment");
+    // Then a "Harder to maintain" section shows up to the cap
+    let section = &out[out.find("### Harder to maintain").expect(&out)..];
+    let (table, folded) = section.split_once("<details>").expect("overflow folded");
+    assert_eq!(table.matches("| stubs |").count(), 25, "{section}");
+    // And the rest inside a `<details>` block
+    assert!(folded.starts_with("<summary>2 more</summary>"), "{section}");
+    assert_eq!(folded.matches("| stubs |").count(), 2, "{section}");
+}
+
+// ---- Spec 43 · T10 ----
+
+#[test]
+fn github_annotations_mark_each_gated_reason() {
+    // Given a delta run with a gated nesting reason spanning lines 2–8 in
+    // `lib.rs` (and a report-only lines reason)
+    let (dir, baseline) = two_reason_delta();
+    // When the github format renders
+    let out = delta_text(dir.path(), &baseline, "github");
+    // Then it emits one annotation for the gated reason, with its span
+    let annotations: Vec<&str> = out
+        .lines()
+        .filter(|l| l.contains("title=nesting"))
+        .collect();
+    assert_eq!(annotations.len(), 1, "{out}");
+    let a = annotations[0];
+    assert!(a.starts_with("::warning file="), "{a}");
+    assert!(
+        a.contains("lib.rs,line=2,endLine=8,title=nesting 1 → 3::"),
+        "{a}"
+    );
+    // And its message names the function and the action
+    assert!(
+        a.contains("apply_patch") && a.contains("flatten-nesting"),
+        "{a}"
+    );
+    // And the report-only reason gets no annotation
+    assert!(!out.contains("title=lines"), "{out}");
+}
+
+// ---- Spec 43 · T11 ----
+
+/// The repository's own `.cargo-crap.toml`.
+fn own_config() -> String {
+    fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(".cargo-crap.toml"))
+        .expect("the repository has its own config")
+}
+
+#[test]
+fn the_repositorys_own_config_enables_signals() {
+    // Given cargo-crap's repository root, when its config is read
+    let own = own_config();
+    let parsed: toml::Table = own.parse().expect("valid TOML");
+    // Then it has `[signals] enabled = true` and no limits
+    assert_eq!(parsed["signals"]["enabled"].as_bool(), Some(true), "{own}");
+    assert!(parsed["signals"].get("limits").is_none(), "{own}");
+}
+
+#[test]
+fn under_the_repositorys_config_a_deeper_function_fails_the_delta_gate() {
+    // Given a project under a copy of the repository's config
+    let dir = TempDir::new().expect("temp dir");
+    write(dir.path(), ".cargo-crap.toml", &own_config());
+    let before = "pub fn route(a: bool, b: bool) {\n    if a {\n        if b {\n            f();\n        }\n    }\n}\n";
+    write(dir.path(), "lib.rs", before);
+    // And a baseline recorded with signals
+    let baseline = edited_baseline(dir.path(), |_| {});
+    // And a function that gained one nesting level since
+    let after = "pub fn route(a: bool, b: bool) {\n    if a {\n        if b {\n            for _ in 0..1 {\n                f();\n            }\n        }\n    }\n}\n";
+    write(dir.path(), "lib.rs", after);
+    // When the tool runs with --baseline and --fail-regression
+    let out = crap()
+        .current_dir(dir.path())
+        .args(["--path", dir.path().to_str().expect("utf-8")])
+        .args(["--baseline", &baseline, "--fail-regression"])
+        .output()
+        .expect("runs");
+    // Then it exits 1
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    // And its output names that function with a "nesting" reason, 2 → 3
+    let stdout = String::from_utf8(out.stdout).expect("utf-8");
+    let section = &stdout[stdout.find("Harder to maintain").expect(&stdout)..];
+    assert!(
+        section.contains("route") && section.contains("nesting 2 → 3"),
+        "{section}"
+    );
+}
+
+// ---- Spec 43 · gate visibility ----
+
+/// Run the signal-only failure of [`two_reason_delta`] with `extra`,
+/// asserting exit 1, and return stdout.
+fn signal_gated(extra: &[&str]) -> String {
+    let (dir, baseline) = two_reason_delta();
+    let out = crap()
+        .current_dir(dir.path())
+        .args(["--path", dir.path().to_str().expect("utf-8")])
+        .args(["--baseline", &baseline, "--fail-regression"])
+        .args(extra)
+        .output()
+        .expect("runs");
+    assert_eq!(out.status.code(), Some(1), "{extra:?}: {out:?}");
+    String::from_utf8(out.stdout).expect("utf-8")
+}
+
+#[test]
+fn the_summary_notes_signal_regressions() {
+    // Given a delta run that fails on a gated signal while no CRAP score
+    // regressed
+    // When the tool runs with --summary and --fail-regression
+    let summary = signal_gated(&["--summary"]);
+    // Then the output shows `↑ 0 regressed` and `✗ 1 signal regression(s)`
+    // (and the exit code is 1, asserted by `signal_gated`)
+    assert!(summary.contains("↑ 0 regressed"), "{summary}");
+    assert!(summary.contains("✗ 1 signal regression(s)"), "{summary}");
+}
+
+#[test]
+fn headlines_say_when_only_signals_fail() {
+    for format in ["markdown", "pr-comment"] {
+        // When the markdown or pr-comment format renders
+        let out = signal_gated(&["--format", format]);
+        // Then the headline reads "No CRAP regressions, but 1 signal
+        // regression(s) detected" and carries no ✅
+        assert!(
+            out.contains("No CRAP regressions, but 1 signal regression(s) detected"),
+            "{format}: {out}"
+        );
+        assert!(!out.contains("✅"), "{format}: {out}");
+    }
+}
+
+#[test]
+fn the_pr_comment_section_strips_the_common_path_prefix_like_its_tables() {
+    let (dir, baseline) = two_reason_delta();
+    let out = delta_text(dir.path(), &baseline, "pr-comment");
+    let section = &out[out.find("### Harder to maintain").expect(&out)..];
+    let root = dir.path().to_str().expect("utf-8");
+    assert!(!section.contains(root), "{section}");
+    assert!(section.contains("`lib.rs:1`"), "{section}");
+}
+
+// ---- Spec 43 · T12 ----
+
+/// Two functions, `existing` (trivial) and a deep `body` one named `name`,
+/// recorded as a baseline under `config`; then `name` is replaced by
+/// `replacement` source. Returns the tree and the baseline path.
+fn with_new_function(
+    config: &str,
+    replacement: &str,
+) -> (TempDir, String) {
+    let dir = one_function_tree("existing", "    f();", config);
+    let baseline = edited_baseline(dir.path(), |_| {});
+    write(dir.path(), "new.rs", replacement);
+    (dir, baseline)
+}
+
+#[test]
+fn a_limit_gates_whatever_the_gate_set() {
+    // Given `[signals] gate = []` and `[signals.limits] nesting = 2`
+    // And a function absent from the baseline with nesting 3
+    let config = "[signals]\nenabled = true\ngate = []\n[signals.limits]\nnesting = 2\n";
+    let (dir, baseline) = with_new_function(
+        config,
+        &format!("fn deep(a: bool, b: bool) {{\n{NESTED_3}\n}}\n"),
+    );
+    // When the tool runs with --baseline and --fail-regression
+    let out = delta_run(dir.path(), &baseline, &["--fail-regression"]);
+    // Then the exit code is 1 and the "nesting" reason gates
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let reasons = reasons_of(&delta_doc(&out), "deep");
+    assert_eq!(reason(&reasons, "nesting")["gating"], true);
+}
+
+#[test]
+fn a_renamed_function_counts_as_new() {
+    // Given a baseline with `apply_patch` at nesting 1
+    let dir = one_function_tree("apply_patch", NESTED_3, SIGNALS_ON);
+    let baseline = edited_baseline(dir.path(), |doc| {
+        entry_mut(doc, "apply_patch")["signals"]["nesting"] = 1.into();
+    });
+    // And a current run where it is renamed `apply_patch_v2` with nesting 3
+    // and a `todo!()`
+    let renamed = format!("fn apply_patch_v2(a: bool, b: bool) {{\n{NESTED_3}\n    todo!()\n}}\n");
+    write(dir.path(), "lib.rs", &renamed);
+    // When the tool runs with --baseline and --fail-regression
+    let out = delta_run(dir.path(), &baseline, &["--fail-regression"]);
+    let doc = delta_doc(&out);
+    // Then `apply_patch_v2` has status new and no "nesting" reason
+    assert_eq!(entry(&doc, "apply_patch_v2")["status"], "new");
+    let reasons = reasons_of(&doc, "apply_patch_v2");
+    assert!(
+        reasons.iter().all(|r| r["signal"] != "nesting"),
+        "{reasons:?}"
+    );
+    // And its "stubs" reason gates, so the exit code is 1
+    assert_eq!(reason(&reasons, "stubs")["gating"], true);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+}
+
+#[test]
+fn an_empty_gate_set_gates_on_crap_alone() {
+    // Given `[signals] gate = []`
+    let config = "[signals]\nenabled = true\ngate = []\n";
+    let dir = one_function_tree("apply_patch", NESTED_3, config);
+    // And a function whose nesting rose and whose CRAP score did not
+    let baseline = edited_baseline(dir.path(), |doc| {
+        entry_mut(doc, "apply_patch")["signals"]["nesting"] = 1.into();
+    });
+    // When the tool runs with --baseline and --fail-regression
+    let out = delta_run(dir.path(), &baseline, &["--fail-regression"]);
+    // Then the exit code is 0 and the "nesting" reason does not gate
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let reasons = reasons_of(&delta_doc(&out), "apply_patch");
+    assert_eq!(reason(&reasons, "nesting")["gating"], false);
+}
+
+#[test]
+fn a_gate_name_may_use_either_spelling_and_repeat() {
+    // Given `[signals] gate = ["bool-ops", "bool_ops"]`
+    let config = "[signals]\nenabled = true\ngate = [\"bool-ops\", \"bool_ops\"]\n";
+    let dir = one_function_tree("check", "    if a && b {\n        f();\n    }", config);
+    // And a function whose bool_ops rose
+    let baseline = edited_baseline(dir.path(), |doc| {
+        entry_mut(doc, "check")["signals"]["bool_ops"] = 0.into();
+    });
+    // When the tool runs with --baseline and --fail-regression
+    let out = delta_run(dir.path(), &baseline, &["--fail-regression"]);
+    // Then the exit code is 1
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    // And the delta entry has exactly one "bool_ops" reason
+    let reasons = reasons_of(&delta_doc(&out), "check");
+    assert_eq!(
+        reasons.iter().filter(|r| r["signal"] == "bool_ops").count(),
+        1
+    );
+}
+
+#[test]
+fn a_baseline_where_only_some_entries_have_signals_compares_those() {
+    // Given a baseline where `a` has signals and `b` has none
+    let dir = TempDir::new().expect("temp dir");
+    write(dir.path(), ".cargo-crap.toml", SIGNALS_ON);
+    let both = format!(
+        "fn a(a: bool, b: bool) {{\n{NESTED_3}\n}}\n\nfn b(a: bool, b: bool) {{\n{NESTED_3}\n}}\n"
+    );
+    write(dir.path(), "lib.rs", &both);
+    let baseline = edited_baseline(dir.path(), |doc| {
+        entry_mut(doc, "a")["signals"]["nesting"] = 1.into();
+        entry_mut(doc, "b")
+            .as_object_mut()
+            .expect("object")
+            .remove("signals");
+    });
+    // And a current run where both functions' nesting rose
+    // When the tool runs with --baseline
+    let out = delta_run(dir.path(), &baseline, &[]);
+    let doc = delta_doc(&out);
+    // Then `a` has a "nesting" reason and `b` has none
+    assert_eq!(reason(&reasons_of(&doc, "a"), "nesting")["value"], 3);
+    assert!(reasons_of(&doc, "b").is_empty(), "{doc}");
+    // And stderr has no missing-signals warning
+    let stderr = String::from_utf8(out.stderr).expect("utf-8");
+    assert!(!stderr.contains("has no signals"), "{stderr}");
+}
+
+/// Run `dir` under `config` and return the exit code and stderr.
+fn config_error(config: &str) -> (Option<i32>, String) {
+    let dir = signals_tree(config);
+    let out = crap()
+        .current_dir(dir.path())
+        .args(["--path", dir.path().to_str().expect("utf-8")])
+        .output()
+        .expect("runs");
+    (
+        out.status.code(),
+        String::from_utf8(out.stderr).expect("utf-8"),
+    )
+}
+
+#[test]
+fn a_limit_too_large_is_a_tool_error() {
+    // Given `[signals.limits] bool-ops = 5000000000`
+    let (code, stderr) = config_error("[signals.limits]\nbool-ops = 5000000000\n");
+    // Then it exits 2 and stderr names `signals.limits.bool-ops`
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("signals.limits.bool-ops"), "{stderr}");
+}
+
+#[test]
+fn an_unknown_limit_key_is_a_tool_error() {
+    // Given `[signals.limits] stubs = 1`
+    let (code, stderr) = config_error("[signals.limits]\nstubs = 1\n");
+    // Then it exits 2 and stderr names `stubs`
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("stubs"), "{stderr}");
+}
+
+#[test]
+fn top_and_min_narrow_the_section_but_not_the_gate() {
+    // Given two functions with gated signal reasons, one with the higher
+    // CRAP score
+    let dir = TempDir::new().expect("temp dir");
+    write(dir.path(), ".cargo-crap.toml", SIGNALS_ON);
+    let source = format!(
+        "fn small(a: bool, b: bool) {{\n{NESTED_3}\n}}\n\n\
+         fn big(a: bool, b: bool, c: bool) {{\n{NESTED_3}\n    if c && a || b {{ f(); }}\n}}\n"
+    );
+    write(dir.path(), "lib.rs", &source);
+    let baseline = edited_baseline(dir.path(), |doc| {
+        for name in ["small", "big"] {
+            entry_mut(doc, name)["signals"]["nesting"] = 1.into();
+        }
+    });
+    // When the tool runs with --top 1, --baseline and --fail-regression
+    let out = crap()
+        .current_dir(dir.path())
+        .args(["--path", dir.path().to_str().expect("utf-8")])
+        .args(["--baseline", &baseline, "--fail-regression", "--top", "1"])
+        .output()
+        .expect("runs");
+    // Then the section lists only the shown function
+    let stdout = String::from_utf8(out.stdout.clone()).expect("utf-8");
+    let section = &stdout[stdout.find("Harder to maintain").expect(&stdout)..];
+    assert!(section.contains("big"), "{section}");
+    assert!(!section.contains("small"), "{section}");
+    // And the exit code is 1
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+}
+
+/// A tool whose seven branding strings differ from cargo-crap's and from one another.
+const SECOND_TOOL: cargo_crap::report::Tool = cargo_crap::report::Tool {
+    policy: cargo_crap::policy::Policy {
+        signal_detail_hint: None,
+        signal_slice_hint: None,
+        ..cargo_crap::tool::CARGO_CRAP_POLICY
+    },
+    name: "other-tool",
+    version: "7.7.7-other",
+    info_uri: "https://example.test/other-tool",
+    schemas: cargo_crap::report::Schemas {
+        report: "https://example.test/schemas/other-report.json",
+        delta: "https://example.test/schemas/other-delta.json",
+    },
+    comment_marker: "<!-- other-tool-marker -->",
+    baseline_hint: "other-tool --json",
+};
+
+/// Entries free of every branding string, one in `demo-crate` so the
+/// per-crate rollups render, and one above every threshold so the
+/// crappy-only formats render it.
+fn spec46_entries() -> Vec<cargo_crap::merge::CrapEntry> {
+    let entry =
+        |function: &str, crap: f64, crate_name: Option<&str>| cargo_crap::merge::CrapEntry {
+            file: PathBuf::from("src/demo.rs"),
+            function: function.into(),
+            line: 1,
+            cyclomatic: 10.0,
+            coverage: Some(0.0),
+            crap,
+            crate_name: crate_name.map(Into::into),
+            signals: None,
+            fingerprint: None,
+            signal_spans: cargo_crap::signals::Spans::default(),
+            uncovered: Vec::new(),
+        };
+    let mut tidy = entry("tidy", 1.0, None);
+    tidy.line = 20;
+    tidy.cyclomatic = 1.0;
+    tidy.coverage = Some(100.0);
+    vec![entry("tangled", 110.0, Some("demo-crate")), tidy]
+}
+
+fn spec46_delta() -> cargo_crap::delta::DeltaReport {
+    use cargo_crap::delta::DeltaStatus;
+    cargo_crap::delta::DeltaReport {
+        entries: spec46_entries()
+            .into_iter()
+            .map(|current| {
+                let (delta, status) = if current.function == "tangled" {
+                    (10.0, DeltaStatus::Regressed)
+                } else {
+                    (0.0, DeltaStatus::Unchanged)
+                };
+                cargo_crap::delta::DeltaEntry {
+                    baseline_crap: Some(current.crap - delta),
+                    delta: Some(delta),
+                    status,
+                    baseline_signals: None,
+                    reasons: Vec::new(),
+                    previous_file: None,
+                    current,
+                }
+            })
+            .collect(),
+        removed: Vec::new(),
+    }
+}
+
+fn spec46_render(
+    tool: &cargo_crap::report::Tool,
+    format: cargo_crap::report::Format,
+) -> (String, String) {
+    let opts = cargo_crap::report::RenderOptions {
+        format,
+        ..cargo_crap::report::RenderOptions::new(tool)
+    };
+    let mut absolute = Vec::new();
+    cargo_crap::report::render(&spec46_entries(), &opts, &mut absolute).expect("renders");
+    let mut delta = Vec::new();
+    cargo_crap::report::render_delta(&spec46_delta(), &opts, &mut delta).expect("renders");
+    (
+        String::from_utf8(absolute).expect("utf-8"),
+        String::from_utf8(delta).expect("utf-8"),
+    )
+}
+
+#[test]
+fn formats_without_branding_do_not_depend_on_the_tool() {
+    use cargo_crap::report::Format;
+    for format in [Format::Human, Format::GitHub, Format::Shields] {
+        let cargo_crap = spec46_render(&cargo_crap::tool::CARGO_CRAP, format);
+        let second = spec46_render(&SECOND_TOOL, format);
+        assert_eq!(cargo_crap, second, "{format:?}");
+    }
+}
+
+#[test]
+fn the_json_report_carries_the_second_tools_version_and_schema() {
+    let (absolute, _) = spec46_render(&SECOND_TOOL, cargo_crap::report::Format::Json);
+    let doc: serde_json::Value = serde_json::from_str(&absolute).expect("JSON");
+    assert_eq!(doc["version"], "7.7.7-other");
+    assert_eq!(
+        doc["$schema"],
+        "https://example.test/schemas/other-report.json"
+    );
+}
+
+#[test]
+fn the_json_delta_carries_the_second_tools_version_and_schema() {
+    let (_, delta) = spec46_render(&SECOND_TOOL, cargo_crap::report::Format::Json);
+    let doc: serde_json::Value = serde_json::from_str(&delta).expect("JSON");
+    assert_eq!(doc["version"], "7.7.7-other");
+    assert_eq!(
+        doc["$schema"],
+        "https://example.test/schemas/other-delta.json"
+    );
+}
+
+#[test]
+fn sarif_names_the_second_tool_as_its_driver() {
+    let opts = cargo_crap::report::RenderOptions {
+        format: cargo_crap::report::Format::Sarif,
+        ..cargo_crap::report::RenderOptions::new(&SECOND_TOOL)
+    };
+    let mut out = Vec::new();
+    cargo_crap::report::render(&spec46_entries(), &opts, &mut out).expect("renders");
+    let absolute = String::from_utf8(out).expect("utf-8");
+    let doc: serde_json::Value = serde_json::from_str(&absolute).expect("JSON");
+    let driver = &doc["runs"][0]["tool"]["driver"];
+    assert_eq!(driver["name"], "other-tool");
+    assert_eq!(driver["version"], "7.7.7-other");
+    assert_eq!(driver["informationUri"], "https://example.test/other-tool");
+    assert_eq!(
+        driver["rules"][0]["helpUri"],
+        "https://example.test/other-tool"
+    );
+}
+
+#[test]
+fn sarif_with_a_delta_report_is_refused_under_the_second_tool() {
+    let opts = cargo_crap::report::RenderOptions {
+        format: cargo_crap::report::Format::Sarif,
+        ..cargo_crap::report::RenderOptions::new(&SECOND_TOOL)
+    };
+    let mut out = Vec::new();
+    let err = cargo_crap::report::render_delta(&spec46_delta(), &opts, &mut out)
+        .expect_err("SARIF has no delta form");
+    assert_eq!(
+        err.to_string(),
+        "--format sarif is incompatible with --baseline; use --format json for delta output"
+    );
+    assert_eq!(out, [] as [u8; 0]);
+}
+
+// The marker and version scenarios share one helper so both cover the
+// outline's four rows.
+fn spec46_marker_reports(
+    tool: &cargo_crap::report::Tool
+) -> Vec<(&'static str, &'static str, String)> {
+    use cargo_crap::report::Format;
+    let mut reports = Vec::new();
+    for (format, name) in [
+        (Format::Markdown, "markdown"),
+        (Format::PrComment, "pr-comment"),
+    ] {
+        let (absolute, delta) = spec46_render(tool, format);
+        reports.push(("entries", name, absolute));
+        reports.push(("a delta report", name, delta));
+    }
+    reports
+}
+
+#[test]
+fn the_markdown_and_pr_comment_reports_start_with_the_second_tools_marker() {
+    for (input, format, output) in spec46_marker_reports(&SECOND_TOOL) {
+        let mut lines = output.lines();
+        assert_eq!(
+            lines.next(),
+            Some("<!-- other-tool-marker -->"),
+            "{input} as {format}"
+        );
+        assert_eq!(lines.next(), Some(""), "{input} as {format}");
+    }
+}
+
+#[test]
+fn the_markdown_and_pr_comment_reports_do_not_depend_on_the_tools_version() {
+    let copy = cargo_crap::report::Tool {
+        version: "8.8.8-copy",
+        ..SECOND_TOOL
+    };
+    let (second, copied) = (
+        spec46_marker_reports(&SECOND_TOOL),
+        spec46_marker_reports(&copy),
+    );
+    assert_eq!(second.len(), 4);
+    for (a, b) in second.iter().zip(&copied) {
+        assert_eq!(a, b, "{} as {}", a.0, a.1);
+    }
+}
+
+#[test]
+fn a_baseline_that_does_not_parse_names_the_second_tools_hint() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("broken.json");
+    fs::write(&path, "not json").expect("write");
+    let expected = format!(
+        "parsing baseline {} — must be JSON from `other-tool --json`",
+        path.display()
+    );
+    let plain = cargo_crap::delta::load_baseline(&path, &SECOND_TOOL);
+    let weighted = cargo_crap::delta::load_baseline_with_weight(&path, &SECOND_TOOL);
+    let (plain, weighted) = (plain.expect_err("fails"), weighted.expect_err("fails"));
+    assert_eq!(plain.to_string(), expected);
+    assert_eq!(weighted.to_string(), expected);
+}
+
+#[test]
+fn no_cargo_crap_branding_reaches_a_second_tools_output() {
+    use cargo_crap::report::Format;
+    let opts = |format| cargo_crap::report::RenderOptions {
+        format,
+        ..cargo_crap::report::RenderOptions::new(&SECOND_TOOL)
+    };
+    let all = [
+        Format::Human,
+        Format::Json,
+        Format::GitHub,
+        Format::Markdown,
+        Format::PrComment,
+        Format::Sarif,
+        Format::Shields,
+    ];
+    let mut outputs = Vec::new();
+    for format in all {
+        let mut out = Vec::new();
+        let rendered = cargo_crap::report::render(&spec46_entries(), &opts(format), &mut out);
+        rendered.unwrap_or_else(|e| panic!("{format:?}: {e}"));
+        outputs.push((format!("{format:?}"), out));
+        if !matches!(format, Format::Sarif) {
+            let mut out = Vec::new();
+            let rendered =
+                cargo_crap::report::render_delta(&spec46_delta(), &opts(format), &mut out);
+            rendered.unwrap_or_else(|e| panic!("{format:?} delta: {e}"));
+            outputs.push((format!("{format:?} delta"), out));
+        }
+    }
+    assert_eq!(outputs.len(), 13);
+    let side = |name: &str, start_line| cargo_crap::duplicates::extract::Location {
+        file: PathBuf::from("src/demo.rs"),
+        start_line,
+        end_line: start_line + 9,
+        name: name.into(),
+    };
+    let pairs = [cargo_crap::duplicates::compare::DuplicatePair {
+        first: side("tangled", 1),
+        second: side("tidy", 20),
+        score: 0.9,
+    }];
+    let stray = || cargo_crap::merge::StrayFiles {
+        count: 0,
+        examples: Vec::new(),
+    };
+    let diagnostics = cargo_crap::merge::ScopeDiagnostics {
+        analyzed_files: 1,
+        lcov_files: 1,
+        matched_files: 1,
+        source_only: stray(),
+        lcov_only: stray(),
+    };
+    let links =
+        cargo_crap::report::SourceLinks::new("https://example.test/repo".into(), "abc123".into());
+    let mut entries = spec46_entries();
+    entries[0].uncovered = vec![cargo_crap::coverage::LineRange { start: 2, end: 3 }];
+    for format in all {
+        let rich = cargo_crap::report::RenderOptions {
+            duplicates: Some(&pairs),
+            diagnostics: Some(&diagnostics),
+            links: Some(&links),
+            uncovered_hints: true,
+            ..opts(format)
+        };
+        let mut out = Vec::new();
+        cargo_crap::report::render(&entries, &rich, &mut out).expect("renders");
+        cargo_crap::report::render_duplicates(&rich, &mut out).expect("renders");
+        outputs.push((format!("{format:?} with every section"), out));
+    }
+    let (_, markdown) = outputs
+        .iter()
+        .find(|(name, _)| name == "Markdown with every section")
+        .expect("rendered");
+    let markdown = String::from_utf8_lossy(markdown);
+    assert!(
+        markdown.contains("example.test/repo") && markdown.contains("0.90"),
+        "{markdown}"
+    );
+    for (name, out) in &outputs {
+        let text = String::from_utf8_lossy(out);
+        for brand in ["cargo-crap", "cargo crap", "cargo_crap"] {
+            assert!(!text.contains(brand), "{name} contains {brand}:\n{text}");
+        }
+    }
+}
+
+fn scored_row(
+    file: &str,
+    function: &str,
+    crap: f64,
+) -> cargo_crap::merge::CrapEntry {
+    cargo_crap::merge::CrapEntry {
+        file: file.into(),
+        function: function.into(),
+        line: 1,
+        cyclomatic: crap,
+        coverage: Some(100.0),
+        crap,
+        crate_name: None,
+        signals: None,
+        fingerprint: None,
+        signal_spans: cargo_crap::signals::Spans::default(),
+        uncovered: Vec::new(),
+    }
+}
+
+#[test]
+fn top_selects_by_score_before_file_order_sorts_the_selected_rows() {
+    use cargo_crap::{filter, merge::SortOrder, report};
+    let mut entries = vec![
+        scored_row("z.rs", "first", 50.0),
+        scored_row("b.rs", "second", 40.0),
+        scored_row("c.rs", "third", 40.0),
+        scored_row("a.rs", "last", 10.0),
+    ];
+    let selected =
+        filter::slice(&mut entries, Some(40.0), Some(2), SortOrder::File).expect("slice");
+    let options = report::RenderOptions {
+        format: report::Format::Json,
+        ..report::RenderOptions::new(&SECOND_TOOL)
+    };
+    let mut out = Vec::new();
+    report::render(&selected, &options, &mut out).expect("report");
+    let doc: serde_json::Value = serde_json::from_slice(&out).expect("JSON");
+    let rows: Vec<_> = doc["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["file"].as_str().unwrap(),
+                row["function"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(rows, [("b.rs", "second"), ("z.rs", "first")]);
+}
+
+struct Roots<'a>(&'a [&'a str]);
+
+impl cargo_crap::run::Scope for Roots<'_> {
+    fn keeps(
+        &self,
+        file: &std::path::Path,
+    ) -> bool {
+        self.0.iter().any(|root| file.starts_with(root))
+    }
+}
+
+fn scored_baseline(entries: Vec<cargo_crap::merge::CrapEntry>) -> cargo_crap::delta::Baseline {
+    cargo_crap::delta::Baseline {
+        entries,
+        try_weight: cargo_crap::config::DEFAULT_TRY_WEIGHT,
+        duplicate_groups: None,
+    }
+}
+
+#[test]
+fn the_callers_file_scope_applies_before_baseline_pairing() {
+    use cargo_crap::{filter::AllowSet, run::BaselineFilter, signals::SignalSettings};
+    let raw = scored_baseline(vec![
+        scored_row("old/work.rs", "work", 5.0),
+        scored_row("old/dead.rs", "dead", 5.0),
+        scored_row("src/gone.rs", "gone", 5.0),
+    ]);
+    let current = vec![scored_row("src/new.rs", "work", 5.0)];
+    let scope = Roots(&["src"]);
+    let allow = AllowSet::compile(&[]).unwrap();
+    let prepared = BaselineFilter::new(&scope, &allow).prepare(raw);
+    let signals = SignalSettings::default();
+    let (out, _) = pipeline_report(
+        &SECOND_TOOL,
+        &pipeline_settings(&allow, &signals),
+        &scope,
+        current,
+        Some(&prepared),
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let entries = doc["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["function"], "work");
+    assert_eq!(entries[0]["file"], "src/new.rs");
+    assert_eq!(entries[0]["status"], "new");
+    assert!(entries[0].get("previous_file").is_none());
+    let removed = doc["removed"].as_array().unwrap();
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0]["function"], "gone");
+    assert_eq!(removed[0]["file"], "src/gone.rs");
+}
+
+#[test]
+fn allow_filters_hide_score_rows_while_duplicate_members_follow_file_scope() {
+    use cargo_crap::{duplicates::extract::Location, filter::AllowSet, run::BaselineFilter};
+    let mut baseline = scored_baseline(vec![
+        scored_row("src/a.rs", "Worker::run", 5.0),
+        scored_row("gen/b.rs", "build", 5.0),
+        scored_row("src/c.rs", "keep", 5.0),
+        scored_row("old/d.rs", "gone", 5.0),
+    ]);
+    let group: Vec<_> = baseline
+        .entries
+        .iter()
+        .map(|row| Location {
+            name: row.function.clone(),
+            file: row.file.clone(),
+            start_line: row.line,
+            end_line: row.line + 2,
+        })
+        .collect();
+    baseline.duplicate_groups = Some(vec![group.clone()]);
+    let allow = AllowSet::compile(&["Worker::*".into(), "gen/**".into()]).unwrap();
+    let prepared = BaselineFilter::new(&Roots(&["src", "gen"]), &allow).prepare(baseline);
+    let scoped = prepared.as_baseline();
+    assert_eq!(scoped.entries.len(), 1);
+    assert_eq!(scoped.entries[0].function, "keep");
+    assert_eq!(scoped.entries[0].file, std::path::Path::new("src/c.rs"));
+    assert_eq!(
+        scoped.duplicate_groups.as_ref().unwrap(),
+        &[group[..3].to_vec()]
+    );
+}
+
+#[test]
+fn a_hidden_regression_trips_the_gate_and_a_genuine_removal_survives_the_slice() {
+    let dir = tree_of(&[
+        ("a.rs".into(), "leader".into(), 60),
+        ("b.rs".into(), "hidden".into(), 20),
+    ]);
+    write(dir.path(), ".cargo-crap.toml", "missing = \"optimistic\"\n");
+    let baseline = edited_baseline(dir.path(), |doc| {
+        assert_eq!(entry_mut(doc, "leader")["crap"], 60.0);
+        let hidden = entry_mut(doc, "hidden");
+        assert_eq!(hidden["crap"], 20.0);
+        hidden["crap"] = 10.0.into();
+        let mut gone = hidden.clone();
+        gone["function"] = "gone".into();
+        gone["crap"] = 1.0.into();
+        doc["entries"].as_array_mut().unwrap().push(gone);
+    });
+    let args = ["--top", "1", "--fail-regression"];
+    let out = delta_run(dir.path(), &baseline, &args);
+    assert_eq!(out.status.code(), Some(1));
+    let doc = delta_doc(&out);
+    let entries = doc["entries"].as_array().unwrap();
+    let removed = doc["removed"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["function"], "leader");
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0]["function"], "gone");
+    let (summary, code) = run_in(
+        dir.path(),
+        &[
+            "--baseline",
+            &baseline,
+            "--summary",
+            "--top",
+            "1",
+            "--fail-regression",
+        ],
+    );
+    assert_eq!(code, Some(1));
+    assert!(
+        summary.contains("↑ 1 regressed") && summary.contains("— 1 removed"),
+        "{summary}"
+    );
+}
+
+fn sliced_signal_summary(
+    signal: &str,
+    code: i32,
+) -> String {
+    let dir = one_function_tree(
+        "work",
+        NESTED_3,
+        "[signals]\nenabled = true\ngate = [\"nesting\"]\n",
+    );
+    let baseline = edited_baseline(dir.path(), |doc| {
+        let row = entry_mut(doc, "work");
+        assert!(row["crap"].as_f64().unwrap() < 999.0);
+        assert!(row["signals"][signal].as_u64().unwrap() > 0);
+        row["signals"][signal] = 0.into();
+    });
+    let (summary, actual) = run_in(
+        dir.path(),
+        &[
+            "--baseline",
+            &baseline,
+            "--summary",
+            "--min",
+            "999",
+            "--fail-regression",
+        ],
+    );
+    assert_eq!(actual, Some(code), "{summary}");
+    assert!(summary.contains("↑ 0 regressed"), "{summary}");
+    summary
+}
+
+#[test]
+fn signal_reasons_affect_the_verdict_independently_of_score_counts_for_nesting() {
+    assert!(sliced_signal_summary("nesting", 1).contains("✗ 1 signal regression(s)"));
+}
+
+#[test]
+fn signal_reasons_affect_the_verdict_independently_of_score_counts_for_lines() {
+    assert!(!sliced_signal_summary("lines", 0).contains("signal regression"));
+}
+
+fn pipeline_settings<'a>(
+    allow: &'a cargo_crap::filter::AllowSet,
+    signals: &'a cargo_crap::signals::SignalSettings,
+) -> cargo_crap::run::Settings<'a> {
+    use cargo_crap::{delta::DEFAULT_EPSILON, merge::SortOrder, report::Format};
+    cargo_crap::run::Settings {
+        allow,
+        min: None,
+        top: None,
+        sort: SortOrder::Crap,
+        threshold: 30.0,
+        epsilon: DEFAULT_EPSILON,
+        signals,
+        fail_above: false,
+        fail_regression: false,
+        format: Format::Json,
+        summary: false,
+        show_unchanged: false,
+        uncovered_hints: false,
+        width: None,
+        links: None,
+        cwd: Path::new(""),
+        workspace_root: None,
+        pr_comment_marker: None,
+        repo_prefix: None,
+        fail_sections: false,
+    }
+}
+
+fn pipeline_report(
+    tool: &cargo_crap::report::Tool,
+    settings: &cargo_crap::run::Settings<'_>,
+    scope: &dyn cargo_crap::run::Scope,
+    entries: Vec<cargo_crap::merge::CrapEntry>,
+    baseline: Option<&cargo_crap::run::PreparedBaseline>,
+) -> (Vec<u8>, cargo_crap::gate::GateOutcome) {
+    use cargo_crap::run::{self, Analysis, RenderExtras};
+    let analysis = Analysis {
+        entries,
+        diagnostics: None,
+        scope,
+        coverage_kind: None,
+        notices: &[],
+    };
+    let mut out = Vec::new();
+    let verdict = run::run(
+        tool,
+        settings,
+        analysis,
+        baseline,
+        &[],
+        &RenderExtras::default(),
+        &mut out,
+    )
+    .expect("report");
+    (out, verdict)
+}
+
+#[test]
+fn the_clis_delta_render_keeps_the_callers_tool() {
+    use cargo_crap::{filter::AllowSet, run::BaselineFilter, signals::SignalSettings};
+    let allow = AllowSet::compile(&[]).unwrap();
+    let scope = Roots(&["src"]);
+    let entries = spec46_entries();
+    let baseline = BaselineFilter::new(&scope, &allow).prepare(scored_baseline(entries.clone()));
+    let signals = SignalSettings::default();
+    let (out, _) = pipeline_report(
+        &SECOND_TOOL,
+        &pipeline_settings(&allow, &signals),
+        &scope,
+        entries,
+        Some(&baseline),
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out).expect("JSON");
+    assert_eq!(doc["version"], "7.7.7-other");
+    assert_eq!(
+        doc["$schema"],
+        "https://example.test/schemas/other-delta.json"
+    );
+}
+
+#[test]
+fn the_caller_chooses_which_formats_honor_a_summary_request() {
+    use cargo_crap::{
+        filter::AllowSet,
+        policy::Policy,
+        report::{Format, Tool},
+        signals::SignalSettings,
+    };
+    let allow = AllowSet::compile(&[]).unwrap();
+    let signals = SignalSettings::default();
+    let mut settings = pipeline_settings(&allow, &signals);
+    settings.format = Format::Shields;
+    settings.summary = true;
+    let write = |tool: &Tool| {
+        pipeline_report(
+            tool,
+            &settings,
+            &Roots(&["src"]),
+            vec![scored_row("src/a.rs", "hot", 50.0)],
+            None,
+        )
+        .0
+    };
+    let badge = Tool {
+        policy: Policy {
+            summary_formats: &[],
+            ..SECOND_TOOL.policy
+        },
+        ..SECOND_TOOL
+    };
+    let text = String::from_utf8(write(&SECOND_TOOL)).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&write(&badge)).unwrap();
+    assert!(
+        text.contains("Analyzed: 1") && text.contains("Crappy: 1"),
+        "{text}"
+    );
+    assert_eq!(json["message"], "1 crappy");
+}
+
+#[test]
+fn the_library_renders_the_callers_duplicate_group_and_weight() {
+    use cargo_crap::{
+        duplicates::{compare::DuplicatePair, extract::Location, group::DuplicateGroup},
+        filter::AllowSet,
+        run::{self, Analysis, RenderExtras},
+        signals::SignalSettings,
+    };
+
+    let member = |name: &str, line| Location {
+        file: "src/copies.rs".into(),
+        name: name.into(),
+        start_line: line,
+        end_line: line + 2,
+    };
+    let pair = DuplicatePair {
+        first: member("left", 3),
+        second: member("right", 9),
+        score: 0.875,
+    };
+    let group = DuplicateGroup::of_pair(&pair);
+    let extras = RenderExtras {
+        duplicates: Some(std::slice::from_ref(&pair)),
+        groups: Some(std::slice::from_ref(&group)),
+        try_weight: 0.5,
+        ..RenderExtras::default()
+    };
+    let allow = AllowSet::compile(&[]).unwrap();
+    let signals = SignalSettings::default();
+    let settings = pipeline_settings(&allow, &signals);
+    let analysis = Analysis {
+        entries: vec![],
+        diagnostics: None,
+        scope: &Roots(&["src"]),
+        coverage_kind: None,
+        notices: &[],
+    };
+
+    let mut out = Vec::new();
+    run::run(
+        &SECOND_TOOL,
+        &settings,
+        analysis,
+        None,
+        &[],
+        &extras,
+        &mut out,
+    )
+    .unwrap();
+
+    let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(doc["try_weight"], 0.5);
+    let pairs = doc["duplicates"].as_array().unwrap();
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(pairs[0]["first_function"], "left");
+    assert_eq!(pairs[0]["second_function"], "right");
+    assert_eq!(
+        doc["duplicate_groups"],
+        serde_json::json!([{
+            "score": 0.875,
+            "members": [
+                {"file": "src/copies.rs", "function": "left", "start_line": 3, "end_line": 5},
+                {"file": "src/copies.rs", "function": "right", "start_line": 9, "end_line": 11}
+            ]
+        }])
+    );
+}
+
+#[derive(Default)]
+struct CheckedWriter {
+    bytes: Vec<u8>,
+    flushes: usize,
+    fail_write: bool,
+    fail_flush: bool,
+}
+
+impl std::io::Write for CheckedWriter {
+    fn write(
+        &mut self,
+        bytes: &[u8],
+    ) -> std::io::Result<usize> {
+        if self.fail_write {
+            return Err(std::io::Error::other("write failed"));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flushes += 1;
+        if self.fail_flush {
+            return Err(std::io::Error::other("flush failed"));
+        }
+        Ok(())
+    }
+}
+
+fn write_tripped_report(out: &mut CheckedWriter) -> anyhow::Result<cargo_crap::gate::GateOutcome> {
+    use cargo_crap::{
+        filter::AllowSet,
+        run::{self, Analysis, RenderExtras},
+        signals::SignalSettings,
+    };
+    let allow = AllowSet::compile(&[])?;
+    let signals = SignalSettings::default();
+    let mut settings = pipeline_settings(&allow, &signals);
+    settings.fail_above = true;
+    let analysis = Analysis {
+        entries: vec![scored_row("src/a.rs", "hot", 40.0)],
+        diagnostics: None,
+        scope: &Roots(&["src"]),
+        coverage_kind: None,
+        notices: &[],
+    };
+    run::run(
+        &SECOND_TOOL,
+        &settings,
+        analysis,
+        None,
+        &[],
+        &RenderExtras::default(),
+        out,
+    )
+}
+
+#[test]
+fn an_output_failure_takes_precedence_over_a_tripped_gate_successful_flush() {
+    let mut out = CheckedWriter::default();
+    let outcome = write_tripped_report(&mut out).unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&out.bytes).expect("complete JSON report");
+    assert_eq!(doc["entries"][0]["function"], "hot");
+    assert_eq!(out.flushes, 1);
+    assert_eq!(outcome.exit_code(), std::process::ExitCode::from(1));
+}
+
+#[test]
+fn an_output_failure_takes_precedence_over_a_tripped_gate_failed_write() {
+    let mut out = CheckedWriter {
+        fail_write: true,
+        ..CheckedWriter::default()
+    };
+    let error = write_tripped_report(&mut out).unwrap_err();
+    assert_eq!(error.root_cause().to_string(), "write failed");
+}
+
+#[test]
+fn an_output_failure_takes_precedence_over_a_tripped_gate_failed_flush() {
+    let mut out = CheckedWriter {
+        fail_flush: true,
+        ..CheckedWriter::default()
+    };
+    let error = write_tripped_report(&mut out).unwrap_err();
+    assert_eq!(error.to_string(), "flushing output");
+    assert_eq!(error.root_cause().to_string(), "flush failed");
+    let doc: serde_json::Value =
+        serde_json::from_slice(&out.bytes).expect("writes completed before flush");
+    assert_eq!(doc["entries"][0]["function"], "hot");
+}
+
+#[test]
+fn the_library_counts_a_hidden_regression_and_keeps_the_genuine_removal() {
+    use cargo_crap::{
+        filter::AllowSet, report::Format, run::BaselineFilter, signals::SignalSettings,
+    };
+    let allow = AllowSet::compile(&[]).unwrap();
+    let signals = SignalSettings::default();
+    let scope = Roots(&["src"]);
+    let mut settings = pipeline_settings(&allow, &signals);
+    settings.top = Some(1);
+    settings.fail_regression = true;
+    let current = vec![
+        scored_row("src/a.rs", "leader", 60.0),
+        scored_row("src/b.rs", "hidden", 20.0),
+    ];
+    let mut before = current.clone();
+    before[1].crap = 10.0;
+    before.push(scored_row("src/c.rs", "gone", 1.0));
+    let baseline = BaselineFilter::new(&scope, &allow).prepare(scored_baseline(before));
+
+    let (out, verdict) = pipeline_report(
+        &SECOND_TOOL,
+        &settings,
+        &scope,
+        current.clone(),
+        Some(&baseline),
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(doc["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["entries"][0]["function"], "leader");
+    assert_eq!(doc["removed"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["removed"][0]["function"], "gone");
+    assert_eq!(
+        (verdict.crappy, verdict.regressed, verdict.section_failures),
+        (1, 1, 0)
+    );
+    assert_eq!(verdict.exit_code(), std::process::ExitCode::from(1));
+    settings.format = Format::Human;
+    settings.summary = true;
+    let (out, summary_verdict) =
+        pipeline_report(&SECOND_TOOL, &settings, &scope, current, Some(&baseline));
+    let summary = String::from_utf8(out).unwrap();
+    assert!(
+        summary.contains("↑ 1 regressed") && summary.contains("— 1 removed"),
+        "{summary}"
+    );
+    assert_eq!(summary_verdict, verdict);
+}
+
+#[test]
+fn the_delta_outcome_counts_hidden_score_changes_once_each() {
+    use cargo_crap::{
+        filter::AllowSet,
+        run::BaselineFilter,
+        signals::{SignalSettings, Signals},
+    };
+    let allow = AllowSet::compile(&[]).unwrap();
+    let signals = SignalSettings {
+        enabled: true,
+        ..SignalSettings::default()
+    };
+    let mut settings = pipeline_settings(&allow, &signals);
+    settings.top = Some(1);
+    settings.fail_regression = true;
+    let scope = Roots(&["src"]);
+    let before = vec![
+        scored_row("src/a.rs", "leader", 1.0),
+        scored_row("src/b.rs", "hidden", 1.0),
+    ];
+    let mut current = before.clone();
+    for row in &mut current {
+        row.crap = 40.0;
+        row.signals = Some(Signals::default());
+    }
+    let baseline = BaselineFilter::new(&scope, &allow).prepare(scored_baseline(before));
+    let (_, outcome) = pipeline_report(&SECOND_TOOL, &settings, &scope, current, Some(&baseline));
+    assert_eq!(
+        (outcome.crappy, outcome.regressed, outcome.section_failures),
+        (1, 2, 0)
+    );
+    assert_eq!(outcome.exit_code(), std::process::ExitCode::from(1));
+}
+
+fn hidden_signal_summary(
+    tool: &cargo_crap::report::Tool,
+    nesting: u32,
+    lines: u32,
+) -> (String, cargo_crap::gate::GateOutcome) {
+    use cargo_crap::{
+        filter::AllowSet,
+        report::Format,
+        run::BaselineFilter,
+        signals::{Signal, SignalSettings, Signals},
+    };
+    let allow = AllowSet::compile(&[]).unwrap();
+    let signals = SignalSettings {
+        enabled: true,
+        gate: vec![Signal::Nesting],
+        ..SignalSettings::default()
+    };
+    let scope = Roots(&["src"]);
+    let mut settings = pipeline_settings(&allow, &signals);
+    settings.min = Some(51.0);
+    settings.fail_regression = true;
+    settings.format = Format::Human;
+    settings.summary = true;
+    let mut before = scored_row("src/lib.rs", "work", 50.0);
+    before.signals = Some(Signals::default());
+    let baseline =
+        BaselineFilter::new(&scope, &allow).prepare(scored_baseline(vec![before.clone()]));
+    let mut current = before;
+    current.signals = Some(Signals {
+        nesting,
+        lines,
+        ..Signals::default()
+    });
+    let (out, verdict) = pipeline_report(tool, &settings, &scope, vec![current], Some(&baseline));
+    (String::from_utf8(out).unwrap(), verdict)
+}
+
+#[test]
+fn a_language_specific_hint_follows_the_callers_policy() {
+    for (nesting, lines, code) in [(1, 0, 1), (0, 1, 0)] {
+        for (tool, hint) in [
+            (
+                &cargo_crap::tool::CARGO_CRAP,
+                "; run without --summary for the reasons",
+            ),
+            (&SECOND_TOOL, ""),
+        ] {
+            let (text, _) = hidden_signal_summary(tool, nesting, lines);
+            let line = text.lines().find(|line| line.contains("signal regression"));
+            let expected = format!("\u{2717} 1 signal regression(s){hint}");
+            assert_eq!(
+                line,
+                (code == 1).then_some(expected.as_str()),
+                "{}",
+                tool.name
+            );
+        }
+    }
+}
+
+#[test]
+fn the_library_distinguishes_hidden_signal_reasons_from_score_regressions() {
+    for (nesting, lines, code) in [(1, 0, 1), (0, 1, 0)] {
+        let (summary, verdict) = hidden_signal_summary(&SECOND_TOOL, nesting, lines);
+        assert!(summary.contains("↑ 0 regressed"), "{summary}");
+        assert_eq!(summary.contains("✗ 1 signal regression(s)"), code == 1);
+        assert_eq!(
+            (verdict.crappy, verdict.regressed, verdict.section_failures),
+            (0, 0, 0)
+        );
+        assert_eq!(verdict.exit_code(), std::process::ExitCode::from(code));
+    }
+}
+
+#[test]
+fn disabled_signals_are_omitted_from_public_reports_and_cannot_trip_a_gate() {
+    use cargo_crap::{
+        filter::AllowSet,
+        run::BaselineFilter,
+        signals::{SignalSettings, Signals},
+    };
+    let allow = AllowSet::compile(&[]).unwrap();
+    let scope = Roots(&["src"]);
+    let signals = SignalSettings::default();
+    let mut settings = pipeline_settings(&allow, &signals);
+    settings.fail_regression = true;
+    let mut row = scored_row("src/a.rs", "work", 1.0);
+    row.signals = Some(Signals::default());
+    let before = BaselineFilter::new(&scope, &allow).prepare(scored_baseline(vec![row.clone()]));
+    row.signals = Some(Signals {
+        nesting: 4,
+        ..Signals::default()
+    });
+    for baseline in [None, Some(&before)] {
+        let (bytes, outcome) =
+            pipeline_report(&SECOND_TOOL, &settings, &scope, vec![row.clone()], baseline);
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let entry = &doc["entries"][0];
+        for key in ["signals", "baseline_signals", "reasons", "signal_spans"] {
+            assert!(entry.get(key).is_none(), "{key}: {entry}");
+        }
+        assert_eq!(outcome.exit_code(), std::process::ExitCode::SUCCESS);
+    }
+}
+
+mod gate_populations {
+    use super::{
+        Roots, SECOND_TOOL, pipeline_report, pipeline_settings, scored_baseline, scored_row,
+    };
+    use cargo_crap::{
+        filter::AllowSet,
+        policy::{Policy, Population},
+        report::Tool,
+        run::BaselineFilter,
+        signals::SignalSettings,
+    };
+    use proptest::{prelude::*, test_runner::FileFailurePersistence};
+    use std::process::ExitCode;
+
+    fn caller(population: Population) -> Tool {
+        Tool {
+            policy: Policy {
+                fail_above_counts: population,
+                ..SECOND_TOOL.policy
+            },
+            ..SECOND_TOOL
+        }
+    }
+
+    fn population_example(
+        min: Option<f64>,
+        top: Option<usize>,
+        names: &[&str],
+        shown_count: usize,
+    ) {
+        let rows = vec![
+            scored_row("src/a.rs", "skip_me", 80.0),
+            scored_row("src/b.rs", "hot", 50.0),
+            scored_row("src/c.rs", "warm", 40.0),
+            scored_row("src/d.rs", "edge", 30.0),
+        ];
+        let scope = Roots(&["src"]);
+        let allow = AllowSet::compile(&["skip_me".into()]).unwrap();
+        let signals = SignalSettings::default();
+        let mut settings = pipeline_settings(&allow, &signals);
+        settings.min = min;
+        settings.top = top;
+        settings.fail_above = true;
+        let prepared = BaselineFilter::new(&scope, &allow).prepare(scored_baseline(rows.clone()));
+        for baseline in [None, Some(&prepared)] {
+            let run = |population| {
+                pipeline_report(
+                    &caller(population),
+                    &settings,
+                    &scope,
+                    rows.clone(),
+                    baseline,
+                )
+            };
+            let (shown, shown_gate) = run(Population::Shown);
+            let (all, all_gate) = run(Population::All);
+            assert_eq!(all, shown);
+            let doc: serde_json::Value = serde_json::from_slice(&shown).unwrap();
+            let actual: Vec<_> = doc["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["function"].as_str().unwrap())
+                .collect();
+            assert_eq!(actual, names);
+            assert_eq!(shown_gate.crappy, shown_count);
+            assert_eq!(all_gate.crappy, 2);
+            assert_eq!(
+                shown_gate.exit_code(),
+                ExitCode::from(u8::from(shown_count > 0))
+            );
+            assert_eq!(all_gate.exit_code(), ExitCode::from(1));
+        }
+    }
+
+    #[test]
+    fn the_caller_selects_the_population_for_the_threshold_gate_with_top_one() {
+        population_example(None, Some(1), &["hot"], 1);
+    }
+    #[test]
+    fn the_caller_selects_the_population_for_the_threshold_gate_with_an_empty_slice() {
+        population_example(Some(51.0), None, &[], 0);
+    }
+    #[test]
+    fn the_caller_selects_the_population_for_the_threshold_gate_without_a_slice() {
+        population_example(None, None, &["hot", "warm", "edge"], 2);
+    }
+
+    fn disabled_gate_example(
+        population: Population,
+        count: usize,
+    ) {
+        let rows = vec![
+            scored_row("src/a.rs", "hot", 50.0),
+            scored_row("src/b.rs", "warm", 40.0),
+        ];
+        let allow = AllowSet::compile(&[]).unwrap();
+        let signals = SignalSettings::default();
+        let scope = Roots(&["src"]);
+        let mut settings = pipeline_settings(&allow, &signals);
+        settings.top = Some(1);
+        let before = BaselineFilter::new(&scope, &allow).prepare(scored_baseline(rows.clone()));
+        for baseline in [None, Some(&before)] {
+            for enabled in [true, false] {
+                settings.fail_above = enabled;
+                let (_, outcome) = pipeline_report(
+                    &caller(population),
+                    &settings,
+                    &scope,
+                    rows.clone(),
+                    baseline,
+                );
+                assert_eq!(outcome.crappy, count);
+                assert_eq!(outcome.exit_code(), ExitCode::from(u8::from(enabled)));
+            }
+        }
+    }
+
+    #[test]
+    fn disabling_fail_above_preserves_the_threshold_count_for_shown() {
+        disabled_gate_example(Population::Shown, 1);
+    }
+    #[test]
+    fn disabling_fail_above_preserves_the_threshold_count_for_all() {
+        disabled_gate_example(Population::All, 2);
+    }
+
+    #[test]
+    fn threshold_counts_cover_empty_input_zero_top_ties_and_oversized_limits() {
+        let allow = AllowSet::compile(&[]).unwrap();
+        let signals = SignalSettings::default();
+        for (scores, min, top, expected_names, shown, all) in [
+            (&[][..], None, Some(5), &[][..], 0, 0),
+            (&[40.5, 40.5, 30.0][..], None, Some(0), &[], 0, 2),
+            (
+                &[40.5, 40.5, 30.0][..],
+                Some(40.5),
+                Some(1),
+                &["row_0"],
+                1,
+                2,
+            ),
+            (
+                &[40.5, 40.5, 30.0][..],
+                Some(30.0),
+                Some(99),
+                &["row_0", "row_1", "row_2"],
+                2,
+                2,
+            ),
+        ] {
+            let entries: Vec<_> = scores
+                .iter()
+                .enumerate()
+                .map(|(i, &score)| scored_row("src/a.rs", &format!("row_{i}"), score))
+                .collect();
+            let mut settings = pipeline_settings(&allow, &signals);
+            settings.min = min;
+            settings.top = top;
+            let scope = Roots(&["src"]);
+            let prepared =
+                BaselineFilter::new(&scope, &allow).prepare(scored_baseline(entries.clone()));
+            for baseline in [None, Some(&prepared)] {
+                for (population, expected) in [(Population::Shown, shown), (Population::All, all)] {
+                    let (out, verdict) = pipeline_report(
+                        &caller(population),
+                        &settings,
+                        &scope,
+                        entries.clone(),
+                        baseline,
+                    );
+                    let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+                    let names: Vec<_> = doc["entries"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|row| row["function"].as_str().unwrap())
+                        .collect();
+                    assert_eq!(names, expected_names, "{scores:?} {min:?} {top:?}");
+                    assert_eq!(
+                        verdict.crappy, expected,
+                        "{population:?} {scores:?} {min:?} {top:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: Some(Box::new(
+                FileFailurePersistence::WithSource("proptest-regressions"),
+            )),
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn the_gate_counts_agree_with_an_independent_count_of_eligible_rows(
+            mut inputs in prop::collection::vec((4u8..=48, any::<bool>(), any::<bool>()), 0..32),
+            threshold in 4u8..=48,
+            min in prop::option::of(4u8..=52),
+            top in prop::option::of(0usize..36),
+            allow_names in any::<bool>(),
+            allow_paths in any::<bool>(),
+        ) {
+            let score_value = |quarters: u8| f64::from(quarters) / 4.0;
+            inputs.sort_by_key(|row| std::cmp::Reverse(row.0));
+            let mut patterns = Vec::new();
+            if allow_names {
+                patterns.push("generated_*".into());
+            }
+            if allow_paths {
+                patterns.push("gen/**".into());
+            }
+            let mut rows = Vec::new();
+            let (mut all, mut shown, mut selected) = (0, 0, 0);
+            for (i, &(score, generated_name, generated_path)) in inputs.iter().enumerate() {
+                let prefix = if generated_name { "generated" } else { "work" };
+                let dir = if generated_path { "gen" } else { "src" };
+                rows.push(scored_row(
+                    &format!("{dir}/{i}.rs"),
+                    &format!("{prefix}_{i}"),
+                    score_value(score),
+                ));
+                if (allow_names && generated_name) || (allow_paths && generated_path) {
+                    continue;
+                }
+                all += usize::from(score > threshold);
+                if score >= min.unwrap_or(0) && selected < top.unwrap_or(inputs.len()) {
+                    selected += 1;
+                    shown += usize::from(score > threshold);
+                }
+            }
+            let allow = AllowSet::compile(&patterns).unwrap();
+            let signals = SignalSettings::default();
+            let mut settings = pipeline_settings(&allow, &signals);
+            settings.threshold = score_value(threshold);
+            settings.min = min.map(score_value);
+            settings.top = top;
+            settings.fail_above = true;
+            let scope = Roots(&["src", "gen"]);
+            let prepared =
+                BaselineFilter::new(&scope, &allow).prepare(scored_baseline(rows.clone()));
+            for baseline in [None, Some(&prepared)] {
+                for (population, expected) in [(Population::Shown, shown), (Population::All, all)] {
+                    let (_, outcome) = pipeline_report(
+                        &caller(population),
+                        &settings,
+                        &scope,
+                        rows.clone(),
+                        baseline,
+                    );
+                    prop_assert_eq!(outcome.crappy, expected);
+                    prop_assert_eq!(outcome.tripped, expected > 0);
+                }
+            }
+        }
+    }
+}
+
+fn fingerprinted_row() -> cargo_crap::merge::CrapEntry {
+    cargo_crap::merge::CrapEntry {
+        file: "src/a.rs".into(),
+        function: "f".into(),
+        line: 3,
+        cyclomatic: 2.0,
+        coverage: Some(50.0),
+        crap: 2.5,
+        fingerprint: Some("a1b2".into()),
+        ..Default::default()
+    }
+}
+
+fn json_options() -> cargo_crap::report::RenderOptions<'static> {
+    cargo_crap::report::RenderOptions {
+        format: cargo_crap::report::Format::Json,
+        ..cargo_crap::report::RenderOptions::new(&cargo_crap::tool::CARGO_CRAP)
+    }
+}
+
+fn assert_untagged_json(
+    out: &[u8],
+    schema: &str,
+) {
+    let doc: serde_json::Value = serde_json::from_slice(out).unwrap();
+    assert_eq!(doc["entries"][0]["function"], "f");
+    assert!(doc["entries"][0].get("fingerprint").is_none());
+    schemas::compile(schema).validate(&doc).unwrap();
+}
+
+#[test]
+fn cargo_craps_json_report_omits_a_callers_fingerprint() {
+    let current = fingerprinted_row();
+    let mut out = Vec::new();
+    cargo_crap::report::render(&[current], &json_options(), &mut out).unwrap();
+    assert_untagged_json(&out, "schemas/report-v1.json");
+}
+
+#[test]
+fn cargo_craps_json_delta_omits_a_callers_fingerprint() {
+    let current = fingerprinted_row();
+    let baseline = cargo_crap::merge::CrapEntry {
+        crap: 2.0,
+        fingerprint: None,
+        ..current.clone()
+    };
+    let delta = cargo_crap::delta::compute_delta(&[current], &[baseline], 0.0);
+    let mut out = Vec::new();
+    cargo_crap::report::render_delta(&delta, &json_options(), &mut out).unwrap();
+    assert_untagged_json(&out, "schemas/delta-v2.json");
+}
+
+#[test]
+fn cargo_crap_keeps_its_recorded_reports() {
+    use cargo_crap::{filter::AllowSet, run::BaselineFilter, signals::SignalSettings};
+    let allow = AllowSet::compile(&[]).unwrap();
+    let signals = SignalSettings::default();
+    let settings = pipeline_settings(&allow, &signals);
+    let scope = Roots(&["src"]);
+    let current = fingerprinted_row();
+    let baseline = BaselineFilter::new(&scope, &allow).prepare(scored_baseline(vec![
+        cargo_crap::merge::CrapEntry {
+            crap: 2.0,
+            fingerprint: None,
+            ..current.clone()
+        },
+    ]));
+    for tool in [&cargo_crap::tool::CARGO_CRAP, &SECOND_TOOL] {
+        let (absolute, _) = pipeline_report(tool, &settings, &scope, vec![current.clone()], None);
+        let (delta, _) = pipeline_report(
+            tool,
+            &settings,
+            &scope,
+            vec![current.clone()],
+            Some(&baseline),
+        );
+        assert_untagged_json(&absolute, "schemas/report-v1.json");
+        assert_untagged_json(&delta, "schemas/delta-v2.json");
+        for (out, schema) in [
+            (&absolute, tool.schemas.report),
+            (&delta, tool.schemas.delta),
+        ] {
+            let doc: serde_json::Value = serde_json::from_slice(out).unwrap();
+            assert_eq!(doc["version"], tool.version);
+            assert_eq!(doc["$schema"], schema);
+        }
+    }
+    let sarif_settings = cargo_crap::run::Settings {
+        format: cargo_crap::report::Format::Sarif,
+        ..settings
+    };
+    let (sarif_bytes, _) = pipeline_report(
+        &SECOND_TOOL,
+        &sarif_settings,
+        &scope,
+        vec![current.clone()],
+        None,
+    );
+    let sarif: serde_json::Value = serde_json::from_slice(&sarif_bytes).unwrap();
+    let driver = &sarif["runs"][0]["tool"]["driver"];
+    assert_eq!(driver["version"], SECOND_TOOL.version);
+    assert_eq!(driver["informationUri"], SECOND_TOOL.info_uri);
+    assert_eq!(driver["rules"][0]["helpUri"], SECOND_TOOL.info_uri);
+    for format in [
+        cargo_crap::report::Format::Markdown,
+        cargo_crap::report::Format::PrComment,
+    ] {
+        let fmt_settings = cargo_crap::run::Settings { format, ..settings };
+        for base in [None, Some(&baseline)] {
+            let (out, _) = pipeline_report(
+                &SECOND_TOOL,
+                &fmt_settings,
+                &scope,
+                vec![current.clone()],
+                base,
+            );
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.starts_with(SECOND_TOOL.comment_marker), "{text}");
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let malformed = dir.path().join("base.json");
+    std::fs::write(&malformed, "{").unwrap();
+    let error = cargo_crap::delta::load_baseline(&malformed, &SECOND_TOOL).unwrap_err();
+    assert!(
+        format!("{error:#}").contains(SECOND_TOOL.baseline_hint),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn s51_and_s52_sliced_rust_headlines_count_each_eligible_gated_reason() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname='slice'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(root, ".cargo-crap.toml", SIGNALS_ON);
+    write(root, "src/lib.rs", "mod quiet;\npub fn f() -> i32 { 0 }\n");
+    let before = "pub fn quiet(a: bool) -> i32 { if a { return 2 } 1 }\n";
+    write(root, "src/quiet.rs", before);
+    write(
+        root,
+        "coverage.info",
+        "SF:src/lib.rs\nDA:2,1\nend_of_record\nSF:src/quiet.rs\nDA:1,1\nend_of_record\n",
+    );
+    let args = ["--path", "src", "--lcov", "coverage.info"];
+    let base = json_run(root, &args);
+    for name in ["quiet", "f"] {
+        assert_eq!(entry(&base, name)["coverage"], 100.0);
+    }
+    write(root, "old.json", &base.to_string());
+    write(
+        root,
+        "src/lib.rs",
+        "mod quiet;\npub fn f() -> i32 { todo!() }\n",
+    );
+    let render = |format: &str, flags: &[&str], code: i32| {
+        let o = crap()
+            .current_dir(root)
+            .args(args)
+            .args([
+                "--baseline",
+                "old.json",
+                "--fail-regression",
+                "--format",
+                format,
+            ])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(code), "{o:?}");
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let hint = "use --format json with the top and min limits removed for the reasons";
+    for format in ["markdown", "pr-comment"] {
+        let hidden = render(format, &["--top", "1"], 1);
+        assert!(
+            hidden.contains("No CRAP regressions, but 1 signal regression(s) detected"),
+            "{hidden}"
+        );
+        assert!(!hidden.contains("remove-stub"));
+        assert_eq!(hidden.matches(hint).count(), 1);
+        let full = render(format, &[], 1);
+        assert_eq!(full.matches("remove-stub").count(), 1);
+        assert!(!full.contains(hint));
+    }
+    write(root, "src/quiet.rs", &before.replace("} 1", "} todo!()"));
+    for format in ["markdown", "pr-comment"] {
+        for (flags, total, shown) in [
+            (&[][..], 2, 2),
+            (&["--top", "1"], 2, 1),
+            (&["--exclude", "lib.rs"], 1, 1),
+            (&["--allow", "quiet", "--allow", "f"], 0, 0),
+        ] {
+            let out = render(format, flags, i32::from(total > 0));
+            if total > 0 {
+                assert!(
+                    out.contains(&format!("but {total} signal regression(s) detected")),
+                    "{out}"
+                );
+            }
+            assert_eq!(out.matches("remove-stub").count(), shown);
+            assert_eq!(out.matches(hint).count(), usize::from(total > shown));
+        }
+    }
+    write(
+        root,
+        "coverage.info",
+        "SF:src/lib.rs\nDA:2,1\nend_of_record\nSF:src/quiet.rs\nDA:1,0\nend_of_record\n",
+    );
+    for format in ["markdown", "pr-comment"] {
+        let out = render(format, &["--top", "1"], 1);
+        assert!(
+            out.contains("1 CRAP regression(s) detected") && !out.contains("No CRAP regressions"),
+            "{out}"
+        );
+        assert_eq!(out.matches(hint).count(), 1);
     }
 }
