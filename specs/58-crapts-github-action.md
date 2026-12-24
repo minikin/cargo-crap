@@ -1,6 +1,6 @@
 # Spec 58: crapts GitHub Action
 
-**Status:** Approved
+**Status:** Implemented
 
 **Effort:** Large
 
@@ -600,7 +600,7 @@ After the first stable promotion of `crapts-v1`, run a mixed-language PR in a co
 - [x] **T7 - Carry the npm pin through release prep and preflight.** Needs: T1. Scenario: S25. Extend the Spec 57 prep and tag fixtures in `scripts/release/test.sh` and the version-sync assertion in `tests/workspace.rs`. The nested Action manifest is the one additional file prep may edit relative to Spec 57.
 - [x] **T8 - Smoke each tagged Action and test both promotions.** Needs: T6, T7. Scenarios: S26, S27. In `scripts/release/test.sh`, extend the Spec 57 workflow-contract test to require the additive `needs: crapts-action-smoke` edge on `promote-npm`, plus the tag job's prerequisites, permissions and eligibility. Exercise `scripts/release/move-tag.sh` against a temporary Git remote and check all seven npm dist-tags in a fixture registry. Before release, run the tagged-checkout smoke fixtures on all three systems against exact-version packages published to the fixture registry.
 
-- [ ] **T9 - Harden the composite after the pre-release review.** Needs: T8. Scenarios: S06, S12, S20, S29, S33, S34, S35, S36, S37, S38. Withhold provider keys from every run but the head report, pin provider URLs at install, admit the coverage-free scan, export `signal-regressions`, guard the base output, check comment authorship, drop dormant comparison flags, and gate the test seams on the fixture token. Run the budget, signals and coverage-free scenarios in the Action workflow with a `triage` build.
+- [x] **T9 - Harden the composite after the pre-release review.** Needs: T8. Scenarios: S06, S12, S20, S29, S33, S34, S35, S36, S37, S38. Withhold provider keys from every run but the head report, pin provider URLs at install, admit the coverage-free scan, export `signal-regressions`, guard the base output, check comment authorship, drop dormant comparison flags, and gate the test seams on the fixture token. Run the budget, signals and coverage-free scenarios in the Action workflow with a `triage` build.
 
 ## Implementation Notes
 
