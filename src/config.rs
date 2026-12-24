@@ -28,6 +28,8 @@
 //! fail-regression = true
 //! # Exit 1 when a function changed since --base scores above the threshold.
 //! fail-changed = true
+//! # With false, an edited function fails only if its complexity rose too.
+//! fail-changed-over = true
 //! # Regression-detector tolerance, and a cap on analysis threads.
 //! epsilon = 0.01
 //! jobs = 4
@@ -120,6 +122,11 @@ pub struct Config {
     /// Exit non-zero if a function changed since `--base` scores above
     /// `threshold`. Has no effect without `--base`.
     pub fail_changed: Option<bool>,
+
+    /// Whether the changed-function gate also fails an edited function that
+    /// is above `threshold` without having become more complex. `true` when
+    /// unset. Turns no gate on by itself.
+    pub fail_changed_over: Option<bool>,
 
     /// Maximum number of threads used by `analyze_tree` for parallel file
     /// analysis. `None` lets rayon size the pool to the host. Must be

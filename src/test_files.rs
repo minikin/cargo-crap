@@ -20,10 +20,19 @@ use crate::complexity::is_cfg_test;
 ///
 /// A file that syn cannot parse declares its modules without a gate.
 pub(crate) fn test_only(files: &[PathBuf]) -> HashSet<PathBuf> {
+    test_only_in(files, |file| std::fs::read(file).ok())
+}
+
+/// [`test_only`] with the content that `read` gives each file, which need not
+/// be the one on disk. A file it does not give declares nothing.
+pub(crate) fn test_only_in(
+    files: &[PathBuf],
+    read: impl Fn(&Path) -> Option<Vec<u8>> + Sync,
+) -> HashSet<PathBuf> {
     let known: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
     let declared: HashMap<&Path, Declarations> = files
         .par_iter()
-        .filter_map(|file| Some((file.as_path(), declarations(file, &known)?)))
+        .filter_map(|file| Some((file.as_path(), declarations(file, &read(file)?, &known)?)))
         .collect();
     let named: HashSet<&Path> = declared
         .values()
@@ -74,10 +83,10 @@ struct Declarations {
 
 fn declarations(
     file: &Path,
+    bytes: &[u8],
     known: &HashSet<&Path>,
 ) -> Option<Declarations> {
-    let bytes = std::fs::read(file).ok()?;
-    let source = String::from_utf8_lossy(&bytes);
+    let source = String::from_utf8_lossy(bytes);
     if !may_declare(&source) {
         return None;
     }

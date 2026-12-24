@@ -22,6 +22,10 @@
     "base": { "$ref": "changed-v1.json#/properties/base" },
     "head": { "$ref": "changed-v1.json#/properties/head" },
     "threshold": { "type": "number" },
+    "fail_changed_over": {
+      "const": false,
+      "description": "Present when the run set `fail-changed-over = false`: an `edited` function whose complexity did not rise then passes whatever its score."
+    },
     "decision": {
       "$ref": "#/definitions/Outcome",
       "description": "`fail` if any entry fails, else `needs-coverage` if any needs it, else `pass`."
