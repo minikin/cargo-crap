@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Test code no longer gets a score, wherever it lives. A test helper in a file of
 its own used to be scored like production code. This changes the report
 of a project that has such code, and `--include-tests` scores all of it. The
-GitHub Action installs this version by default, so workflows on
+changed-function gate can also spare old code: with `fail-changed-over = false`
+an edited function fails only when its complexity rose. The GitHub Action installs this version by default, so workflows on
 `minikin/cargo-crap@v1` get the change with the release. The release uses
 `cargo-crap-core` 0.4.0, unchanged.
 
@@ -23,9 +24,21 @@ GitHub Action installs this version by default, so workflows on
   test code like any other source, the files under `tests/**` included. Such a
   run does not use the analysis cache
   ([#224](https://github.com/minikin/cargo-crap/pull/224)).
-- `complexity::TestCode`, `complexity::analyze_source_with`,
-  `ExcludeMatcher::with_test_code` and `ChangedFiles::with_test_code` give
-  library callers the same choice.
+- `fail-changed-over = false` in `.cargo-crap.toml` makes `--fail-changed` fail
+  an edited function above the threshold only when its complexity rose. An
+  edited function whose complexity did not rise is listed with the new verdict
+  `over` and does not fail the run. New functions follow the same rule as
+  before, and `--coverage-plan` applies the setting too. The default is `true`,
+  which keeps the gate as it was, and there is no flag. See
+  [Sparing old code](docs/guides/changed-gate.md#sparing-old-code)
+  ([#228](https://github.com/minikin/cargo-crap/pull/228)).
+- With that key set to `false`, the `changed` object and the coverage plan in
+  JSON have `fail_changed_over`, and `changed` also has `counts.over` and each
+  entry's `change` and `base_cyclomatic`. `schemas/changed-v1.json` and
+  `schemas/coverage-plan-v1.json` describe them as optional.
+- `complexity::TestCode`, `complexity::analyze_source_with` and
+  `ExcludeMatcher::with_test_code` give library callers the choice of scoring
+  test code.
 
 ### Changed
 
@@ -50,8 +63,16 @@ GitHub Action installs this version by default, so workflows on
   takes in more than 0.12.0 did: `#[test]` functions, inline `#[cfg(test)]`
   modules and `tests/**` as well.
 - **Breaking library API.** `complexity::analyze_source`, the tree walks and
-  `duplicates::extract` leave the same code out, and `config::Config` has a new
-  field, `include_tests`.
+  `duplicates::extract` leave the same code out. `config::Config` has two new
+  fields, `include_tests` and `fail_changed_over`.
+- **Breaking library API.** `changed::judge` and `changed::base_complexities`
+  take one more argument each: the base complexities, if the caller compares
+  them, and a new `changed::BaseScope`.
+  `changed::Verdict` has a new variant, `Over`, and `plan::Rules`,
+  `changed::Counts` and `changed::Entry` have new fields.
+- The JSON coverage plan lists a function that was test code or excluded at the
+  merge base as `new`, not `edited`. The decision and the exit code stay the
+  same ([#228](https://github.com/minikin/cargo-crap/pull/228)).
 
 ## [0.12.0] - 2026-12-22
 
