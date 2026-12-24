@@ -25,6 +25,8 @@ jobs:
         with:
           working-directory: examples/mixed-check/rust
           comment-marker: "<!-- cargo-crap-mixed-check -->"
+          # The comment names only functions above the threshold.
+          args: --threshold 2
       - uses: minikin/cargo-crap/actions/crapts@crapts-v1
         with:
           working-directory: examples/mixed-check/ts
