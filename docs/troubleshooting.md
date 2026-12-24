@@ -29,4 +29,6 @@ as removed beside a `new` row, and so does a moved function whose match is
 ambiguous, such as one of several same-named functions. A run with a
 narrower `--path` than the baseline's leaves every function outside it
 removed. Record the baseline with the run's own `--path`, or regenerate it
-once.
+once. A baseline from 0.12.0 or older can also hold
+[test code](reference/complexity.md) that 0.13.0 no longer scores. Regenerate
+it once as well.

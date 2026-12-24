@@ -230,7 +230,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cargo-crap"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-crap-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "comfy-table",
