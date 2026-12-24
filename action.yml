@@ -60,7 +60,7 @@ outputs:
     description: How many gated structural signals rose over every function, whenever there was something to compare with. Empty when either side was measured without `[signals]`.
     value: ${{ steps.score.outputs.signal-regressions }}
   changed:
-    description: How many changed functions score above the threshold. Empty when fail-changed did not apply.
+    description: How many changed functions fail the changed-function gate. Empty when fail-changed did not apply.
     value: ${{ steps.score.outputs.changed }}
   coverage:
     description: "`ran`, `given` when lcov named a file, or `skipped` when fail-changed needed no coverage."

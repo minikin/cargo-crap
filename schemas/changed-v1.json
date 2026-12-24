@@ -37,6 +37,10 @@
       "type": "number",
       "description": "The score above which a touched function fails."
     },
+    "fail_changed_over": {
+      "const": false,
+      "description": "Present when the run set `fail-changed-over = false`: an edited function above `threshold` then fails only if its complexity rose. `counts.over` and each entry's `change` and `base_cyclomatic` are present on the same runs."
+    },
     "entries": {
       "type": "array",
       "description": "Every touched function that is neither allowed nor dropped by `--missing skip`, in file, line and function order. `--top` and `--min` never narrow it.",
@@ -58,6 +62,11 @@
           "description": "Functions the diff touches: the entries plus `allowed` and `missing_skipped`."
         },
         "fail": { "type": "integer", "minimum": 0, "description": "Entries whose verdict is `fail`." },
+        "over": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Entries whose verdict is `over`."
+        },
         "allowed": {
           "type": "integer",
           "minimum": 0,
@@ -101,8 +110,17 @@
         "crap": { "type": "number", "minimum": 1 },
         "crate": { "type": "string", "description": "The owning workspace member, in workspace mode." },
         "verdict": {
-          "enum": ["pass", "fail"],
-          "description": "`fail` when `crap` is above `threshold`."
+          "enum": ["pass", "over", "fail"],
+          "description": "`fail` when `crap` is above `threshold`. With `fail_changed_over` false, an `edited` function above it whose complexity did not rise is `over`, which does not fail."
+        },
+        "change": {
+          "enum": ["new", "edited"],
+          "description": "`edited` when the merge base has exactly one function of this full name in this file, and the file now has exactly one. A file Git reports as renamed is the same file. Everything else is `new`."
+        },
+        "base_cyclomatic": {
+          "type": ["number", "null"],
+          "minimum": 1,
+          "description": "Its complexity at the merge base, or null when `change` is `new`."
         }
       }
     }

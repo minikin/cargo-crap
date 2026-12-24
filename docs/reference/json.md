@@ -97,6 +97,11 @@ With `--base`, either envelope also carries the functions the branch edited:
 }
 ```
 
+With `fail-changed-over = false` in the config, *since 0.13.0*, the `changed`
+object also has `"fail_changed_over": false` and `counts.over`. Each entry has
+`change` (`new` or `edited`) and `base_cyclomatic`, and a `verdict` can be
+`over`. The coverage plan has the same `fail_changed_over`.
+
 `skipped` paths are relative to the repository root. `--top` and `--min` do
 not narrow `changed.entries`. See
 [Changed-function gate](../guides/changed-gate.md).

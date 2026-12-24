@@ -81,8 +81,9 @@ where no score moved. See [Structural signals](../explanation/signals.md).
 `--base` compares the working tree, uncommitted and untracked edits
 included, with the merge base of the revision and `HEAD`, and puts the
 functions whose own lines changed ahead of the report. `--fail-changed`
-fails the run when one of them scores above `--threshold`. `--top` and
-`--min` do not narrow that section, `sarif` refuses `--base`, and
+fails the run when one of them scores above `--threshold`. With
+`fail-changed-over = false` in the config, an edited function fails only if
+its complexity rose too. `--top` and `--min` do not narrow that section, `sarif` refuses `--base`, and
 `--fail-changed` needs it. See
 [Changed-function gate](../guides/changed-gate.md).
 

@@ -3,7 +3,8 @@
 //! diffs are decided before any test runs.
 
 use crate::changed::section::{
-    Presentation, WireBase, WireHead, against, counted, plural, skipped_note, write_columns,
+    Presentation, WireBase, WireHead, WireOrigin, against, counted, plural, skipped_note,
+    write_columns,
 };
 use crate::changed::{ChangedFiles, Touched};
 use crate::filter::AllowSet;
@@ -57,6 +58,23 @@ pub struct Rules<'a> {
     pub threshold: f64,
     pub missing: MissingCoveragePolicy,
     pub allow: &'a AllowSet,
+    /// `fail-changed-over`: whether an edited function fails above the
+    /// threshold without having become more complex.
+    pub fail_changed_over: bool,
+}
+
+impl Rules<'_> {
+    /// A spared function cannot fail, whatever its score.
+    fn outcome(
+        &self,
+        touched: &Touched,
+        bases: &HashMap<usize, f64>,
+    ) -> Outcome {
+        if !self.fail_changed_over && touched.is_spared(bases) {
+            return Outcome::Pass;
+        }
+        Outcome::of(touched.function.cyclomatic, self.threshold, self.missing)
+    }
 }
 
 /// One touched function.
@@ -84,6 +102,7 @@ pub struct Plan {
     entries: Vec<Entry>,
     allowed: usize,
     threshold: f64,
+    fail_changed_over: bool,
 }
 
 impl Plan {
@@ -101,16 +120,19 @@ impl Plan {
         let mut entries: Vec<Entry> = touched
             .iter()
             .filter(|touched| !touched.is_allowed(rules.allow))
-            .map(|Touched { position, function }| Entry {
-                file: function.file.clone(),
-                function: function.name.clone(),
-                line: function.start_line,
-                cyclomatic: function.cyclomatic,
-                best: crap(function.cyclomatic, 100.0),
-                worst: crap(function.cyclomatic, 0.0),
-                crate_name: crate_of(&function.file),
-                outcome: Outcome::of(function.cyclomatic, rules.threshold, rules.missing),
-                base_cyclomatic: bases.get(position).copied(),
+            .map(|touched| {
+                let function = &touched.function;
+                Entry {
+                    file: function.file.clone(),
+                    function: function.name.clone(),
+                    line: function.start_line,
+                    cyclomatic: function.cyclomatic,
+                    best: crap(function.cyclomatic, 100.0),
+                    worst: crap(function.cyclomatic, 0.0),
+                    crate_name: crate_of(&function.file),
+                    outcome: rules.outcome(touched, bases),
+                    base_cyclomatic: bases.get(&touched.position).copied(),
+                }
             })
             .collect();
         entries.sort_by(|a, b| (&a.file, a.line, &a.function).cmp(&(&b.file, b.line, &b.function)));
@@ -118,6 +140,7 @@ impl Plan {
             allowed: touched.len() - entries.len(),
             entries,
             threshold: rules.threshold,
+            fail_changed_over: rules.fail_changed_over,
         }
     }
 
@@ -187,6 +210,17 @@ impl Plan {
         writeln!(out, "{}", self.decision_line())
     }
 
+    fn pass_line(&self) -> String {
+        let reason = if self.touched() == 0 {
+            "no scored function was touched".to_owned()
+        } else if self.fail_changed_over {
+            format!("no touched function can score above {}", self.threshold)
+        } else {
+            "no touched function can fail the gate".to_owned()
+        };
+        format!("No coverage run is needed: {reason}.")
+    }
+
     fn decision_line(&self) -> String {
         let decision = self.decision();
         let count = self.count(decision);
@@ -195,13 +229,7 @@ impl Plan {
             counted(self.touched(), "touched function", "touched functions")
         );
         match decision {
-            Outcome::Pass if self.touched() == 0 => {
-                "No coverage run is needed: no scored function was touched.".to_owned()
-            },
-            Outcome::Pass => format!(
-                "No coverage run is needed: no touched function can score above {}.",
-                self.threshold
-            ),
+            Outcome::Pass => self.pass_line(),
             Outcome::NeedsCoverage => format!("{of} {} coverage.", plural(count, "needs", "need")),
             Outcome::Fail => format!(
                 "{of} {} whatever the coverage.",
@@ -227,6 +255,7 @@ impl Plan {
             base: (&files.comparison).into(),
             head: (&files.comparison).into(),
             threshold: self.threshold,
+            fail_changed_over: (!self.fail_changed_over).then_some(false),
             decision: self.decision(),
             entries: self
                 .entries
@@ -240,11 +269,7 @@ impl Plan {
                     worst: entry.worst,
                     crate_name: entry.crate_name.as_deref(),
                     outcome: entry.outcome,
-                    change: match entry.base_cyclomatic {
-                        Some(_) => "edited",
-                        None => "new",
-                    },
-                    base_cyclomatic: entry.base_cyclomatic,
+                    origin: entry.base_cyclomatic.into(),
                 })
                 .collect(),
             skipped: &files.skipped,
@@ -278,6 +303,8 @@ struct Wire<'a> {
     base: WireBase<'a>,
     head: WireHead<'a>,
     threshold: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fail_changed_over: Option<bool>,
     decision: Outcome,
     entries: Vec<WireEntry<'a>>,
     skipped: &'a [String],
@@ -295,8 +322,8 @@ struct WireEntry<'a> {
     #[serde(rename = "crate", skip_serializing_if = "Option::is_none")]
     crate_name: Option<&'a str>,
     outcome: Outcome,
-    change: &'static str,
-    base_cyclomatic: Option<f64>,
+    #[serde(flatten)]
+    origin: WireOrigin,
 }
 
 #[derive(Serialize)]
@@ -352,6 +379,7 @@ mod tests {
             threshold: 15.0,
             missing: MissingCoveragePolicy::Pessimistic,
             allow: &allow(),
+            fail_changed_over: true,
         };
         Plan::new(&touched, rules, &HashMap::new(), |_| None).decision_line()
     }
@@ -394,23 +422,31 @@ mod tests {
     }
 
     proptest! {
-        /// Spec 64: a decided plan always matches the gate.
+        /// Specs 64 and 67: a decided plan always matches the gate, with
+        /// `fail-changed-over` and without.
         #[test]
         fn a_decided_plan_always_matches_the_gate(
-            head in prop::collection::vec((1.0..30.0_f64, any::<bool>()), 0..5),
+            head in prop::collection::vec((1.0..30.0_f64, any::<bool>(), prop::option::of(1.0..30.0_f64)), 0..5),
             threshold in prop_oneof![0.0..900.0_f64, 0.0..30.0_f64],
             missing in policy(),
+            fail_changed_over in any::<bool>(),
             lines in prop::collection::btree_map(1..60_u32, 0..2_u64, 0..60),
         ) {
             let touched: Vec<_> = head
                 .iter()
                 .enumerate()
-                .map(|(position, &(cc, allowed))| {
+                .map(|(position, &(cc, allowed, _))| {
                     touched(position, if allowed { "allowed" } else { "judged" }, cc)
                 })
                 .collect();
             let allow = allow();
-            let plan = Plan::new(&touched, Rules { threshold, missing, allow: &allow }, &HashMap::new(), |_| None);
+            let bases: HashMap<usize, f64> = head
+                .iter()
+                .enumerate()
+                .filter_map(|(position, &(.., base))| Some((position, base?)))
+                .collect();
+            let rules = Rules { threshold, missing, allow: &allow, fail_changed_over };
+            let plan = Plan::new(&touched, rules, &bases, |_| None);
 
             let functions = touched.iter().map(|t| t.function.clone()).collect();
             let coverage = HashMap::from([(
@@ -418,7 +454,7 @@ mod tests {
                 FileCoverage { lines },
             )]);
             let rows = score_functions(functions, coverage, missing).rows;
-            let failures = judge(&touched, &rows, &allow, threshold).counts.fail;
+            let failures = judge(&touched, &rows, &allow, threshold, (!fail_changed_over).then_some(&bases)).counts.fail;
             match plan.decision() {
                 Outcome::Pass => prop_assert_eq!(failures, 0),
                 Outcome::Fail => prop_assert!(failures > 0),

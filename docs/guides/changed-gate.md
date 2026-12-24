@@ -48,7 +48,8 @@ A touched function fails when its score is above `--threshold`. It does not
 matter whether the edit made it worse: taking a function from 40 to 35 at
 threshold 30 still fails. This is stricter than `--fail-changed` in
 [crapts](../crapts/guides/changed-gate.md), which passes an edited function
-that was already above the threshold unless `fail-changed-over` is set.
+that did not become more complex unless `fail-changed-over` is set.
+[Sparing old code](#sparing-old-code) gives cargo-crap the same rule.
 
 Functions matched by `--allow`, or dropped by `--missing skip`, are counted
 as not judged. `--top` and `--min` do not narrow the section.
@@ -63,6 +64,44 @@ fail-changed = true
 
 `--fail-changed` combines with `--baseline --fail-regression`. Each gate
 trips on its own.
+
+## Sparing old code
+
+*Since 0.13.0.* A small fix in an old function that is above the threshold
+fails the gate, even when the fix adds no complexity. To gate only what a
+branch makes worse, set `fail-changed-over` to `false`:
+
+```toml
+# .cargo-crap.toml
+fail-changed = true
+fail-changed-over = false
+```
+
+| Touched function above the threshold | Default | `fail-changed-over = false` |
+|---|---|---|
+| new | `fail` | `fail` |
+| edited, complexity rose | `fail` | `fail` |
+| edited, complexity equal or lower | `fail` | `over` |
+
+An `over` function is listed and does not fail the run:
+
+```text
+Changed functions against main (merge base 9a078b98afe7)
+Verdict  Function  Location         CC  Coverage  CRAP
+fail     fresh     ./src/lib.rs:19  4   0.0%      20.0
+over     hot       ./src/lib.rs:1   5   0.0%      30.0
+1 of 2 touched functions fails the gate at threshold 15. 1 over: above the threshold, but no more complex than before.
+```
+
+- A function counts as edited when the same file held exactly one function of
+  the same name at the merge base, and still does. A renamed function, or one
+  moved to another file, counts as new.
+- Only complexity is compared. An edit that lowers a function's coverage
+  passes. Add `--baseline --fail-regression` to catch that.
+- `--coverage-plan` follows the same rule, so such an edit needs no coverage
+  run.
+- There is no flag for it. The plan and the gate are two runs, and this way
+  both read the same setting.
 
 ## Skipping coverage runs
 
@@ -98,8 +137,7 @@ needs coverage  parse     ./src/lib.rs:25  6   6.0 to 42.0
 An error exits 2, so the snippet above falls back to the full run then too.
 
 `--format json` gives the decision as `decision` and each touched function in
-`entries`. Two fields there compare the function with the merge base, for a
-gate that treats old code differently from new code:
+`entries`. Two fields there compare the function with the merge base:
 
 - `change` is `edited` when the same file held exactly one function of the same
   name, and still does. A file Git reports as renamed is the same file.
@@ -108,10 +146,12 @@ gate that treats old code differently from new code:
 - `base_cyclomatic` is the complexity of an `edited` function at the merge
   base, and `null` for a `new` one.
 
-Neither changes the decision, an outcome or the exit code.
+They change the decision only with
+[`fail-changed-over = false`](#sparing-old-code). An `edited` function whose
+complexity did not rise then has the outcome `pass`, whatever its score.
 
 - The answer holds for a gate run on the same sources with the same `--base`,
-  `--threshold`, `--missing`, scope and allow patterns.
+  `--threshold`, `--missing`, `fail-changed-over`, scope and allow patterns.
 - It speaks for `--fail-changed` alone. `fail-above` and `fail-regression` can
   fail on functions the diff does not touch, so the plan refuses them.
 - A passing plan does not replace the tests. Run `cargo test` as usual.

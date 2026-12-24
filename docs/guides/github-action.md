@@ -178,7 +178,7 @@ coverage run was needed.
 | `crappy` | how many shown functions score above the threshold |
 | `regressed` | how many shown functions' scores rose, when there was something to compare with |
 | `signal-regressions` | *since 0.10.0*, how many gated signals rose over every function, when there was something to compare with |
-| `changed` | *since 0.12.0*, how many changed functions score above the threshold, empty when `fail-changed` did not apply |
+| `changed` | *since 0.12.0*, how many changed functions fail the gate, empty when `fail-changed` did not apply |
 | `coverage` | *since 0.12.0*, `ran`, `given` when `lcov` named a file, or `skipped` when `fail-changed` needed no coverage |
 | `report` | the path of the report |
 

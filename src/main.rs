@@ -12,7 +12,7 @@ use cargo_crap::{
         complexity::{FileRecord, Session},
         target::target_dir,
     },
-    changed::{self, ChangedFiles, ChangedSection, Presentation, Touched},
+    changed::{self, BaseScope, ChangedFiles, ChangedSection, Presentation, Touched},
     complexity::{self, TestCode},
     coverage::{self, FileCoverage},
     delta::{Baseline, load_baseline_with_weight},
@@ -521,6 +521,35 @@ impl ScanRoot {
             workspace_root,
         })
     }
+
+    /// Every `.rs` file below the root that `.gitignore` leaves in, whatever
+    /// the run excludes.
+    fn sources(&self) -> Result<Vec<PathBuf>> {
+        let all = complexity::ExcludeMatcher::member_only::<&str>(&[])?;
+        let all = all.with_test_code(TestCode::Include);
+        Ok(complexity::rust_files_matching(&self.dir, &all))
+    }
+}
+
+fn all_sources(roots: &[ScanRoot]) -> Result<Vec<PathBuf>> {
+    let below: Vec<_> = roots.iter().map(ScanRoot::sources).collect::<Result<_>>()?;
+    Ok(below.concat())
+}
+
+/// Whether the root that holds `file`, an absolute path, excludes it. The
+/// deepest root decides, and a file below none of them is not excluded.
+fn is_excluded_below(
+    roots: &[ScanRoot],
+    file: &Path,
+) -> bool {
+    roots
+        .iter()
+        .filter_map(|root| {
+            let dir = root.dir.canonicalize().ok()?;
+            Some((root, file.strip_prefix(dir).ok()?))
+        })
+        .min_by_key(|(_, rest)| rest.components().count())
+        .is_some_and(|(root, rest)| root.matcher.check(&root.dir, &root.dir.join(rest)).excluded)
 }
 
 /// What [`analyze_sources`] hands back to `main`.
@@ -2029,6 +2058,9 @@ struct Settings {
     fail_regression: bool,
     /// Dormant without `--base`, so a config can hold it for every run.
     fail_changed: bool,
+    /// Whether that gate also fails an edited function that did not become
+    /// more complex.
+    fail_changed_over: bool,
     show_unchanged: bool,
     uncovered_hints: bool,
     sort_order: SortOrder,
@@ -2058,6 +2090,7 @@ fn resolve_settings(
         fail_above: resolve_bool(cli.fail_above, config.fail_above),
         fail_regression: resolve_bool(cli.fail_regression, config.fail_regression),
         fail_changed: changed_gate(cli, config.fail_changed),
+        fail_changed_over: config.fail_changed_over.unwrap_or(true),
         show_unchanged: resolve_bool(cli.show_unchanged, config.show_unchanged),
         // Config-only knob: deliberately no CLI flag, so there is no CLI side
         // to resolve against.
@@ -2068,10 +2101,53 @@ fn resolve_settings(
 
 /// The functions a `--base` run touches, before they have scores.
 struct Selection {
-    /// The directory whose repository was compared.
-    dir: PathBuf,
     files: ChangedFiles,
     touched: Vec<Touched>,
+    /// The complexity of the touched functions at the merge base, or `None`
+    /// where nothing asks for it.
+    bases: Option<HashMap<usize, f64>>,
+}
+
+impl Selection {
+    fn judge(
+        self,
+        rows: &[Option<cargo_crap::merge::CrapEntry>],
+        allow: &AllowSet,
+        threshold: f64,
+    ) -> (ChangedFiles, changed::Judged) {
+        let judged = changed::judge(&self.touched, rows, allow, threshold, self.bases.as_ref());
+        (self.files, judged)
+    }
+}
+
+/// The complexity of the touched functions at the merge base, where a verdict
+/// depends on it or the JSON plan shows it.
+fn read_bases(
+    cli: &Cli,
+    settings: &Settings,
+    read: impl FnOnce() -> Result<HashMap<usize, f64>>,
+) -> Result<Option<HashMap<usize, f64>>> {
+    let shown = cli.coverage_plan && matches!(cli.format, FormatArg::Json);
+    (shown || !settings.fail_changed_over)
+        .then(read)
+        .transpose()
+}
+
+/// The complexity of the touched functions at the merge base, in the files
+/// this run would have scored there.
+fn base_complexities(
+    dir: &Path,
+    files: &ChangedFiles,
+    sources: &AnalyzedSources,
+    touched: &[Touched],
+    knobs: &AnalysisKnobs,
+) -> Result<HashMap<usize, f64>> {
+    let scope = BaseScope {
+        test_code: knobs.test_code,
+        sources: all_sources(&sources.roots)?,
+        is_excluded: &|file| is_excluded_below(&sources.roots, file),
+    };
+    changed::base_complexities(dir, files, &sources.fns, touched, knobs.try_weight, &scope)
 }
 
 /// Compare the analyzed sources with `--base`, or `None` without it. Scoring
@@ -2079,20 +2155,25 @@ struct Selection {
 fn select_changed(
     cli: &Cli,
     sources: &AnalyzedSources,
-    test_code: TestCode,
+    knobs: &AnalysisKnobs,
+    settings: &Settings,
 ) -> Result<Option<Selection>> {
     let Some(rev) = &cli.base else {
         return Ok(None);
     };
     let dir = changed::repository_dir(workspace_root(&sources.roots), &cli.path)?;
-    let files =
-        changed::compare(&dir, rev, &sources.files, &sources.failed)?.with_test_code(test_code);
+    let files = changed::compare(&dir, rev, &sources.files, &sources.failed)?;
     let touched = files.touched(&sources.fns);
-    Ok(Some(Selection {
-        dir,
-        files,
-        touched,
-    }))
+    let bases = read_bases(cli, settings, || {
+        base_complexities(&dir, &files, sources, &touched, knobs)
+    });
+    bases.map(|bases| {
+        Some(Selection {
+            files,
+            touched,
+            bases,
+        })
+    })
 }
 
 /// What a run reads before it scores anything.
@@ -2107,12 +2188,13 @@ fn read_inputs(
     cli: &Cli,
     exclude: &Excludes,
     knobs: &AnalysisKnobs,
+    settings: &Settings,
 ) -> Result<Inputs> {
     let pb = spinner("Analyzing source files…");
     let sources = analyze_sources(cli.workspace, &cli.package, &cli.path, exclude, knobs)?;
     pb.set_message("Parsing coverage report…");
     pb.suspend(|| warn_unmatched_excludes(exclude, &sources.user_globs_matched, &sources.roots));
-    let selection = select_changed(cli, &sources, knobs.test_code)?;
+    let selection = select_changed(cli, &sources, knobs, settings)?;
     let coverage = load_coverage(cli.lcov.as_ref())?;
     pb.finish_and_clear();
     Ok(Inputs {
@@ -2139,21 +2221,12 @@ fn write_plan(
         threshold: settings.threshold,
         missing: settings.missing_policy,
         allow: &AllowSet::compile(&[&config.allow[..], &cli.allow].concat())?,
+        fail_changed_over: settings.fail_changed_over,
     };
     let json = matches!(cli.format, FormatArg::Json);
-    // Only the JSON plan shows the base side.
-    let bases = if json {
-        changed::base_complexities(
-            &selection.dir,
-            &selection.files,
-            &sources.fns,
-            &selection.touched,
-            knobs.try_weight,
-        )?
-    } else {
-        HashMap::new()
-    };
-    let plan = Plan::new(&selection.touched, rules, &bases, |file| {
+    let none = HashMap::new();
+    let bases = selection.bases.as_ref().unwrap_or(&none);
+    let plan = Plan::new(&selection.touched, rules, bases, |file| {
         crate_of(file, &sources.members)
     });
     let presentation = Presentation {
@@ -2192,7 +2265,7 @@ fn execute() -> Result<ExitCode> {
             args.cli.exclude.clone(),
         )
     };
-    let inputs = read_inputs(&args.cli, &exclude, &args.knobs)?;
+    let inputs = read_inputs(&args.cli, &exclude, &args.knobs, &args.settings)?;
     match &inputs.selection {
         Some(selection) if args.cli.coverage_plan => write_plan(&args, &inputs.sources, selection),
         _ => run(args, inputs),
@@ -2224,10 +2297,8 @@ fn run(
     warn_scope_mismatch(scored.diagnostics.as_ref());
     assign_crate_names(scored.rows.iter_mut().flatten(), &sources.members);
     let allow = AllowSet::compile(&[config.allow, cli.allow].concat())?;
-    let judged = selection.map(|Selection { files, touched, .. }| {
-        let judged = changed::judge(&touched, &scored.rows, &allow, settings.threshold);
-        (files, judged)
-    });
+    let judged =
+        selection.map(|selection| selection.judge(&scored.rows, &allow, settings.threshold));
     let merge_result = scored.into_result();
     let workspace_root = workspace_root(&sources.roots);
     let raw = load_report_baseline(
