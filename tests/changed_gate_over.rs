@@ -510,6 +510,22 @@ fn text_formats_keep_over_apart_from_fail() {
     assert!(failed[0].contains("::fresh failed"), "{github}");
 }
 
+#[test]
+fn the_verdict_line_leaves_over_out_when_nothing_is_over() {
+    let repo = keyed();
+    repo.append(LIB, &function("fresh", 4));
+
+    let run = gate(&repo, &[]);
+
+    assert!(
+        run.stdout
+            .contains("1 of 1 touched function fails the gate at threshold 15.\n"),
+        "{}",
+        run.stdout
+    );
+    assert!(!run.stdout.contains("over:"), "{}", run.stdout);
+}
+
 /// Spec 44's goldens cover the runs without `--base`.
 #[test]
 fn a_run_without_the_key_is_unchanged() {
