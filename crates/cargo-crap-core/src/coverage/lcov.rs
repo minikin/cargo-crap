@@ -106,7 +106,7 @@ impl FileCoverage {
             total += 1;
             covered += usize::from(hits > 0);
         }
-        (total > 0).then(|| (covered as f64 / total as f64) * 100.0)
+        (total > 0).then_some((covered as f64 / total as f64) * 100.0)
     }
 
     /// Maximal runs of uncovered instrumented lines in `[start..=end]`.

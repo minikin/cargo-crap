@@ -11,12 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.13.0] - 2026-12-24
 
 Test code no longer gets a score, wherever it lives. A test helper in a file of
-its own used to be scored like production code. This changes the report
-of a project that has such code, and `--include-tests` scores all of it. The
+its own used to be scored like production code. This changes the report of a
+project that has such code, and `--include-tests` scores all of it. The
 changed-function gate can also spare old code: with `fail-changed-over = false`
-an edited function fails only when its complexity rose. The GitHub Action installs this version by default, so workflows on
-`minikin/cargo-crap@v1` get the change with the release. The release uses
-`cargo-crap-core` 0.4.0, unchanged.
+an edited function fails only when its complexity rose. The GitHub Action
+installs this version by default, so workflows on `minikin/cargo-crap@v1` get
+the change with the release. The release uses `cargo-crap-core` 0.4.1, which
+behaves as 0.4.0 does.
 
 ### Added
 

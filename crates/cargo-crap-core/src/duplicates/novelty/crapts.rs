@@ -115,10 +115,9 @@ pub fn compare_crapts(
                 .iter()
                 .map(|m| {
                     let key = id(m);
-                    matched.get(&key).map_or_else(
-                        || Identity::Unmatched(key),
-                        |b| Identity::Recorded(b.clone()),
-                    )
+                    matched
+                        .get(&key)
+                        .map_or(Identity::Unmatched(key), |b| Identity::Recorded(b.clone()))
                 })
                 .collect()
         })

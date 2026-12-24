@@ -1937,7 +1937,7 @@ fn allowed() -> i32 { 42 }
             prop_assert_eq!(cc_of_body(&body, w), at_zero + w * tries as f64);
         }
 
-        /// Weight 1.0 is classical McCabe: an exact integer count.
+        /// Weight 1.0 is classical `McCabe`: an exact integer count.
         #[test]
         fn weight_one_reproduces_the_integer_count(picks in picks()) {
             let (body, decisions, tries) = assemble(&picks);
