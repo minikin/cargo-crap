@@ -90,9 +90,11 @@ share a shape.
 
 Limits of the comparison:
 
-- **Test code is not compared.** `#[test]` functions and `#[cfg(test)]`
-  modules are skipped, the same way the complexity pass skips them. Test
-  bodies are repetitive by construction and would bury everything else.
+- **Test code is not compared.** `#[test]` functions and everything
+  under `#[cfg(test)]`, including a module in a file of its own, are skipped,
+  the same way the complexity pass skips them. Test bodies are
+  repetitive by construction and would bury everything else. `--include-tests`
+  compares them too.
 - **Trivial functions are not compared.** Functions below
   `duplicates.min-nodes` (default 20 normalized nodes) are skipped, because
   every pair of one-line accessors is a genuine structural match and reports

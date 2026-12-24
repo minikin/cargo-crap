@@ -5,8 +5,8 @@ use std::path::Path;
 use anyhow::Result;
 use rayon::prelude::*;
 
-use super::extract::{FunctionPrint, functions_in_source};
-use crate::complexity::{ExcludeMatcher, rust_files_matching};
+use super::extract::{FunctionPrint, functions_in_source_with};
+use crate::complexity::{ExcludeMatcher, TestCode, rust_files_matching};
 
 /// Fingerprint every function under `root`, skipping excluded paths.
 ///
@@ -32,13 +32,15 @@ pub fn scan_matching(
 ) -> Vec<FunctionPrint> {
     let mut found: Vec<FunctionPrint> = rust_files_matching(root, excludes)
         .par_iter()
-        .flat_map_iter(|path| match read_and_fingerprint(path) {
-            Ok(fns) => fns,
-            Err(err) => {
-                eprintln!("warning: could not analyze {}: {err}", path.display());
-                Vec::new()
+        .flat_map_iter(
+            |path| match read_and_fingerprint(path, excludes.test_code()) {
+                Ok(fns) => fns,
+                Err(err) => {
+                    eprintln!("warning: could not analyze {}: {err}", path.display());
+                    Vec::new()
+                },
             },
-        })
+        )
         .collect();
     // Sorted here rather than left in walk order: the pair sweep and the
     // report are both order-sensitive, and a parallel walk has no order to
@@ -47,9 +49,12 @@ pub fn scan_matching(
     found
 }
 
-fn read_and_fingerprint(path: &Path) -> Result<Vec<FunctionPrint>> {
+fn read_and_fingerprint(
+    path: &Path,
+    test_code: TestCode,
+) -> Result<Vec<FunctionPrint>> {
     let src = std::fs::read_to_string(path)?;
-    Ok(functions_in_source(&src, path)?)
+    Ok(functions_in_source_with(&src, path, test_code)?)
 }
 
 #[cfg(test)]

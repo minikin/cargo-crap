@@ -20,6 +20,10 @@ exclude = ["src/generated/**"]
 # (tests/**, benches/**, examples/**). Set to [] to disable it;
 # list a subset to re-include some directories; extend it freely.
 default-excludes = ["benches/**", "examples/**", "fuzz/**"]
+# Test code gets no score. `true` (or --include-tests) analyzes it like any
+# other source. The built-in default list then leaves `tests/**` in, and a
+# `default-excludes` of your own applies as written.
+include-tests = false
 # `allow` accepts both function-name globs and path globs (any entry
 # containing `/` or `**` is a path glob).
 allow   = ["generated::*", "src/generated/**"]
@@ -92,6 +96,7 @@ kebab-case only. `fail-changed` has no effect on a run without `--base`.
 | `--fail-above`        | `fail-above`           |
 | `--missing`           | `missing`              |
 | `--exclude`           | `exclude` (appends)    |
+| `--include-tests`     | `include-tests`        |
 | `--allow`             | `allow`                |
 | `--min`               | `min`                  |
 | `--top`               | `top`                  |

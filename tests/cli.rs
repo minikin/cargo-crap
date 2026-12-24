@@ -5390,3 +5390,128 @@ fn the_foreign_key_probe_preserves_cargo_craps_original_parse_errors() {
         expected_bad_stderr
     );
 }
+
+#[test]
+fn a_gate_on_a_module_declaration_decides_with_a_warm_cache() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let target = tempfile::tempdir().expect("target");
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).expect("src");
+    let body = "{ let mut n = 0; for x in xs { if *x > 0 { n += x; } } n }";
+    let lib = |gate: &str| {
+        let text = format!("{gate} mod fixtures;\npub fn total(xs: &[i32]) -> i32 {body}\n");
+        std::fs::write(src.join("lib.rs"), text).expect("lib.rs");
+    };
+    std::fs::write(
+        src.join("fixtures.rs"),
+        format!(
+            "pub fn sample(ys: &[i32]) -> i32 {}\n",
+            body.replace("xs", "ys")
+        ),
+    )
+    .expect("fixtures.rs");
+    let run = || {
+        let out = cmd()
+            .current_dir(dir.path())
+            .env("CARGO_TARGET_DIR", target.path())
+            .args(["--duplicates", "--format", "json"])
+            .output()
+            .expect("run");
+        assert!(out.status.success());
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+        let mut names: Vec<String> = doc["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|e| e["function"].as_str().expect("name").to_owned())
+            .collect();
+        names.sort();
+        (names, doc["duplicates"].as_array().map_or(0, Vec::len))
+    };
+
+    lib("");
+    assert_eq!(run(), (vec!["sample".to_owned(), "total".to_owned()], 1));
+    lib("#[cfg(test)]");
+    assert_eq!(run(), (vec!["total".to_owned()], 0));
+    lib("");
+    assert_eq!(run(), (vec!["sample".to_owned(), "total".to_owned()], 1));
+}
+
+/// The functions a run in a small crate with every kind of test code reports,
+/// and its number of duplicate pairs.
+fn scored_with(
+    config: &str,
+    args: &[&str],
+) -> (Vec<String>, usize) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let body = "{ let mut n = 0; for x in xs { if *x > 0 { n += x; } } n }";
+    let function = |name: &str| format!("fn {name}(xs: &[i32]) -> i32 {body}\n");
+    for (file, text) in [
+        (
+            "src/lib.rs",
+            format!(
+                "#[cfg(test)] mod fixtures;\npub {}#[cfg(test)]\nmod inner {{ {} #[test] fn check() {{}} }}\n",
+                function("total"),
+                function("helper"),
+            ),
+        ),
+        ("src/fixtures.rs", function("sample")),
+        ("tests/api.rs", function("api")),
+        ("benches/speed.rs", function("speed")),
+        (".cargo-crap.toml", config.to_owned()),
+    ] {
+        let path = dir.path().join(file);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+        std::fs::write(path, text).expect("write");
+    }
+    let target = tempfile::tempdir().expect("target");
+    let run = |args: &[&str]| {
+        let out = cmd()
+            .current_dir(dir.path())
+            .env("CARGO_TARGET_DIR", target.path())
+            .args(["--duplicates", "--format", "json"])
+            .args(args)
+            .output()
+            .expect("run");
+        assert!(out.status.success());
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("json")
+    };
+    // A default run first, so a cache that ignored the option would show.
+    run(&[]);
+    let doc = run(args);
+    let mut names: Vec<String> = doc["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|e| e["function"].as_str().expect("name").to_owned())
+        .collect();
+    names.sort();
+    (names, doc["duplicates"].as_array().map_or(0, Vec::len))
+}
+
+#[test]
+fn test_code_is_scored_only_on_request() {
+    let everything = ["api", "check", "helper", "sample", "total"];
+    let (names, pairs) = scored_with("", &[]);
+    assert_eq!((names, pairs), (vec!["total".to_owned()], 0));
+
+    let (names, pairs) = scored_with("", &["--include-tests"]);
+    assert_eq!(names, everything);
+    assert_eq!(pairs, 6, "four alike functions make six pairs");
+
+    let (names, _) = scored_with("include-tests = true\n", &[]);
+    assert_eq!(names, everything);
+}
+
+#[test]
+fn included_test_code_still_follows_the_exclude_lists() {
+    let (names, _) = scored_with("default-excludes = [\"tests/**\"]\n", &["--include-tests"]);
+    assert_eq!(names, ["check", "helper", "sample", "speed", "total"]);
+    let (names, _) = scored_with("", &["--include-tests", "--exclude", "tests/**"]);
+    assert_eq!(names, ["check", "helper", "sample", "total"]);
+    let (names, _) = scored_with("", &["--include-tests", "--no-default-excludes"]);
+    assert_eq!(
+        names,
+        ["api", "check", "helper", "sample", "speed", "total"]
+    );
+}

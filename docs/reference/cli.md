@@ -15,6 +15,7 @@
 | `--missing {pessimistic,optimistic,skip}`                        | `pessimistic` | How to score a function with no coverage data.                       |
 | `--exclude <GLOB>`                                               | none          | Skip files matching this pattern (repeatable).                       |
 | `--no-default-excludes`                                          | off           | Analyze `tests/**`, `benches/**` and `examples/**` as well.          |
+| `--include-tests`                                                | off           | Analyze test code as well: `#[test]`, `#[cfg(test)]` and `tests/**`. |
 | `--allow <GLOB>`                                                 | none          | Hide matching functions from the report (repeatable).                |
 | `--duplicates`                                                   | off           | Also report candidate duplicate functions.                           |
 | `--dup-threshold <SCORE>`                                        | `0.82`        | Similarity at or above which a duplicate pair is reported.           |

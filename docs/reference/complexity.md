@@ -1,20 +1,30 @@
 # What gets a score, and what counts as complexity
 
-**Test code is never scored.** The complexity pass skips:
+**Test code is not scored by default.** The complexity pass skips:
 
-- every function carrying `#[test]`,
-- every item inside an inline module whose `cfg` requires `test`: either
-  `#[cfg(test)]` or a `test` term inside `all(...)`, nested to any depth, as
-  in `#[cfg(all(test, feature = "integration"))]`,
+- every function carrying `#[test]`, or an attribute whose path ends in
+  `test`, such as `#[tokio::test]`,
+- every function, `impl`, trait, constant, static and inline module whose `cfg` requires
+  `test`: either `#[cfg(test)]` or a `test` term inside `all(...)`, nested to
+  any depth, as in `#[cfg(all(test, feature = "integration"))]`,
 - every item in a file whose own inner attribute requires `test` the same
-  way, such as `#![cfg(all(test, feature = "integration"))]` at its top.
+  way, such as `#![cfg(all(test, feature = "integration"))]` at its top,
+- every file that only gated `mod` declarations lead to. With
+  `#[cfg(test)] mod fixtures;`, that is `fixtures.rs` and the modules it
+  declares.
 
 `#[cfg(not(test))]`, `#[cfg(any(test, ...))]` and `cfg_attr` are left alone.
-So is `#[cfg(test)]` on a single function or `impl`: those functions are
-scored. An out-of-line declaration such as
-`#[cfg(all(test, feature = "integration"))] mod integration;` does not skip
-`integration.rs`. Put the gate inside that file as an inner attribute to skip
-it.
+
+A file stays scored when any declaration without a gate leads to it, or when
+no declaration of it is found. Only files under the analyzed root are read, so
+`--path src/api` does not see a gate in `src/lib.rs`. An inner attribute in
+the file itself works from any root.
+
+Pass `--include-tests`, or set `include-tests = true`, to score test code like
+any other source: everything above, and the files under `tests/**`. Benches and
+examples stay out. A `default-excludes` of your own still applies as written.
+Such a run parses every file, since the analysis cache holds no test code.
+Scores for tests need coverage data that covers them.
 
 On top of that, `tests/**`, `benches/**` and `examples/**` are excluded at
 walk time, matched relative to each analyzed root (each member's directory in
