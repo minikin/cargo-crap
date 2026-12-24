@@ -104,7 +104,9 @@ syn (Rust AST)  ──▶  src/duplicates/       second pass, only on --duplicat
 
 **`core/score.rs`** holds the pure formula `CRAP(m) = comp(m)² × (1 − cov(m)/100)³ + comp(m)`. No I/O, no dependencies on other modules.
 
-**`src/complexity.rs`** walks the Rust AST with `syn` and extracts `FunctionComplexity` tuples. It handles `ItemFn` (free functions), `ImplItemFn` (methods) and a `TraitItemFn` with a default body (named `Trait::method`) via the `Visit` trait. Closures and items nested inside function bodies (local `fn`, `impl`, `mod` and the rest) are not recursed into, since their decision points belong to their own scope. `analyze_tree` uses the `ignore` crate to respect `.gitignore`. The `proc-macro2` dependency must have the `span-locations` feature enabled to call `Span::start()`/`Span::end()` at runtime.
+**`src/complexity.rs`** walks the Rust AST with `syn` and extracts `FunctionComplexity` tuples. It handles `ItemFn` (free functions), `ImplItemFn` (methods) and a `TraitItemFn` with a default body (named `Trait::method`) via the `Visit` trait. Closures and items nested inside function bodies (local `fn`, `impl`, `mod` and the rest) are not recursed into, since their decision points belong to their own scope. `analyze_tree` uses the `ignore` crate to respect `.gitignore`. The `proc-macro2` dependency must have the `span-locations` feature enabled to call `Span::start()`/`Span::end()` at runtime. `TestCode` says whether a walk leaves test code out (the default) or takes it in (`--include-tests`).
+
+**`src/test_files.rs`** finds the files that only tests compile, by following `mod name;` declarations from the crate roots. `rust_files_matching` drops them unless test code is included. A file that any declaration without a gate leads to, or that no declaration names, stays in scope.
 
 **`core/signals/`** keeps signal values and settings in `model.rs` and their configuration in `config.rs`. The Rust syntax walker stays in cargo-crap as `src/signals/compute.rs`.
 

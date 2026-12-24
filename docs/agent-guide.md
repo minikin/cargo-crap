@@ -142,7 +142,7 @@ Leave out `fail-above` if a function is above the threshold today. You cannot ru
 
 ## A complete example
 
-This was run on Linux with cargo-crap 0.12.0. Create a project:
+This was run on Linux with cargo-crap 0.13.0. Create a project:
 
 ```bash
 cargo new --lib shipping

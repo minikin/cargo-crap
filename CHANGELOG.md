@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+
+## [0.13.0] - 2026-12-24
+
+Test code no longer gets a score, wherever it lives. A test helper in a file of
+its own used to be scored like production code. This changes the report
+of a project that has such code, and `--include-tests` scores all of it. The
+GitHub Action installs this version by default, so workflows on
+`minikin/cargo-crap@v1` get the change with the release. The release uses
+`cargo-crap-core` 0.4.0, unchanged.
+
+### Added
+
+- `--include-tests`, or `include-tests = true` in `.cargo-crap.toml`, scores
+  test code like any other source, the files under `tests/**` included. Such a
+  run does not use the analysis cache
+  ([#224](https://github.com/minikin/cargo-crap/pull/224)).
+- `complexity::TestCode`, `complexity::analyze_source_with`,
+  `ExcludeMatcher::with_test_code` and `ChangedFiles::with_test_code` give
+  library callers the same choice.
+
+### Changed
+
+- **Breaking.** Code that only tests compile gets no score by default, and
+  `--duplicates` does not compare it. Functions that 0.12.0 scored leave the
+  report:
+  - every function in a file that only `#[cfg(test)] mod name;` declarations
+    lead to, and in the modules below it. Only the declarations under the
+    analyzed root are read,
+  - a single function, method, `impl`, trait, constant or static under
+    `#[cfg(test)]`,
+  - a function with an attribute whose path ends in `test`, such as
+    `#[tokio::test]`.
+
+  A file that production code can also reach keeps its scores. See
+  [What gets a score](docs/reference/complexity.md)
+  ([#224](https://github.com/minikin/cargo-crap/pull/224)).
+
+  To upgrade, record a new `--baseline`. Against a 0.12.0 baseline the
+  functions that left are listed as removed, which does not fail
+  `--fail-regression`. To keep scoring test code, pass `--include-tests`. That
+  takes in more than 0.12.0 did: `#[test]` functions, inline `#[cfg(test)]`
+  modules and `tests/**` as well.
+- **Breaking library API.** `complexity::analyze_source`, the tree walks and
+  `duplicates::extract` leave the same code out, and `config::Config` has a new
+  field, `include_tests`.
+
 ## [0.12.0] - 2026-12-22
 
 A pull request can now be gated on the functions it edits, with `--base` and
@@ -1258,7 +1304,8 @@ output points at v2.
 
 <!-- Version links -->
 
-[Unreleased]: https://github.com/minikin/cargo-crap/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/minikin/cargo-crap/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/minikin/cargo-crap/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/minikin/cargo-crap/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/minikin/cargo-crap/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/minikin/cargo-crap/compare/v0.9.0...v0.10.0

@@ -20,7 +20,7 @@ no declaration of it is found. Only files under the analyzed root are read, so
 `--path src/api` does not see a gate in `src/lib.rs`. An inner attribute in
 the file itself works from any root.
 
-Pass `--include-tests`, or set `include-tests = true`, to score test code like
+*Since 0.13.0.* Pass `--include-tests`, or set `include-tests = true`, to score test code like
 any other source: everything above, and the files under `tests/**`. Benches and
 examples stay out. A `default-excludes` of your own still applies as written.
 Such a run parses every file, since the analysis cache holds no test code.
