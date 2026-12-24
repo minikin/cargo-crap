@@ -34,6 +34,7 @@ min     = 5.0             # hide entries scoring below this
 top     = 20              # keep only the N worst offenders
 fail-regression = true    # exit 1 when a score or gated signal rises against --baseline
 fail-changed    = true    # exit 1 when a function edited since --base exceeds the threshold
+fail-changed-over = true  # false: an edited function fails only if its complexity rose too
 show_unchanged = false    # list Unchanged rows in --baseline mode
 # Append an Uncovered column (per-function uncovered line ranges, e.g.
 # `142–158, 171, 180–184 +2 more`) to the human, markdown, and pr-comment
@@ -89,6 +90,8 @@ Every multi-word key above accepts both the kebab-case house spelling and
 its snake_case alias (`show-unchanged` / `show_unchanged`), except
 `fail-above`, `fail-regression`, `fail-changed` and `try-weight`, which are
 kebab-case only. `fail-changed` has no effect on a run without `--base`.
+`fail-changed-over`, *since 0.13.0*, is `true` by default and turns no gate on
+by itself. See [Sparing old code](../guides/changed-gate.md#sparing-old-code).
 
 | Flag                  | Config key             |
 | --------------------- | ---------------------- |

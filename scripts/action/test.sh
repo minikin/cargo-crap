@@ -785,6 +785,22 @@ SH
     check "e2e changed: a function that fails whatever its coverage still gets the coverage run" "0/1/1/ran/1" \
         "$step/$(output status)/$runs/$(output coverage)/$(output changed)"
 
+    # Spec 67: an edit of `legacy` that adds no branch.
+    fixture "$e2e_root/legacy" legacy-edit
+    legacy="$(pr "$e2e_root/legacy")"
+    CRAP_BASE="$legacy" changed_step "$e2e_root/legacy"
+    check "e2e changed: an edit of a function above the threshold runs coverage and fails" "0/1/1/ran/1" \
+        "$step/$(output status)/$runs/$(output coverage)/$(output changed)"
+    echo 'fail-changed-over = false' > "$e2e_root/legacy/.cargo-crap.toml"
+    CRAP_BASE="$legacy" changed_step "$e2e_root/legacy"
+    check "e2e changed: with fail-changed-over = false an edit that adds no complexity runs no tests and passes" \
+        "0/0/0/skipped/0" "$step/$(output status)/$runs/$(output coverage)/$(output changed)"
+    (cd "$e2e_root/legacy" && cargo llvm-cov --lcov --output-path given.info > /dev/null 2>&1)
+    CRAP_BASE="$legacy" CRAP_LCOV=given.info changed_step "$e2e_root/legacy"
+    # shellcheck disable=SC2016 # the backticks are the report's
+    check "e2e changed: and with coverage given the function is over, which does not count" "0/0/given/0/1" \
+        "$step/$(output status)/$(output coverage)/$(output changed)/$(grep -c '^| over | `legacy`' "$(output report)")"
+
     # A checkout of one commit, as actions/checkout makes it. The base has
     # moved on from the merge base, so both sides need their history.
     fixture "$e2e_root/origin" small-edit

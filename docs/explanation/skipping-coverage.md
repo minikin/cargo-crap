@@ -97,6 +97,11 @@ pull request adds or edits on its own, and passes when none of them fails. So:
 
 One function in the middle case is enough to bring back the whole coverage run.
 
+With [`fail-changed-over = false`](../guides/changed-gate.md#sparing-old-code)
+an edited function fails only if its complexity rose too. Complexity comes from
+the source on both sides, so a function whose complexity did not rise passes for
+certain, and the three cases apply only to the others.
+
 ## A function without coverage data
 
 A coverage file can miss a function. `--missing` says what happens then, and

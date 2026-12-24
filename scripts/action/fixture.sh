@@ -26,6 +26,8 @@
 #                request removes it
 #   small-edit   the base commit holds the untested, complex `legacy`, the pull
 #                request edits the untested `fee` beside it
+#   legacy-edit  the base commit holds the untested, complex `legacy`, the pull
+#                request edits a literal in it
 #   uncover      as small-edit, and the pull request deletes the test that
 #                covered `legacy`
 #   add-untested the pull request adds the untested, complex `legacy`
@@ -246,6 +248,7 @@ RUST
         legacy > src/legacy.rs && fee 5 > src/fee.rs
         printf 'pub mod fee;\npub mod legacy;\n' >> src/lib.rs
         ;;
+    legacy-edit) legacy > src/legacy.rs && echo "pub mod legacy;" >> src/lib.rs ;;
     uncover)
         { legacy; legacy_test; } > src/legacy.rs && fee 5 > src/fee.rs
         printf 'pub mod fee;\npub mod legacy;\n' >> src/lib.rs
@@ -282,6 +285,7 @@ PY
     key-probe) sed -i.bak 's|/// Shipping in cents by parcel weight in grams.|/// Shipping in cents, by weight in grams.|' src/lib.rs && rm src/lib.rs.bak ;;
     submodule) git rm -q --cached vendor/gone && rm -rf vendor .gitmodules ;;
     small-edit) fee 6 > src/fee.rs ;;
+    legacy-edit) legacy | sed 's/^        5$/        7/' > src/legacy.rs ;;
     uncover) fee 6 > src/fee.rs && legacy > src/legacy.rs ;;
     add-untested) legacy > src/legacy.rs && echo "pub mod legacy;" >> src/lib.rs ;;
     add-tested) { legacy; legacy_test; } > src/legacy.rs && echo "pub mod legacy;" >> src/lib.rs ;;

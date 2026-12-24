@@ -76,35 +76,48 @@ impl<'a> ChangedSection<'a> {
         })
     }
 
-    /// Failures first, each part in file, line and function order.
+    /// Failures first, then what is over the threshold, each part in file,
+    /// line and function order.
     fn ranked(&self) -> Vec<&'a Entry> {
         let mut rows: Vec<&Entry> = self.judged.entries.iter().collect();
-        rows.sort_by_key(|entry| entry.verdict == Verdict::Pass);
+        rows.sort_by_key(|entry| std::cmp::Reverse(entry.verdict));
         rows
     }
 
     /// `Changed functions: …` for `--summary`.
     fn summary_line(&self) -> String {
-        let Counts { touched, fail, .. } = self.judged.counts;
-        format!(
-            "Changed functions: {touched} touched, {fail} above {}.",
-            self.judged.threshold
-        )
+        let Counts {
+            touched,
+            fail,
+            over,
+            ..
+        } = self.judged.counts;
+        let threshold = self.judged.threshold;
+        let verdicts = summary_verdicts(fail, over);
+        format!("Changed functions: {touched} touched, {verdicts} {threshold}.")
     }
 
     fn verdict_line(&self) -> String {
-        let Counts { touched, fail, .. } = self.judged.counts;
+        let Counts {
+            touched,
+            fail,
+            over,
+            ..
+        } = self.judged.counts;
         if touched == 0 {
             return format!(
                 "No scored function was touched against {}.",
                 self.files.comparison.rev
             );
         }
+        let threshold = self.judged.threshold;
+        let verdicts = over.map_or_else(
+            || format!("{} above {threshold}.", plural(fail, "scores", "score")),
+            |over| spared_verdicts(fail, over, threshold),
+        );
         format!(
-            "{fail} of {} {} above {}.",
+            "{fail} of {} {verdicts}",
             counted(touched, "touched function", "touched functions"),
-            plural(fail, "scores", "score"),
-            self.judged.threshold
         )
     }
 
@@ -153,7 +166,7 @@ impl<'a> ChangedSection<'a> {
         let mut lines = vec![header];
         lines.extend(rows.iter().map(|entry| {
             [
-                verdict_word(entry.verdict).to_owned(),
+                entry.verdict.word().to_owned(),
                 entry.row.function.clone(),
                 self.location(entry),
                 cc_display(entry.row.cyclomatic),
@@ -183,7 +196,7 @@ impl<'a> ChangedSection<'a> {
             writeln!(
                 out,
                 "| {} | {} | {} | {} | {} | {:.1} |",
-                verdict_word(entry.verdict),
+                entry.verdict.word(),
                 self.linked(&entry.row.function, entry),
                 self.linked(&self.location(entry), entry),
                 cc_display(entry.row.cyclomatic),
@@ -211,7 +224,7 @@ impl<'a> ChangedSection<'a> {
         out: &mut dyn Write,
     ) -> io::Result<()> {
         for entry in &self.judged.entries {
-            if entry.verdict == Verdict::Pass {
+            if entry.verdict != Verdict::Fail {
                 continue;
             }
             let row = &entry.row;
@@ -304,11 +317,30 @@ impl Section for ChangedSection<'_> {
     }
 }
 
-fn verdict_word(verdict: Verdict) -> &'static str {
-    match verdict {
-        Verdict::Pass => "pass",
-        Verdict::Fail => "fail",
+/// The verdicts of the summary line, up to the threshold.
+fn summary_verdicts(
+    fail: usize,
+    over: Option<usize>,
+) -> String {
+    over.map_or_else(
+        || format!("{fail} above"),
+        |over| format!("{fail} failing, {over} over at threshold"),
+    )
+}
+
+/// The end of the verdict line where `over` functions do not fail.
+fn spared_verdicts(
+    fail: usize,
+    over: usize,
+    threshold: f64,
+) -> String {
+    let verb = plural(fail, "fails", "fail");
+    let mut line = format!("{verb} the gate at threshold {threshold}.");
+    if over > 0 {
+        let note = format!(" {over} over: above the threshold, but no more complex than before.");
+        line.push_str(&note);
     }
+    line
 }
 
 fn coverage(entry: &Entry) -> String {
@@ -378,6 +410,8 @@ struct Wire<'a> {
     base: WireBase<'a>,
     head: WireHead<'a>,
     threshold: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fail_changed_over: Option<bool>,
     entries: Vec<WireEntry<'a>>,
     skipped: &'a [String],
     counts: Counts,
@@ -429,6 +463,47 @@ struct WireEntry<'a> {
     #[serde(rename = "crate", skip_serializing_if = "Option::is_none")]
     crate_name: Option<&'a str>,
     verdict: Verdict,
+    #[serde(flatten)]
+    origin: Option<WireOrigin>,
+}
+
+/// Where a function comes from, shared with the coverage plan.
+#[derive(Serialize)]
+pub(crate) struct WireOrigin {
+    change: &'static str,
+    base_cyclomatic: Option<f64>,
+}
+
+impl From<Option<f64>> for WireOrigin {
+    fn from(base_cyclomatic: Option<f64>) -> Self {
+        let change = match base_cyclomatic {
+            Some(_) => "edited",
+            None => "new",
+        };
+        Self {
+            change,
+            base_cyclomatic,
+        }
+    }
+}
+
+fn wire_entry<'a>(
+    entry: &'a Entry,
+    spares: bool,
+    presentation: &Presentation<'_>,
+) -> WireEntry<'a> {
+    WireEntry {
+        file: presentation.shown(&entry.row.file),
+        function: &entry.row.function,
+        line: entry.row.line,
+        end_line: entry.end_line,
+        cyclomatic: entry.row.cyclomatic,
+        coverage: entry.row.coverage,
+        crap: entry.row.crap,
+        crate_name: entry.row.crate_name.as_deref(),
+        verdict: entry.verdict,
+        origin: spares.then(|| entry.base_cyclomatic.into()),
+    }
 }
 
 fn wire<'a>(
@@ -436,24 +511,16 @@ fn wire<'a>(
     judged: &'a Judged,
     presentation: &Presentation<'_>,
 ) -> Wire<'a> {
+    let spares = judged.counts.over.is_some();
     Wire {
         base: (&files.comparison).into(),
         head: (&files.comparison).into(),
         threshold: judged.threshold,
+        fail_changed_over: spares.then_some(false),
         entries: judged
             .entries
             .iter()
-            .map(|entry| WireEntry {
-                file: presentation.shown(&entry.row.file),
-                function: &entry.row.function,
-                line: entry.row.line,
-                end_line: entry.end_line,
-                cyclomatic: entry.row.cyclomatic,
-                coverage: entry.row.coverage,
-                crap: entry.row.crap,
-                crate_name: entry.row.crate_name.as_deref(),
-                verdict: entry.verdict,
-            })
+            .map(|entry| wire_entry(entry, spares, presentation))
             .collect(),
         skipped: &files.skipped,
         counts: judged.counts,

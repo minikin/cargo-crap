@@ -1,6 +1,6 @@
 # Spec 67: Changed-function gate that spares old code (`fail-changed-over`)
 
-**Status:** Draft
+**Status:** Implemented
 **Effort:** Small
 **Module:** `src/{changed,changed/section,plan,config,main}.rs`, `schemas/{changed-v1,coverage-plan-v1}.json`, `scripts/action/test.sh`, `action.yml` (one description)
 **Needs:** Spec 63 (`--base`, `--fail-changed`), spec 64 (`--coverage-plan`).
@@ -236,7 +236,9 @@ And   without the key the output coverage is "ran", the output changed is 1 and 
 
 ## Tasks
 
-_To be written after approval._
+- [x] **T1 - Judge an edited function by whether its complexity rose.** Scenarios: _An edited function above the threshold fails only when its complexity rose_, _Without the key every touched function above the threshold fails_ (gate half), _A function without a certain match at the merge base counts as new_, _A base file that does not parse makes its functions new_, _Complexity is compared with the run's try weight_, _The key alone turns no gate on_, _The key never makes the gate stricter_. Tests: unit + property + acceptance.
+- [x] **T2 - Plan with the same rule.** Scenarios: _The plan asks for coverage only where the gate could fail_, _Without the key every touched function above the threshold fails_ (plan half), _An old function that always scores above the threshold needs no coverage_, _The human plan claims no more than the gate checks_, _A decided plan matches the gate with the key set_. Tests: unit + property + acceptance. Needs: T1.
+- [x] **T3 - Report the rule and the `over` verdict.** Scenarios: _The JSON report explains each verdict_, _The JSON plan names the rule it used_, _Text formats keep `over` apart from `fail`_, _A run without the key is unchanged_, _The Action skips coverage for an edit that adds no complexity_. Tests: unit + acceptance + the Action's shell tests. Also the docs and the changelog. Needs: T2.
 
 ---
 
