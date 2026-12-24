@@ -11,9 +11,9 @@ use oxc_ast::{
         ArrowFunctionExpression, AssignmentTargetPropertyProperty, BinaryExpression,
         BindingProperty, Declaration, Expression, FormalParameter, FormalParameterRest,
         FormalParameters, Function, JSXExpression, JSXExpressionContainer, JSXText,
-        LogicalExpression, MethodDefinition, ObjectProperty, Program, PropertyDefinition,
-        PropertyDefinitionType, PropertyKey, PropertyKind, SimpleAssignmentTarget, StaticBlock,
-        TSClassImplements, TSIndexSignature, TSInterfaceDeclaration, TSType,
+        LogicalExpression, MethodDefinition, ObjectMethodProperty, ObjectProperty, Program,
+        PropertyDefinition, PropertyDefinitionType, PropertyKey, SimpleAssignmentTarget,
+        StaticBlock, TSClassImplements, TSIndexSignature, TSInterfaceDeclaration, TSType,
         TSTypeAliasDeclaration, TSTypeAnnotation, TSTypeParameterDeclaration,
         TSTypeParameterInstantiation,
     },
@@ -187,26 +187,24 @@ impl Shapes<'_> {
     fn property_key(
         &mut self,
         key: &PropertyKey<'_>,
-        computed: bool,
     ) {
-        if computed {
+        if key.is_computed() {
             self.open("computed-key");
             walk::walk_property_key(self, key);
             self.close();
         } else {
-            self.leaf(tags::key_kind(key, false));
+            self.leaf(tags::key_kind(key));
         }
     }
 
     fn field(
         &mut self,
         key: &PropertyKey<'_>,
-        computed: bool,
         value: Option<&Expression<'_>>,
         form: &'static str,
     ) {
         self.open(form);
-        self.property_key(key, computed);
+        self.property_key(key);
         if let Some(value) = value {
             if let Some(row) = self.region(value.span()) {
                 self.in_row(row, |v| {
@@ -666,7 +664,7 @@ impl<'a> Visit<'a> for Shapes<'_> {
         p: &BindingProperty<'a>,
     ) {
         self.open("binding-property");
-        self.property_key(&p.key, p.computed);
+        self.property_key(&p.key);
         self.visit_binding_pattern(&p.value);
         self.close();
     }
@@ -676,7 +674,7 @@ impl<'a> Visit<'a> for Shapes<'_> {
         p: &AssignmentTargetPropertyProperty<'a>,
     ) {
         self.open("assignment-property");
-        self.property_key(&p.name, p.computed);
+        self.property_key(&p.name);
         self.visit_assignment_target_maybe_default(&p.binding);
         self.close();
     }
@@ -687,7 +685,7 @@ impl<'a> Visit<'a> for Shapes<'_> {
     ) {
         self.open("array-pattern");
         for element in &p.elements {
-            if let Some(pattern) = element {
+            if let Some(pattern) = element.as_binding_pattern() {
                 self.visit_binding_pattern(pattern);
             } else {
                 self.leaf("hole");
@@ -705,7 +703,7 @@ impl<'a> Visit<'a> for Shapes<'_> {
     ) {
         self.open("array-target");
         for element in &target.elements {
-            if let Some(target) = element {
+            if let Some(target) = element.as_assignment_target_maybe_default() {
                 self.visit_assignment_target_maybe_default(target);
             } else {
                 self.leaf("hole");
@@ -746,12 +744,12 @@ impl<'a> Visit<'a> for Shapes<'_> {
     ) {
         if m.value.body.is_some() {
             self.visit_decorators(&m.decorators);
-            self.property_key(&m.key, m.computed);
+            self.property_key(&m.key);
             let form = format!(
                 "method:{:?}:{}:{}",
                 m.kind,
                 m.r#static,
-                tags::key_kind(&m.key, m.computed)
+                tags::key_kind(&m.key)
             );
             self.function(&m.value, &form);
             if m.kind == ast::MethodDefinitionKind::Constructor
@@ -770,22 +768,25 @@ impl<'a> Visit<'a> for Shapes<'_> {
         p: &ObjectProperty<'a>,
     ) {
         self.open("property");
-        self.property_key(&p.key, p.computed);
-        if (p.method || p.kind != PropertyKind::Init)
-            && let Expression::FunctionExpression(func) = &p.value
-        {
-            let form = match p.kind {
-                PropertyKind::Get => "Get",
-                PropertyKind::Set => "Set",
-                PropertyKind::Init => "Method",
-            };
-            self.function(
-                func,
-                &format!("method:{form}:false:{}", tags::key_kind(&p.key, p.computed)),
-            );
-        } else {
-            self.visit_expression(&p.value);
-        }
+        self.property_key(&p.key);
+        self.visit_expression(&p.value);
+        self.close();
+    }
+    fn visit_object_method_property(
+        &mut self,
+        p: &ObjectMethodProperty<'a>,
+    ) {
+        self.open("property");
+        self.property_key(&p.key);
+        let form = match p.kind {
+            ast::ObjectMethodKind::Get => "Get",
+            ast::ObjectMethodKind::Set => "Set",
+            ast::ObjectMethodKind::Method => "Method",
+        };
+        self.function(
+            &p.value,
+            &format!("method:{form}:false:{}", tags::key_kind(&p.key)),
+        );
         self.close();
     }
     fn visit_property_definition(
@@ -795,19 +796,18 @@ impl<'a> Visit<'a> for Shapes<'_> {
         self.visit_decorators(&p.decorators);
         if p.declare {
             if !p.decorators.is_empty() {
-                self.property_key(&p.key, p.computed);
+                self.property_key(&p.key);
             }
         } else if matches!(
             (p.r#type, &p.value),
             (PropertyDefinitionType::TSAbstractPropertyDefinition, None)
         ) {
-            if p.computed {
-                self.property_key(&p.key, true);
+            if p.key.is_computed() {
+                self.property_key(&p.key);
             }
         } else {
             self.field(
                 &p.key,
-                p.computed,
                 p.value.as_ref(),
                 if p.r#static { "static-field" } else { "field" },
             );
@@ -820,7 +820,7 @@ impl<'a> Visit<'a> for Shapes<'_> {
         self.visit_decorators(&p.decorators);
         if crate::analyze::Collector::declared_accessor(self.tokens, p) {
             if !p.decorators.is_empty() {
-                self.property_key(&p.key, p.computed);
+                self.property_key(&p.key);
             }
             return;
         }
@@ -828,14 +828,13 @@ impl<'a> Visit<'a> for Shapes<'_> {
             (p.r#type, &p.value),
             (AccessorPropertyType::TSAbstractAccessorProperty, None)
         ) {
-            if p.computed {
-                self.property_key(&p.key, true);
+            if p.key.is_computed() {
+                self.property_key(&p.key);
             }
             return;
         }
         self.field(
             &p.key,
-            p.computed,
             p.value.as_ref(),
             if p.r#static {
                 "static-accessor"

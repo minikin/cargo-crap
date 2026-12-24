@@ -6,7 +6,7 @@ use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, AssignmentTarget, BindingPattern, ChainElement, Expression, JSXAttributeItem,
     JSXAttributeValue, JSXChild, JSXElement, LogicalExpression, MemberExpression,
-    MethodDefinitionKind, PropertyKey, PropertyKind, SimpleAssignmentTarget,
+    MethodDefinitionKind, ObjectMethodKind, PropertyKey, SimpleAssignmentTarget,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::{Kind, Token};
@@ -211,20 +211,6 @@ struct EmbeddedExpressions {
 }
 
 impl<'a> Visit<'a> for EmbeddedExpressions {
-    fn visit_object_property(
-        &mut self,
-        property: &oxc_ast::ast::ObjectProperty<'a>,
-    ) {
-        self.visit_property_key(&property.key);
-        if property.method || property.kind != PropertyKind::Init {
-            // Oxc models a method's parameter list and body as a function
-            // expression, which this walks without the `<function>` label.
-            walk::walk_expression(self, &property.value);
-        } else {
-            self.visit_expression(&property.value);
-        }
-    }
-
     fn visit_expression(
         &mut self,
         expr: &Expression<'a>,
@@ -1122,20 +1108,20 @@ fn assignment(
     Some(Site::expression(SiteKind::Binding, label, value))
 }
 
-fn object_member_target(n: &oxc_ast::ast::ObjectProperty<'_>) -> (Target, &'static str) {
-    let (scope, marker) = match n.kind {
-        PropertyKind::Get => (n.span, "get "),
-        PropertyKind::Set => (n.span, "set "),
-        PropertyKind::Init if n.method => (n.span, ""),
-        PropertyKind::Init => (n.value.span(), ""),
-    };
-    (
-        Target {
-            direct: direct_value(&n.value).span(),
-            scope,
-        },
-        marker,
-    )
+fn object_method_marker(kind: ObjectMethodKind) -> &'static str {
+    match kind {
+        ObjectMethodKind::Get => "get ",
+        ObjectMethodKind::Set => "set ",
+        ObjectMethodKind::Method => "",
+    }
+}
+
+fn class_method_marker(kind: MethodDefinitionKind) -> &'static str {
+    match kind {
+        MethodDefinitionKind::Get => "get ",
+        MethodDefinitionKind::Set => "set ",
+        _ => "",
+    }
 }
 
 fn member_binding(
@@ -1143,25 +1129,20 @@ fn member_binding(
     source: Source<'_>,
 ) -> Option<Site> {
     let (key, target, is_static, marker) = match node {
-        AstKind::ObjectProperty(n) => {
-            let (target, marker) = object_member_target(n);
-            (&n.key, target, false, marker)
+        AstKind::ObjectProperty(n) => (&n.key, Target::expression(&n.value), false, ""),
+        AstKind::ObjectMethodProperty(n) => {
+            let target = Target {
+                direct: n.value.span,
+                scope: n.span,
+            };
+            (&n.key, target, false, object_method_marker(n.kind))
         },
         AstKind::MethodDefinition(n) => {
-            let marker = match n.kind {
-                MethodDefinitionKind::Get => "get ",
-                MethodDefinitionKind::Set => "set ",
-                _ => "",
+            let target = Target {
+                direct: n.value.span,
+                scope: n.span,
             };
-            (
-                &n.key,
-                Target {
-                    direct: n.value.span,
-                    scope: n.span,
-                },
-                n.r#static,
-                marker,
-            )
+            (&n.key, target, n.r#static, class_method_marker(n.kind))
         },
         AstKind::PropertyDefinition(n) => (
             &n.key,
@@ -1193,6 +1174,20 @@ fn member_key(
     match key {
         PropertyKey::StaticIdentifier(id) => unquoted(id.name.as_str()),
         PropertyKey::PrivateIdentifier(id) => format!("#{}", unquoted(id.name.as_str())),
+        _ => value_key(key, source),
+    }
+}
+
+/// The name of a computed key, or of a string, number or `BigInt` written
+/// without brackets.
+fn value_key(
+    key: &PropertyKey<'_>,
+    source: Source<'_>,
+) -> String {
+    match key {
+        PropertyKey::StaticStringLiteral(s) => string_key(s.value),
+        PropertyKey::StaticNumericLiteral(n) => n.value.to_js_string(),
+        PropertyKey::StaticBigIntLiteral(n) => n.value.to_string(),
         _ => source.subscript(key.to_expression()),
     }
 }
